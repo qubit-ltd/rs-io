@@ -380,6 +380,8 @@ fn main() -> io::Result<()> {
 
 `BufferedInput`、`BufferedOutput` 要求 `Item: Clone + Default`，所以 `String` 和满足条件的业务对象都可以缓冲。`new` 使用库的默认容量，`with_capacity(inner, n)` 指定元素槽位数；零容量会调整为一个槽位。需要处理分配失败时，选择 `try_with_capacity`、`try_reserve_capacity`。
 
+如果底层定位或位置查询在 `BufferedInput` 仍保留预读元素时失败，它会丢弃整个窗口，并将逻辑位置标记为未知。此后非空读取、补充、相对定位和位置查询都会立即返回 `InvalidData`，不会再访问底层输入。只有 `seek_to(SeekFrom::Start(...))` 或 `seek_to(SeekFrom::End(...))` 成功后才能恢复；恢复失败时仍保持阻止状态。失效时可能丢弃已经预读但尚未交付的元素。原先依赖定位错误后继续读取的调用方，现在应先定位到已知绝对检查点。失效后调用 `into_parts()` 会得到空缓冲；接管底层输入的调用方需自行决定如何重新定位。
+
 对象缓冲不是零成本移动：初始化和传输可能调用 `Default`、`Clone`。四个 `String` 槽位不意味着最多占用四个字节；元素拥有的堆内存和深拷贝成本也要计入。对象数量上限不能替代对象大小的资源约束。
 
 `BufferedInput::ensure`、`BufferedOutput::ensure` 根据 `is_buffered()` 决定是否增加缓冲，返回 `EnsuredBufferedInput`、`EnsuredBufferedOutput`；`ensure_boxed` 用于需要 boxed 边界的代码。标准 `BufReader`、`BufWriter` 经 blanket impl 接入时不能被这种检查识别，已有标准缓冲时不要据此再次自动包装。
@@ -650,7 +652,7 @@ seek 也要选对语义：普通 `TeeInput` 仅定位来源；`TeeInput::with_sy
 字符位置按 Unicode 标量值计数，不是编码后的字节数或字素簇数；这些接口不负责文本
 编解码，也不保证定位具有常数时间复杂度。
 
-`PositionGuard` 记录创建时的位置；显式 `restore()` 可以检查恢复错误，`dismiss()` 放弃自动恢复。析构恢复失败不会报错或记录日志。缓冲输入定位会按逻辑位置处理未读窗口；缓冲输出的一般定位会先排空待写数据，`Current(0)` 查询则不刷新。
+`PositionGuard` 会记录创建时的位置。底层定位操作返回普通 `Err` 时，显式调用 `restore()` 会收到该错误；析构函数不能返回错误，因此会忽略普通错误，也不会记录日志。底层定位操作若发生 panic，无论是在显式 `restore()` 还是析构期间，panic 都会继续传播。如果线程正在展开另一个 panic 时析构又发生 panic，Rust 会终止进程。若所用的定位实现可能 panic，并且不希望析构再次定位，应先调用 `dismiss()`。缓冲输入定位会按逻辑位置处理未读窗口；缓冲输出的一般定位会先排空待写数据，`Current(0)` 查询则不刷新。
 
 下面的独立程序先临时读取开头并恢复位置，再验证泛型有界复制的超限行为：
 
