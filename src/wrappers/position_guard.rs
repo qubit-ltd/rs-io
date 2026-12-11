@@ -15,10 +15,12 @@ use crate::Seekable;
 /// `PositionGuard` captures the stream position when it is created and seeks
 /// back to that position when the guard is dropped, unless
 /// [`PositionGuard::restore`] or [`PositionGuard::dismiss`] has already
-/// completed. Drop-time restoration errors are ignored because [`Drop::drop`]
-/// cannot return a [`Result`]; call [`PositionGuard::restore`] when the error
-/// must be observed. A failed drop-time restore does not panic and is not
-/// logged by this type.
+/// completed. If restoration returns an ordinary [`Err`], `restore()` returns
+/// it and drop ignores it because [`Drop::drop`] cannot return a [`Result`]; a
+/// failed drop-time restore is not logged. A panic from the underlying seek is
+/// not caught: it propagates from `restore()` and from drop. If drop panics
+/// while the thread is already unwinding another panic, Rust aborts the
+/// process.
 ///
 /// # Examples
 /// ```
@@ -116,6 +118,10 @@ where
     /// # Errors
     /// Returns the error reported by [`Seekable::seek_to`] when the stream
     /// cannot seek back to the captured position.
+    ///
+    /// # Panics
+    /// Panics if the underlying [`Seekable::seek_to`] panics. The panic is
+    /// propagated, and drop-time restoration remains enabled if it unwinds.
     #[inline]
     pub fn restore(&mut self) -> Result<()> {
         self.stream.seek_to(SeekFrom::Start(self.position)).map(|_| {

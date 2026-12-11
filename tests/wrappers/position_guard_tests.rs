@@ -69,18 +69,28 @@ impl Seek for PositionFailingSeek {
 
 struct RestoreFailingSeek {
     position: u64,
+    calls: usize,
+    panic_on_restore: bool,
 }
 
 impl RestoreFailingSeek {
     fn new(position: u64) -> Self {
-        Self { position }
+        Self {
+            position,
+            calls: 0,
+            panic_on_restore: false,
+        }
     }
 }
 
 impl Seek for RestoreFailingSeek {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.calls += 1;
         match position {
             SeekFrom::Current(0) => Ok(self.position),
+            SeekFrom::Start(position) if position == self.position && self.panic_on_restore => {
+                panic!("restore panicked");
+            }
             SeekFrom::Start(position) if position == self.position => Err(Error::other("restore failed")),
             SeekFrom::Start(position) => {
                 self.position = position;
@@ -180,4 +190,29 @@ fn test_position_guard_drop_ignores_restore_error() {
     {
         let _guard = PositionGuard::new(&mut stream).expect("guard should capture position");
     }
+
+    assert_eq!(2, stream.calls, "creation and drop should each seek once");
+}
+
+#[test]
+fn test_position_guard_drop_panics_during_normal_exit() {
+    let mut stream = RestoreFailingSeek::new(2);
+    stream.panic_on_restore = true;
+    let guard = PositionGuard::new(&mut stream).expect("guard should capture position");
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard)));
+
+    assert!(result.is_err(), "drop-time panic should unwind");
+}
+
+#[test]
+fn test_position_guard_restore_propagates_panic() {
+    let mut stream = RestoreFailingSeek::new(2);
+    stream.panic_on_restore = true;
+    let mut guard = PositionGuard::new(&mut stream).expect("guard should capture position");
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guard.restore()));
+
+    assert!(result.is_err(), "explicit restore should propagate panic");
+    guard.dismiss();
 }

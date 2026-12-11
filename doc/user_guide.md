@@ -663,7 +663,7 @@ repeating associated types. Character positions count Unicode scalar values,
 not encoded bytes or grapheme clusters; the traits do not encode or decode
 text or promise constant-time seeking.
 
-`PositionGuard` captures the position on creation. Explicit `restore()` lets you observe restoration errors; `dismiss()` disables automatic restoration. Drop-time failure is neither returned nor logged. Buffered input seeking accounts for unread items in its logical position. General buffered output seeks drain pending items first; a `Current(0)` query does not flush.
+`PositionGuard` captures the position on creation. If `restore()` receives an ordinary `Err` from the underlying seek, it returns that error; drop ignores ordinary errors because it cannot return one, and does not log them. A panic from the underlying seek propagates from both explicit `restore()` and drop. If drop panics while the thread is already unwinding another panic, Rust aborts the process. When using a seek implementation that may panic, call `dismiss()` before seeking if automatic restoration should not run. Buffered input seeking accounts for unread items in its logical position. General buffered output seeks drain pending items first; a `Current(0)` query does not flush.
 
 This independent program reads the beginning temporarily and restores the position, then checks an oversized generic copy:
 
