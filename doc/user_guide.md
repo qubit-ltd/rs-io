@@ -392,6 +392,8 @@ A concrete type implementing standard `Read` cannot also directly implement `Inp
 
 `BufferedInput` and `BufferedOutput` require `Item: Clone + Default`. This includes `String` and business records satisfying those bounds. `new` uses the library's default capacity; `with_capacity(inner, n)` selects an item-slot count. Zero capacity is normalized to one slot. Use `try_with_capacity` and `try_reserve_capacity` when allocation failure must be handled.
 
+When a delegated seek or position query fails while `BufferedInput` retains prefetched items, it discards that window and marks its logical position unknown. Nonempty reads, refills, relative seeks, and position queries then return `InvalidData` without touching the wrapped input. Recover through a successful `seek_to(SeekFrom::Start(...))` or `seek_to(SeekFrom::End(...))`; failed recovery leaves the input blocked. This can discard unread items that were already prefetched. Callers that used to continue reading after such an error must now seek to a known absolute checkpoint first. `into_parts()` returns an empty buffer after invalidation, so callers taking ownership must decide how to reposition the wrapped input themselves.
+
 Object buffering is not a zero-cost move: initialization and transfer may call `Default` and `Clone`. Four `String` slots do not imply a four-byte memory bound. Include owned allocations and deep-clone costs when budgeting memory; limiting object count does not limit individual object sizes.
 
 `BufferedInput::ensure` and `BufferedOutput::ensure` consult `is_buffered()` before adding buffering and return `EnsuredBufferedInput` or `EnsuredBufferedOutput`. `ensure_boxed` serves boxed boundaries. Standard `BufReader` and `BufWriter` entering through blanket implementations cannot be detected this way. Do not automatically wrap existing standard buffers again on the strength of that check.
@@ -661,7 +663,7 @@ repeating associated types. Character positions count Unicode scalar values,
 not encoded bytes or grapheme clusters; the traits do not encode or decode
 text or promise constant-time seeking.
 
-`PositionGuard` captures the position on creation. Explicit `restore()` lets you observe restoration errors; `dismiss()` disables automatic restoration. Drop-time failure is neither returned nor logged. Buffered input seeking accounts for unread items in its logical position. General buffered output seeks drain pending items first; a `Current(0)` query does not flush.
+`PositionGuard` captures the position on creation. If `restore()` receives an ordinary `Err` from the underlying seek, it returns that error; drop ignores ordinary errors because it cannot return one, and does not log them. A panic from the underlying seek propagates from both explicit `restore()` and drop. If drop panics while the thread is already unwinding another panic, Rust aborts the process. When using a seek implementation that may panic, call `dismiss()` before seeking if automatic restoration should not run. Buffered input seeking accounts for unread items in its logical position. General buffered output seeks drain pending items first; a `Current(0)` query does not flush.
 
 This independent program reads the beginning temporarily and restores the position, then checks an oversized generic copy:
 

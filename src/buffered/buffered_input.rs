@@ -42,6 +42,12 @@ use internal::read_unchecked_impl;
 /// implements [`Input`] and [`Seekable`] directly, so it can be passed to
 /// item-oriented APIs without converting through standard byte traits.
 ///
+/// If a delegated seek or position query fails while items remain in the
+/// retained window, the window is discarded and position-dependent operations
+/// fail with [`ErrorKind::InvalidData`] until an absolute seek succeeds. This
+/// prevents prefetched items from being combined with data at an uncertain
+/// wrapped-input position.
+///
 /// # Examples
 ///
 /// ```
@@ -69,6 +75,8 @@ where
     inner: I,
     /// Storage retaining fetched but unread items.
     buffer: Buffer<I::Item>,
+    /// Whether a failed seek made the retained window's position uncertain.
+    position_invalid: bool,
 }
 
 impl<I> BufferedInput<I>
@@ -119,6 +127,7 @@ where
         Self {
             inner,
             buffer: Buffer::with_capacity(capacity),
+            position_invalid: false,
         }
     }
 
@@ -148,6 +157,7 @@ where
         Ok(Self {
             inner,
             buffer: Buffer::try_with_capacity(capacity)?,
+            position_invalid: false,
         })
     }
 
@@ -399,9 +409,11 @@ where
     /// Returns any non-interrupted I/O error produced by the wrapped reader.
     /// Returns [`ErrorKind::InvalidInput`] when the buffer is already full and
     /// no unread items have been consumed; callers must consume buffered items
-    /// before refilling in that state.
+    /// before refilling in that state. Returns [`ErrorKind::InvalidData`] if a
+    /// previous seek failure left the wrapped input position unknown.
     #[inline(always)]
     pub fn fill_more(&mut self) -> Result<bool> {
+        self.ensure_position_valid()?;
         fill_more_impl(&mut self.inner, &mut self.buffer)
     }
 
@@ -427,9 +439,16 @@ where
     /// buffer capacity. Returns [`ErrorKind::InvalidData`] if the wrapped
     /// reader reports more items than the spare buffer range could hold.
     /// Returns any non-interrupted I/O error produced by the wrapped reader
-    /// while refilling the buffer.
+    /// while refilling the buffer. Returns [`ErrorKind::InvalidData`] if a
+    /// previous seek failure left the wrapped input position unknown.
     #[inline(always)]
     pub fn fill_until(&mut self, count: usize) -> Result<bool> {
+        if count > self.capacity() {
+            return fill_until_impl(&mut self.inner, &mut self.buffer, count);
+        }
+        if count != 0 {
+            self.ensure_position_valid()?;
+        }
         fill_until_impl(&mut self.inner, &mut self.buffer, count)
     }
 
@@ -455,9 +474,17 @@ where
     /// exceeds the internal buffer capacity. Returns [`ErrorKind::InvalidData`]
     /// if the wrapped reader reports more items than the spare buffer range
     /// could hold. Returns any non-interrupted I/O error produced by the
-    /// wrapped reader while refilling the buffer.
+    /// wrapped reader while refilling the buffer. Returns
+    /// [`ErrorKind::InvalidData`] if a previous seek failure left the wrapped
+    /// input position unknown.
     #[inline(always)]
     pub fn ensure_available(&mut self, count: usize) -> Result<()> {
+        if count > self.capacity() {
+            return ensure_available_impl(&mut self.inner, &mut self.buffer, count);
+        }
+        if count != 0 {
+            self.ensure_position_valid()?;
+        }
         ensure_available_impl(&mut self.inner, &mut self.buffer, count)
     }
 
@@ -485,7 +512,8 @@ where
     ///
     /// Returns any I/O error produced by the wrapped reader. Returns
     /// [`ErrorKind::InvalidData`] if the wrapped reader reports more items
-    /// than the requested destination range could hold. Interrupted reads are
+    /// than the requested destination range could hold or a previous seek
+    /// failure left the wrapped input position unknown. Interrupted reads are
     /// retried when the method refills the internal buffer through
     /// `read_more`; direct delegated reads follow the wrapped input's own
     /// single-read behavior.
@@ -507,6 +535,9 @@ where
         output_index: usize,
         count: usize,
     ) -> Result<usize> {
+        if count != 0 {
+            self.ensure_position_valid()?;
+        }
         // SAFETY: Forwarded from the caller.
         unsafe { read_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) }
     }
@@ -523,7 +554,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the input error reported by the implementation.
+    /// Returns the input error reported by the implementation, or
+    /// [`ErrorKind::InvalidData`] if a previous seek failure left the wrapped
+    /// input position unknown.
     ///
     /// # Panics
     ///
@@ -558,7 +591,8 @@ where
     ///
     /// Returns any non-interrupted I/O error produced by the wrapped reader.
     /// Returns [`ErrorKind::InvalidData`] if the wrapped reader reports more
-    /// items than requested.
+    /// items than requested or a previous seek failure left the wrapped input
+    /// position unknown.
     ///
     /// # Panics
     ///
@@ -577,6 +611,9 @@ where
         output_index: usize,
         count: usize,
     ) -> Result<usize> {
+        if count != 0 {
+            self.ensure_position_valid()?;
+        }
         // SAFETY: Forwarded from the caller.
         unsafe { read_fully_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) }
     }
@@ -625,18 +662,35 @@ where
     ///
     /// Returns [`ErrorKind::InvalidInput`] if a [`SeekFrom::Current`] offset
     /// cannot be adjusted by the unread buffered item count. Returns any seek
-    /// error produced by the wrapped reader. If an in-window seek fails while
-    /// querying the wrapped position, the buffered cursor is restored.
+    /// error produced by the wrapped reader. If a delegated seek or in-window
+    /// position query fails while a window is retained, the window is discarded
+    /// and an explicit successful absolute seek is required before continuing.
     pub fn seek_to(&mut self, position: SeekFrom) -> Result<u64>
     where
         I: SeekableInput,
     {
+        if self.position_invalid {
+            return match position {
+                SeekFrom::Start(_) | SeekFrom::End(_) => match Seekable::seek_to(&mut self.inner, position) {
+                    Ok(position) => {
+                        self.discard_buffer();
+                        self.position_invalid = false;
+                        Ok(position)
+                    }
+                    Err(error) => Err(error),
+                },
+                SeekFrom::Current(_) => Err(self.position_invalid_error()),
+            };
+        }
         match position {
             SeekFrom::Current(offset) => {
                 let previous_cursor = self.buffer.position();
                 if self.seek_within_buffer(offset) {
                     let result = self.stream_position();
                     if result.is_err() {
+                        if self.position_invalid {
+                            return result;
+                        }
                         let current_cursor = self.buffer.position();
                         // SAFETY: Only the cursor changed within the same retained window;
                         // restoring the prior cursor stays inside its unchanged bounds.
@@ -650,7 +704,14 @@ where
                     }
                     return result;
                 }
-                let position = self.seek_relative_slow(offset)?;
+                let adjusted = self.adjusted_current_offset(offset)?;
+                let position = match Seekable::seek_to(&mut self.inner, SeekFrom::Current(adjusted)) {
+                    Ok(position) => position,
+                    Err(error) => {
+                        self.invalidate_position_if_window_retained();
+                        return Err(error);
+                    }
+                };
                 self.discard_buffer();
                 Ok(position)
             }
@@ -661,7 +722,13 @@ where
                 // backing buffer by moving only the buffer cursor, provided we
                 // track or cheaply derive the absolute position of the
                 // retained window.
-                let position = Seekable::seek_to(&mut self.inner, other)?;
+                let position = match Seekable::seek_to(&mut self.inner, other) {
+                    Ok(position) => position,
+                    Err(error) => {
+                        self.invalidate_position_if_window_retained();
+                        return Err(error);
+                    }
+                };
                 self.discard_buffer();
                 Ok(position)
             }
@@ -681,23 +748,61 @@ where
     ///
     /// Returns any seek error produced while querying the wrapped input's
     /// current position. Returns [`ErrorKind::InvalidData`] if the wrapped
-    /// input reports a position before the unread buffered window.
+    /// input reports a position before the unread buffered window or a prior
+    /// failed seek left its position unknown. A query error or inconsistent
+    /// position discards any retained window; recover with a successful
+    /// [`SeekFrom::Start`] or [`SeekFrom::End`] seek.
     #[inline]
     pub fn stream_position(&mut self) -> Result<u64>
     where
         I: SeekableInput,
     {
-        let position = Seekable::seek_to(&mut self.inner, SeekFrom::Current(0))?;
+        self.ensure_position_valid()?;
+        let position = match Seekable::seek_to(&mut self.inner, SeekFrom::Current(0)) {
+            Ok(position) => position,
+            Err(error) => {
+                self.invalidate_position_if_window_retained();
+                return Err(error);
+            }
+        };
         let unread = self.unread_len() as u64;
         position.checked_sub(unread).ok_or_else(|| {
-            Error::new(
+            let error = Error::new(
                 ErrorKind::InvalidData,
                 "buffered unread items exceed wrapped input position",
-            )
+            );
+            self.invalidate_position_if_window_retained();
+            error
         })
     }
 
-    /// Seeks the wrapped input relative to the logical current position.
+    /// Rejects position-dependent operations while the logical position is
+    /// unknown.
+    fn ensure_position_valid(&self) -> Result<()> {
+        if self.position_invalid {
+            Err(self.position_invalid_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Creates the stable error returned until an absolute seek succeeds.
+    fn position_invalid_error(&self) -> Error {
+        Error::new(
+            ErrorKind::InvalidData,
+            "buffered input position is invalid; seek to an absolute position to recover",
+        )
+    }
+
+    /// Discards a retained window and latches position invalidity when needed.
+    fn invalidate_position_if_window_retained(&mut self) {
+        if self.buffer.position() != 0 || self.buffer.limit() != 0 {
+            self.discard_buffer();
+            self.position_invalid = true;
+        }
+    }
+
+    /// Adjusts a current seek offset to the wrapped input's physical position.
     ///
     /// # Parameters
     ///
@@ -705,27 +810,23 @@ where
     ///
     /// # Returns
     ///
-    /// Returns the new position reported by the wrapped input.
+    /// Returns the adjusted offset passed to the wrapped input.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidInput`] if `offset` cannot be adjusted by
-    /// the unread buffered item count. Returns any seek error produced by
-    /// the wrapped input.
+    /// the unread buffered item count. This local validation performs no I/O
+    /// and does not affect a retained buffer window.
     #[inline]
-    fn seek_relative_slow(&mut self, offset: i64) -> Result<u64>
-    where
-        I: SeekableInput,
-    {
+    fn adjusted_current_offset(&self, offset: i64) -> Result<i64> {
         let unread = i64::try_from(self.unread_len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "buffered unread item count exceeds i64"))?;
-        let adjusted = offset.checked_sub(unread).ok_or_else(|| {
+        offset.checked_sub(unread).ok_or_else(|| {
             Error::new(
                 ErrorKind::InvalidInput,
                 "current seek offset underflows after buffered adjustment",
             )
-        })?;
-        Seekable::seek_to(&mut self.inner, SeekFrom::Current(adjusted))
+        })
     }
 
     /// Attempts to satisfy a relative seek inside the current buffer window.
