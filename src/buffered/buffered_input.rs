@@ -671,16 +671,14 @@ where
     {
         if self.position_invalid {
             return match position {
-                SeekFrom::Start(_) | SeekFrom::End(_) => {
-                    match Seekable::seek_to(&mut self.inner, position) {
-                        Ok(position) => {
-                            self.discard_buffer();
-                            self.position_invalid = false;
-                            Ok(position)
-                        }
-                        Err(error) => Err(error),
+                SeekFrom::Start(_) | SeekFrom::End(_) => match Seekable::seek_to(&mut self.inner, position) {
+                    Ok(position) => {
+                        self.discard_buffer();
+                        self.position_invalid = false;
+                        Ok(position)
                     }
-                }
+                    Err(error) => Err(error),
+                },
                 SeekFrom::Current(_) => Err(self.position_invalid_error()),
             };
         }
@@ -706,10 +704,7 @@ where
                     }
                     return result;
                 }
-                let adjusted = match self.adjusted_current_offset(offset) {
-                    Ok(adjusted) => adjusted,
-                    Err(error) => return Err(error),
-                };
+                let adjusted = self.adjusted_current_offset(offset)?;
                 let position = match Seekable::seek_to(&mut self.inner, SeekFrom::Current(adjusted)) {
                     Ok(position) => position,
                     Err(error) => {
@@ -781,7 +776,8 @@ where
         })
     }
 
-    /// Rejects position-dependent operations while the logical position is unknown.
+    /// Rejects position-dependent operations while the logical position is
+    /// unknown.
     fn ensure_position_valid(&self) -> Result<()> {
         if self.position_invalid {
             Err(self.position_invalid_error())

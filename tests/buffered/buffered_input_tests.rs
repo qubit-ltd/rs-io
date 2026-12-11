@@ -919,7 +919,7 @@ impl Seekable for MoveThenFailPositionInput {
             self.fail_next_seek = false;
             self.fail_position_query = false;
             self.position += 2;
-            return Err(Error::new(ErrorKind::Other, "scripted seek moved then failed"));
+            return Err(Error::other("scripted seek moved then failed"));
         }
         let target = match position {
             SeekFrom::Start(offset) => i128::from(offset),
@@ -1608,7 +1608,10 @@ fn test_seek_window_failure_discards_unread() {
         assert!(input.unread().is_empty());
         assert_eq!(
             ErrorKind::InvalidData,
-            input.read(&mut [0]).expect_err("inconsistent position must block reads").kind(),
+            input
+                .read(&mut [0])
+                .expect_err("inconsistent position must block reads")
+                .kind(),
         );
     }
 }
@@ -1865,27 +1868,54 @@ fn test_failed_delegated_seeks_block_io_until_absolute_recovery() {
 
         let error = input.read(&mut [0]).expect_err("read must be blocked");
         assert_eq!(ErrorKind::InvalidData, error.kind());
-        assert_eq!("buffered input position is invalid; seek to an absolute position to recover", error.to_string());
+        assert_eq!(
+            "buffered input position is invalid; seek to an absolute position to recover",
+            error.to_string()
+        );
         let error = input.read_fully(&mut [0]).expect_err("read_fully must be blocked");
         assert_eq!(ErrorKind::InvalidData, error.kind());
-        assert_eq!(ErrorKind::InvalidData, input.fill_more().expect_err("refill must be blocked").kind());
-        assert_eq!(ErrorKind::InvalidData, input.fill_until(1).expect_err("fill_until must be blocked").kind());
         assert_eq!(
             ErrorKind::InvalidData,
-            input.ensure_available(1).expect_err("ensure_available must be blocked").kind(),
+            input.fill_more().expect_err("refill must be blocked").kind()
         );
-        assert_eq!(ErrorKind::InvalidData, input.stream_position().expect_err("position must be blocked").kind());
         assert_eq!(
             ErrorKind::InvalidData,
-            input.seek_to(SeekFrom::Current(1)).expect_err("relative seek must be blocked").kind(),
+            input.fill_until(1).expect_err("fill_until must be blocked").kind()
         );
-        assert_eq!(read_calls, input.inner().read_calls, "blocked operations must not read the source");
+        assert_eq!(
+            ErrorKind::InvalidData,
+            input
+                .ensure_available(1)
+                .expect_err("ensure_available must be blocked")
+                .kind(),
+        );
+        assert_eq!(
+            ErrorKind::InvalidData,
+            input.stream_position().expect_err("position must be blocked").kind()
+        );
+        assert_eq!(
+            ErrorKind::InvalidData,
+            input
+                .seek_to(SeekFrom::Current(1))
+                .expect_err("relative seek must be blocked")
+                .kind(),
+        );
+        assert_eq!(
+            read_calls,
+            input.inner().read_calls,
+            "blocked operations must not read the source"
+        );
         assert_eq!(seek_calls_before_blocked_operations, input.inner().seek_calls);
 
         input.inner_mut().fail_next_seek = true;
-        let error = input.seek_to(SeekFrom::Start(2)).expect_err("failed recovery must remain an error");
+        let error = input
+            .seek_to(SeekFrom::Start(2))
+            .expect_err("failed recovery must remain an error");
         assert_eq!(ErrorKind::Other, error.kind());
-        assert_eq!(ErrorKind::InvalidData, input.read(&mut [0]).expect_err("failed recovery stays blocked").kind());
+        assert_eq!(
+            ErrorKind::InvalidData,
+            input.read(&mut [0]).expect_err("failed recovery stays blocked").kind()
+        );
 
         let recovery = if failed_seek == SeekFrom::End(0) {
             SeekFrom::End(0)
@@ -1899,7 +1929,12 @@ fn test_failed_delegated_seeks_block_io_until_absolute_recovery() {
             assert_eq!(1, position);
             assert_eq!([b'b'], next);
             assert_eq!(1, count);
-            assert_eq!(2, input.stream_position().expect("position should be observable after recovery"));
+            assert_eq!(
+                2,
+                input
+                    .stream_position()
+                    .expect("position should be observable after recovery")
+            );
         } else {
             assert_eq!(6, position);
             assert_eq!(0, count);
@@ -1912,16 +1947,28 @@ fn test_invalid_position_keeps_zero_item_operations_as_noops() {
     let reader = MoveThenFailPositionInput::new(b"abcdef");
     let mut input = BufferedInput::with_capacity(reader, 5);
     assert!(input.fill_more().expect("initial refill should succeed"));
-    let error = input.seek_to(SeekFrom::Current(0)).expect_err("position query should fail");
+    let error = input
+        .seek_to(SeekFrom::Current(0))
+        .expect_err("position query should fail");
     assert_eq!(ErrorKind::Other, error.kind());
     let read_calls = input.inner().read_calls;
 
     assert_eq!(0, input.read(&mut []).expect("empty read should remain a no-op"));
-    assert_eq!(0, input.read_fully(&mut []).expect("empty full read should remain a no-op"));
+    assert_eq!(
+        0,
+        input
+            .read_fully(&mut [])
+            .expect("empty full read should remain a no-op")
+    );
     assert!(input.fill_until(0).expect("zero-item fill should remain a no-op"));
-    input.ensure_available(0).expect("zero-item ensure should remain a no-op");
+    input
+        .ensure_available(0)
+        .expect("zero-item ensure should remain a no-op");
     // SAFETY: The zero count produces an empty output range.
-    assert_eq!(0, unsafe { input.read_unchecked(&mut [], 0, 0) }.expect("zero unchecked read is a no-op"));
+    assert_eq!(
+        0,
+        unsafe { input.read_unchecked(&mut [], 0, 0) }.expect("zero unchecked read is a no-op")
+    );
     assert_eq!(read_calls, input.inner().read_calls);
 }
 
@@ -1930,19 +1977,35 @@ fn test_position_invalidity_is_forwarded_through_ensured_and_boxed_inputs() {
     let reader = MoveThenFailPositionInput::new(b"abcdef");
     let mut input = BufferedInput::with_capacity(reader, 5);
     assert!(input.fill_more().expect("initial refill should succeed"));
-    let error = input.seek_to(SeekFrom::Current(0)).expect_err("position query should fail");
+    let error = input
+        .seek_to(SeekFrom::Current(0))
+        .expect_err("position query should fail");
     assert_eq!(ErrorKind::Other, error.kind());
     let mut ensured = BufferedInput::ensure(input);
     let mut output = [0];
-    assert_eq!(ErrorKind::InvalidData, ensured.read(&mut output).expect_err("ensured wrapper must stay guarded").kind());
+    assert_eq!(
+        ErrorKind::InvalidData,
+        ensured
+            .read(&mut output)
+            .expect_err("ensured wrapper must stay guarded")
+            .kind()
+    );
 
     let reader = MoveThenFailPositionInput::new(b"abcdef");
     let mut input = BufferedInput::with_capacity(reader, 5);
     assert!(input.fill_more().expect("initial refill should succeed"));
-    let error = input.seek_to(SeekFrom::Current(0)).expect_err("position query should fail");
+    let error = input
+        .seek_to(SeekFrom::Current(0))
+        .expect_err("position query should fail");
     assert_eq!(ErrorKind::Other, error.kind());
     let mut boxed = BufferedInput::ensure_boxed(input);
-    assert_eq!(ErrorKind::InvalidData, boxed.read(&mut output).expect_err("boxed input must stay guarded").kind());
+    assert_eq!(
+        ErrorKind::InvalidData,
+        boxed
+            .read(&mut output)
+            .expect_err("boxed input must stay guarded")
+            .kind()
+    );
 }
 
 #[test]
@@ -1976,7 +2039,9 @@ fn test_seek_rejects_current_offset_underflow() {
     assert_eq!(ErrorKind::InvalidInput, error.kind());
     assert_eq!(4, input.unread_len(), "local offset validation must retain the window");
     let mut next = [0];
-    input.read_exactly(&mut next).expect("retained window remains readable after local validation");
+    input
+        .read_exactly(&mut next)
+        .expect("retained window remains readable after local validation");
     assert_eq!(b'a', next[0]);
 }
 
