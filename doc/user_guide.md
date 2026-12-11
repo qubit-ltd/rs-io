@@ -56,7 +56,6 @@ This job exposes only two of the three source records. Records contain `String` 
 
 `Records` and `Collected` are application-owned in-memory adapters, not library types. You can read `map_sales` and `main` first; chapter 11 explains the implementation contracts.
 
-<!-- example: objects profile=core mode=run -->
 ```rust
 use std::io;
 use qubit_io::{BufferedInput, BufferedOutput, CountingInput, CountingOutput,
@@ -192,7 +191,6 @@ Zero progress for an empty slice does not establish EOF. Process only `buffer[..
 
 This independent `src/main.rs` accepts a short input, then checks the position after an exact read fails:
 
-<!-- example: basic profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind};
 use qubit_io::{Input, Output};
@@ -237,7 +235,6 @@ return types. The output borrows the destination vector. Its trait objects
 pass through the same generic function, then an `OutputRef` exposes the
 output to a standard-library writer:
 
-<!-- example: byte-traits profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, Write};
 use qubit_io::{ByteInput, ByteOutput, CountingOutput, Output, OutputRef};
@@ -312,7 +309,6 @@ operations and asynchronous character/byte polling. The caller supplies the
 concrete stream; asynchronous callers also supply its pinned borrow and task
 context:
 
-<!-- example: character-poll profile=core mode=compile -->
 ```rust
 use std::io;
 use std::pin::Pin;
@@ -360,7 +356,6 @@ implement `AsyncByteInput` or `AsyncByteOutput`.
 
 In the other direction, `input.into_std_read()` and `output.into_std_write()` produce `StdRead` and `StdWrite`. They consume the original value. Wrap a borrow in `InputRef` or `OutputRef` first to retain ownership. This independent program demonstrates both directions, using qualified calls where method names overlap:
 
-<!-- example: std profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, Read, Write};
 use qubit_io::{Input, InputRef, Output};
@@ -407,7 +402,6 @@ Inputs can prefetch. Inspect `unread()` and `unread_len()` for items not yet del
 
 `fill_until(n)` returns `false` at EOF when fewer than `n` items are available and keeps the unread tail. `ensure_available(n)` instead returns `UnexpectedEof` and consumes that insufficient window. The synchronous and asynchronous input buffers follow the same distinction. Use `fill_until` when truncated data must be retained; after `ensure_available` fails, do not expect the window to remain available.
 
-<!-- example: buffer-eof-recovery profile=core mode=run -->
 ```rust
 use std::io;
 use std::io::Cursor;
@@ -431,7 +425,6 @@ fn main() -> io::Result<()> {
 
 A successful output `write_fully` can mean acceptance into a buffer. On normal completion, explicitly `flush` and check the result. `into_parts()` does not flush: it returns the inner output and a `BufferedOutputRecovery` state. `Pending` contains items not reported as written by a normally returning inner call; `Indeterminate` means an inner I/O call panicked and some buffered items may already have taken effect, so blind replay is unsafe. This program splits an unflushed output to show how the caller handles the normal `Pending` case:
 
-<!-- example: buffer profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor};
 use qubit_io::{BufferedInput, BufferedOutput, Input, Output};
@@ -482,7 +475,6 @@ Synchronous `BufferedOutput` drop only attempts to drain its own buffer and igno
 
 This independent program compares observation points and checks exhausted quotas:
 
-<!-- example: order profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind};
 use qubit_io::{BufferedInput, CountingInput, Input, LimitInput,
@@ -530,7 +522,6 @@ Chapter 2 puts the input limit inside the buffer, preventing prefetch beyond two
 
 `ChecksumInput` and `ChecksumOutput` accept a caller-supplied `std::hash::Hasher` and operate only on `u8`. They feed successfully transferred prefixes to the hasher; `checksum()` returns the current `u64`. Each successful non-empty transfer prefix is passed to `Hasher::write` in that operation; the resulting checksum can therefore depend on transfer chunking and the hasher implementation. Empty operations and zero progress do not update the hasher. Use the `Digest` wrappers when the requirement is a content digest whose result is independent of transfer chunk boundaries. This example uses `DefaultHasher` to demonstrate the interface, not as a stable cross-version file format or cryptographic digest:
 
-<!-- example: checksum profile=core mode=run -->
 ```rust
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
@@ -560,8 +551,10 @@ sha2 = "0.11"
 
 `DigestInput` and `DigestOutput` accept a `digest::Digest` implementation. The current interface uses `digest 0.11`; algorithms built against 0.10 cannot be mixed in directly. This independent program fingerprints the entire remaining input and checks the output digest:
 
-<!-- example: digest profile=digest mode=run -->
 ```rust
+# #[cfg(feature = "digest")]
+# mod doc_example {
+# #![cfg(feature = "digest")]
 use std::io::{self, Cursor};
 use qubit_io::{DigestInput, DigestOutput, Output};
 use sha2::{Digest, Sha256};
@@ -581,6 +574,16 @@ fn main() -> io::Result<()> {
     assert_eq!(written_digest, fingerprint);
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "digest")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "digest"))]
+# fn main() {}
 ```
 
 Choose a method according to the data you want to cover:
@@ -609,7 +612,6 @@ To give chapter 2 two revenue sinks, replace `Collected(Vec::new())` with `TeeOu
 
 This independent byte example demonstrates a healthy mirror and a branch with an insufficient quota. A tee returns the primary stream's reported progress even when mirroring fails. A later non-empty transfer, output flush, `branch_error()`, or `into_parts()` exposes the latched branch error. A finite input can finish its last exact read without another read to expose that error, so query it before treating the input as fully mirrored.
 
-<!-- example: tee profile=core mode=run -->
 ```rust
 use std::io::{self, ErrorKind};
 use qubit_io::{LimitOutput, Output, TeeOutput};
@@ -663,7 +665,6 @@ text or promise constant-time seeking.
 
 This independent program reads the beginning temporarily and restores the position, then checks an oversized generic copy:
 
-<!-- example: seek profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind, SeekFrom};
 use qubit_io::{Input, PositionGuard, Seekable, Streams};
@@ -725,7 +726,6 @@ The bounded `BufReadExt` methods retry interrupted reads without resetting accum
 
 This independent program checks source position and output after quota failure instead of assuming rollback:
 
-<!-- example: limited profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind};
 use qubit_io::std_io::ext::ReadExt;
@@ -768,8 +768,10 @@ tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 
 Save this complete program as `src/main.rs` and run `cargo run`. It transfers three bytes to buffered output, explicitly flushes and closes, checks the result, and then demonstrates reverse adaptation:
 
-<!-- example: async profile=tokio mode=run -->
 ```rust
+# #[cfg(feature = "tokio")]
+# mod doc_example {
+# #![cfg(feature = "tokio")]
 use std::io;
 use qubit_io::{AsyncBufferedOutput, AsyncClose, AsyncCountingInput,
                AsyncInput, AsyncLimitInput, AsyncOutput,
@@ -808,6 +810,16 @@ async fn main() -> io::Result<()> {
     assert_eq!(&bytes, b"xyz");
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "tokio")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "tokio"))]
+# fn main() {}
 ```
 
 `transfer` depends only on Qubit traits and can be retained unchanged for another ecosystem. Closing a memory output here demonstrates capability invocation; real socket shutdown behavior belongs to its underlying adapter. `AsyncClose` is a separate optional capability, so `AsyncOutput` alone does not permit closing. A successful flush does not mean transport shutdown, remote business completion, or persistence.
@@ -824,8 +836,10 @@ futures = "0.3"
 
 This complete program demonstrates both directions using `futures` memory streams and its executor. Run `cargo run`; assertions pass without terminal output. Executor selection belongs to the application; the library does not require `futures::executor`.
 
-<!-- example: futures profile=futures mode=run -->
 ```rust
+# #[cfg(feature = "futures-io")]
+# mod doc_example {
+# #![cfg(feature = "futures-io")]
 use std::io;
 use qubit_io::{AsyncInput, AsyncOutput, FuturesAsyncRead,
                FuturesInput, FuturesOutput};
@@ -847,6 +861,16 @@ fn main() -> io::Result<()> {
         Ok(())
     })
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "futures-io")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "futures-io"))]
+# fn main() {}
 ```
 
 Adapter directions are listed below. All ecosystem bridges are byte-only:
@@ -864,8 +888,10 @@ Reverse writer adapters additionally require inner `AsyncClose` to satisfy the e
 
 Convenience methods such as `read_async` and `write_fully_async` require `Unpin`. Use `PinnedAsyncInputExt` and `PinnedAsyncOutputExt` directly on a pinned borrow when you want to operate on a pinned `!Unpin` stream or trait object. When you need to own a pinned box and compose it with wrappers, use `BoxAsyncInput::from_pin` or `BoxAsyncOutput::from_pin`; these constructors preserve the inner position without allocating or unpinning it. This program reads a prefix, extracts the pinned input, then wraps it again and continues from the same position:
 
-<!-- example: pinned profile=tokio mode=run -->
 ```rust
+# #[cfg(feature = "tokio")]
+# mod doc_example {
+# #![cfg(feature = "tokio")]
 use std::io;
 use std::pin::Pin;
 use qubit_io::{AsyncCountingInput, AsyncInput, BoxAsyncInput, TokioInput};
@@ -887,13 +913,22 @@ async fn main() -> io::Result<()> {
     assert_eq!(input.items_read(), 2);
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "tokio")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "tokio"))]
+# fn main() {}
 ```
 
 The output counterpart is `BoxAsyncOutput::from_pin`. It preserves the inner output's capabilities: closing remains available when the inner type implements `AsyncClose`.
 
 `AsyncBufferedInput` and `AsyncBufferedOutput` also expose pinned window methods for `!Unpin` inner streams. The input window can be inspected through a shared reference, consumed with `consume_pinned`, and retained while `try_reserve_capacity_pinned` grows storage. The output window is `(storage, index, count)`; its writable range is `storage[index..index + count]`. After initializing items in that range, call `advance_pinned`. Both reserve methods can return an allocation error and may panic if item initialization or cloning panics. The unsafe consume/advance calls require their counts to fit the current unread/spare item windows.
 
-<!-- example: pinned-buffer-windows profile=core mode=run -->
 ```rust
 use qubit_io::{AsyncBufferedInput, AsyncBufferedOutput, AsyncInput, AsyncOutput};
 use std::cell::Cell;

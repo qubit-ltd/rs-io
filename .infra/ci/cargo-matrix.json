@@ -24,6 +24,13 @@
       "commands": ["check", "test", "doc"],
       "defaultFeatures": false,
       "features": ["tokio"]
+    },
+    {
+      "name": "public-docs-all-optional-features",
+      "commands": ["test"],
+      "defaultFeatures": false,
+      "features": ["digest", "tokio", "futures-io"],
+      "os": ["linux", "macos", "windows"]
     }
   ]
 }

@@ -56,7 +56,6 @@ qubit-io = "0.19.1"
 
 `Records` 和 `Collected` 是本例自行实现的内存适配器，不是库内置类型。阅读时可以先看 `map_sales` 与 `main`；第 11 章解释底层实现契约。
 
-<!-- example: objects profile=core mode=run -->
 ```rust
 use std::io;
 use qubit_io::{BufferedInput, BufferedOutput, CountingInput, CountingOutput,
@@ -192,7 +191,6 @@ fn main() -> io::Result<()> {
 
 下例是独立的 `src/main.rs`：先接受短输入，再演示精确读取失败后的输入位置。
 
-<!-- example: basic profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind};
 use qubit_io::{Input, Output};
@@ -233,7 +231,6 @@ fn main() -> io::Result<()> {
 下面的独立程序同时展示参数约束和返回值写法。输出借用目标向量，通过 trait 对象传入
 泛型函数，最后借助 `OutputRef` 转成标准库写接口，追加一个字节：
 
-<!-- example: byte-traits profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, Write};
 use qubit_io::{ByteInput, ByteOutput, CountingOutput, Output, OutputRef};
@@ -303,7 +300,6 @@ fn main() -> io::Result<()> {
 下面是供调用方接入的 API 定义片段，分别展示同步字符操作、异步字符读取和异步字节写入。
 具体流由调用方提供；异步调用还需要已固定的借用和任务上下文：
 
-<!-- example: character-poll profile=core mode=compile -->
 ```rust
 use std::io;
 use std::pin::Pin;
@@ -348,7 +344,6 @@ fn poll_bytes<O: AsyncByteOutput + ?Sized>(
 
 反方向使用 `input.into_std_read()`、`output.into_std_write()`，得到 `StdRead`、`StdWrite`。转换消费原值；通过 `InputRef`、`OutputRef` 包装借用后再转换，可以保留原对象的所有权。下面的独立程序演示双向接入，并使用限定调用解决方法同名问题：
 
-<!-- example: std profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, Read, Write};
 use qubit_io::{Input, InputRef, Output};
@@ -393,7 +388,6 @@ fn main() -> io::Result<()> {
 
 输入可能预读。`unread()`、`unread_len()` 查看尚未交给调用方的元素；`fill_more`、`fill_until` 可以补充缓冲，`ensure_available` 在无法取得所需数量时返回错误。`into_parts()` 不执行 I/O，返回底层输入和 `Buffer`，后者的 `readable()` 是必须先处理的未读窗口。`fill_until(n)` 在 EOF 且不足 `n` 项时返回 `false`，并保留未读尾部；`ensure_available(n)` 则返回 `UnexpectedEof` 并消费这个不足窗口。同步与异步输入缓冲遵循相同区别。需要保留截断内容时使用 `fill_until`；`ensure_available` 失败后不要假设窗口仍然存在。
 
-<!-- example: buffer-eof-recovery profile=core mode=run -->
 ```rust
 use std::io;
 use std::io::Cursor;
@@ -417,7 +411,6 @@ fn main() -> io::Result<()> {
 
 输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。`Pending` 表示依据正常返回的写入结果尚未报告写出的窗口；`Indeterminate` 表示底层 I/O 调用曾 panic，缓冲中的元素可能已经产生副作用，不能盲目重放。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
 
-<!-- example: buffer profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor};
 use qubit_io::{BufferedInput, BufferedOutput, Input, Output};
@@ -468,7 +461,6 @@ fn main() -> io::Result<()> {
 
 下面的独立程序比较两个观测位置，并检查额度耗尽后的结果：
 
-<!-- example: order profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind};
 use qubit_io::{BufferedInput, CountingInput, Input, LimitInput,
@@ -516,7 +508,6 @@ fn main() -> io::Result<()> {
 
 `ChecksumInput`、`ChecksumOutput` 接受调用方提供的 `std::hash::Hasher`，只处理 `u8`。它们将成功传输的字节前缀传给 hasher，`checksum()` 返回当前 `u64` 值。每次成功的非空传输都会将该次前缀传给 `Hasher::write`，因此校验和可能受传输分块和 hasher 实现影响。空操作和零进展不会更新 hasher。若需要不受传输分块影响的内容摘要，请使用 `Digest` 包装器。下面用 `DefaultHasher` 演示接口，不将其数值作为稳定的跨版本文件格式或密码学摘要：
 
-<!-- example: checksum profile=core mode=run -->
 ```rust
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
@@ -546,8 +537,10 @@ sha2 = "0.11"
 
 `DigestInput`、`DigestOutput` 接受 `digest::Digest` 实现；当前接口版本为 `digest 0.11`，基于 0.10 的算法不能直接混用。以下独立程序计算整个剩余输入的指纹，再验证输出摘要：
 
-<!-- example: digest profile=digest mode=run -->
 ```rust
+# #[cfg(feature = "digest")]
+# mod doc_example {
+# #![cfg(feature = "digest")]
 use std::io::{self, Cursor};
 use qubit_io::{DigestInput, DigestOutput, Output};
 use sha2::{Digest, Sha256};
@@ -567,6 +560,16 @@ fn main() -> io::Result<()> {
     assert_eq!(written_digest, fingerprint);
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "digest")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "digest"))]
+# fn main() {}
 ```
 
 选择方法时先确定需要覆盖哪些数据：
@@ -595,7 +598,6 @@ fn main() -> io::Result<()> {
 
 下面的独立字节示例展示正常镜像和分支额度不足。即使分支写入失败，tee 仍返回主路已报告的进度；后续非空传输、输出刷新、`branch_error()` 或 `into_parts()` 可以观察到锁存的分支错误。有限输入的最后一次精确读取可能不会再发起下一次读取来报告错误，因此处理结束前要主动查询错误。
 
-<!-- example: tee profile=core mode=run -->
 ```rust
 use std::io::{self, ErrorKind};
 use qubit_io::{LimitOutput, Output, TeeOutput};
@@ -652,7 +654,6 @@ seek 也要选对语义：普通 `TeeInput` 仅定位来源；`TeeInput::with_sy
 
 下面的独立程序先临时读取开头并恢复位置，再验证泛型有界复制的超限行为：
 
-<!-- example: seek profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind, SeekFrom};
 use qubit_io::{Input, PositionGuard, Seekable, Streams};
@@ -714,7 +715,6 @@ fn main() -> io::Result<()> {
 
 下面的独立程序观察超限后的位置和输出，不假设错误意味着回滚：
 
-<!-- example: limited profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, ErrorKind};
 use qubit_io::std_io::ext::ReadExt;
@@ -757,8 +757,10 @@ tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 
 将下列完整程序保存为 `src/main.rs`，执行 `cargo run`。它把三个字节传入缓冲输出，显式刷新、关闭并检查结果；最后演示反向适配：
 
-<!-- example: async profile=tokio mode=run -->
 ```rust
+# #[cfg(feature = "tokio")]
+# mod doc_example {
+# #![cfg(feature = "tokio")]
 use std::io;
 use qubit_io::{AsyncBufferedOutput, AsyncClose, AsyncCountingInput,
                AsyncInput, AsyncLimitInput, AsyncOutput,
@@ -797,6 +799,16 @@ async fn main() -> io::Result<()> {
     assert_eq!(&bytes, b"xyz");
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "tokio")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "tokio"))]
+# fn main() {}
 ```
 
 `transfer` 的算法仅依赖 Qubit trait，使用其他生态时可原样保留。此处关闭内存输出只是演示能力调用；实际 socket 的关闭行为由底层适配器决定。`AsyncClose` 是独立的可选能力，不能只凭 `AsyncOutput` 就调用关闭。flush 成功不等于 transport shutdown，更不证明远端业务处理完成或数据已持久化。
@@ -813,8 +825,10 @@ futures = "0.3"
 
 以下完整程序用 `futures` 的内存流和执行器演示双向接入；执行 `cargo run` 后断言通过，无终端输出。执行器由应用选择，库本身不要求 `futures::executor`。
 
-<!-- example: futures profile=futures mode=run -->
 ```rust
+# #[cfg(feature = "futures-io")]
+# mod doc_example {
+# #![cfg(feature = "futures-io")]
 use std::io;
 use qubit_io::{AsyncInput, AsyncOutput, FuturesAsyncRead,
                FuturesInput, FuturesOutput};
@@ -836,6 +850,16 @@ fn main() -> io::Result<()> {
         Ok(())
     })
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "futures-io")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "futures-io"))]
+# fn main() {}
 ```
 
 适配器方向如下；所有生态桥接都只用于字节：
@@ -853,8 +877,10 @@ fn main() -> io::Result<()> {
 
 普通 `read_async`、`write_fully_async` 等便利方法要求 `Unpin`。需要直接操作已固定的 `!Unpin` 流或 trait object 时，可在 pinned borrow 上使用 `PinnedAsyncInputExt`、`PinnedAsyncOutputExt`。需要拥有 pinned box 并与包装器组合时，可使用 `BoxAsyncInput::from_pin` 或 `BoxAsyncOutput::from_pin`；它们不会分配或解除固定，也会保留底层位置。下面的程序先读取前缀，再取出 pinned input 并重新包装，继续从原位置读取：
 
-<!-- example: pinned profile=tokio mode=run -->
 ```rust
+# #[cfg(feature = "tokio")]
+# mod doc_example {
+# #![cfg(feature = "tokio")]
 use std::io;
 use std::pin::Pin;
 use qubit_io::{AsyncCountingInput, AsyncInput, BoxAsyncInput, TokioInput};
@@ -876,13 +902,22 @@ async fn main() -> io::Result<()> {
     assert_eq!(input.items_read(), 2);
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "tokio")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "tokio"))]
+# fn main() {}
 ```
 
 输出可使用对应的 `BoxAsyncOutput::from_pin`。内部类型实现 `AsyncClose` 时，适配后的输出仍保留关闭能力。
 
 `AsyncBufferedInput` 和 `AsyncBufferedOutput` 也为底层 `!Unpin` 流提供 pinned 窗口方法。输入窗口可通过共享引用查看，使用 `consume_pinned` 消费，并在 `try_reserve_capacity_pinned` 扩大存储时保留未读项。输出窗口的形式为 `(storage, index, count)`，可写范围是 `storage[index..index + count]`；初始化该范围中的元素后调用 `advance_pinned`。两个 reserve 方法都可能返回分配错误；元素初始化或克隆 panic 时也可能 panic。unsafe consume/advance 调用要求数量不超过当前未读/空闲元素窗口。
 
-<!-- example: pinned-buffer-windows profile=core mode=run -->
 ```rust
 use qubit_io::{AsyncBufferedInput, AsyncBufferedOutput, AsyncInput, AsyncOutput};
 use std::cell::Cell;

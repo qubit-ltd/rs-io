@@ -4,7 +4,7 @@
 [![Coverage](https://img.shields.io/endpoint?url=https://qubit-ltd.github.io/rs-io/coverage-badge.json)](https://qubit-ltd.github.io/rs-io/coverage/)
 [![Crates.io](https://img.shields.io/crates/v/qubit-io.svg?color=blue)](https://crates.io/crates/qubit-io)
 [![Rust](https://img.shields.io/badge/rust-1.94+-blue.svg?logo=rust)](https://www.rust-lang.org)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![中文文档](https://img.shields.io/badge/文档-中文版-blue.svg)](README.zh_CN.md)
 
 Qubit IO provides a generic input/output stream system for Rust, built around
@@ -60,7 +60,6 @@ This complete program uses application-defined in-memory record adapters.
 Qubit IO supplies the traits, buffer, limit, counters, and checked read/write
 helpers:
 
-<!-- example: sales-pipeline profile=core mode=run -->
 ```rust
 use std::io;
 use qubit_io::{
@@ -176,7 +175,6 @@ Use `ByteInput` and `ByteOutput` when an API transfers bytes. They provide
 shorter bounds for `Input<Item = u8>` and `Output<Item = u8>`, respectively,
 with the same inherited operations:
 
-<!-- example: byte-bounds profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor};
 use qubit_io::{ByteInput, ByteOutput};
@@ -235,7 +233,6 @@ and `Vec<u8>` can therefore participate without an extra input/output adapter.
 In the reverse direction, `StdRead` and `StdWrite` expose Qubit byte streams
 through the standard traits:
 
-<!-- example: standard-bridge profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, Read};
 use qubit_io::{CountingInput, Input, Output, StdRead};
@@ -318,8 +315,10 @@ qubit-io = { version = "0.19", features = ["digest"] }
 sha2 = "0.11"
 ```
 
-<!-- example: digest-fingerprint profile=digest mode=run -->
 ```rust
+# #[cfg(feature = "digest")]
+# mod doc_example {
+# #![cfg(feature = "digest")]
 use std::io::{self, Cursor};
 use qubit_io::DigestInput;
 use sha2::{Digest, Sha256};
@@ -330,6 +329,16 @@ fn main() -> io::Result<()> {
     assert_eq!(fingerprint, Sha256::digest(b"hello world"));
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "digest")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "digest"))]
+# fn main() {}
 ```
 
 `digest_all` reads from the current position to EOF using a fixed-size buffer;
@@ -363,8 +372,10 @@ qubit-io = { version = "0.19", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 ```
 
-<!-- example: tokio-reader profile=tokio mode=run -->
 ```rust
+# #[cfg(feature = "tokio")]
+# mod doc_example {
+# #![cfg(feature = "tokio")]
 use std::io;
 use qubit_io::{AsyncCountingInput, AsyncInput, TokioInput};
 
@@ -385,6 +396,16 @@ async fn main() -> io::Result<()> {
     assert_eq!(input.bytes_read(), 4);
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "tokio")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "tokio"))]
+# fn main() {}
 ```
 
 The algorithm depends on `AsyncInput`, while the application selects Tokio.
@@ -464,7 +485,7 @@ cargo test --all-features
 
 Copyright (c) 2025 - 2026. Haixing Hu. All rights reserved.
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the
+Licensed under the Apache License, Version 2.0. See [LICENSE](https://www.apache.org/licenses/LICENSE-2.0) for the
 full license text.
 
 ## Contributing

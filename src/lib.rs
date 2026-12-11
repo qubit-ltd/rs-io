@@ -34,6 +34,17 @@
 //! The concrete trait definitions and wrapper types live in dedicated modules
 //! and are re-exported from the crate root for ergonomic use.
 
+#![doc = concat!(
+    "\n\n",
+    include_str!("../README.md"),
+    "\n\n",
+    include_str!("../README.zh_CN.md"),
+    "\n\n",
+    include_str!("../doc/user_guide.md"),
+    "\n\n",
+    include_str!("../doc/user_guide.zh_CN.md"),
+)]
+
 #[cfg(test)]
 mod tests;
 

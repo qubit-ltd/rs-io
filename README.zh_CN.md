@@ -4,7 +4,7 @@
 [![Coverage](https://img.shields.io/endpoint?url=https://qubit-ltd.github.io/rs-io/coverage-badge.json)](https://qubit-ltd.github.io/rs-io/coverage/)
 [![Crates.io](https://img.shields.io/crates/v/qubit-io.svg?color=blue)](https://crates.io/crates/qubit-io)
 [![Rust](https://img.shields.io/badge/rust-1.94+-blue.svg?logo=rust)](https://www.rust-lang.org)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![English Document](https://img.shields.io/badge/Document-English-blue.svg)](README.md)
 
 Qubit IO 为 Rust 提供了一套以 `Input` 和 `Output` 为核心的泛型输入输出流系统。
@@ -54,7 +54,6 @@ qubit-io = "0.19"
 下面是完整的可运行程序。内存中的记录源和接收端由示例自行实现；流接口、缓冲、限量、
 计数以及检查边界的读写方法由 Qubit IO 提供：
 
-<!-- example: sales-pipeline profile=core mode=run -->
 ```rust
 use std::io;
 use qubit_io::{
@@ -167,7 +166,6 @@ fn main() -> io::Result<()> {
 API 只处理字节时，可以用 `ByteInput`、`ByteOutput` 分别简写
 `Input<Item = u8>`、`Output<Item = u8>` 约束，读写方法仍由原来的接口提供：
 
-<!-- example: byte-bounds profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor};
 use qubit_io::{ByteInput, ByteOutput};
@@ -220,7 +218,6 @@ fn main() -> io::Result<()> {
 `Cursor`、`Vec<u8>` 等类型可以直接接入，无需再套一层输入输出适配器。
 反过来，`StdRead` 和 `StdWrite` 可以将 Qubit 字节流交给使用标准库接口的代码：
 
-<!-- example: standard-bridge profile=core mode=run -->
 ```rust
 use std::io::{self, Cursor, Read};
 use qubit_io::{CountingInput, Input, Output, StdRead};
@@ -292,8 +289,10 @@ qubit-io = { version = "0.19", features = ["digest"] }
 sha2 = "0.11"
 ```
 
-<!-- example: digest-fingerprint profile=digest mode=run -->
 ```rust
+# #[cfg(feature = "digest")]
+# mod doc_example {
+# #![cfg(feature = "digest")]
 use std::io::{self, Cursor};
 use qubit_io::DigestInput;
 use sha2::{Digest, Sha256};
@@ -304,6 +303,16 @@ fn main() -> io::Result<()> {
     assert_eq!(fingerprint, Sha256::digest(b"hello world"));
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "digest")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "digest"))]
+# fn main() {}
 ```
 
 `digest_all` 使用固定大小的缓冲，从当前位置读到 EOF。只有从输入起点开始读取，
@@ -331,8 +340,10 @@ qubit-io = { version = "0.19", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 ```
 
-<!-- example: tokio-reader profile=tokio mode=run -->
 ```rust
+# #[cfg(feature = "tokio")]
+# mod doc_example {
+# #![cfg(feature = "tokio")]
 use std::io;
 use qubit_io::{AsyncCountingInput, AsyncInput, TokioInput};
 
@@ -353,6 +364,16 @@ async fn main() -> io::Result<()> {
     assert_eq!(input.bytes_read(), 4);
     Ok(())
 }
+# pub fn run_example() {
+#     main().unwrap();
+# }
+# }
+# #[cfg(feature = "tokio")]
+# fn main() {
+#     doc_example::run_example();
+# }
+# #[cfg(not(feature = "tokio"))]
+# fn main() {}
 ```
 
 读取函数依赖 `AsyncInput`，Tokio 由应用选择。使用 `futures-io` 的调用方可以传入
@@ -429,7 +450,7 @@ cargo test --all-features
 Copyright (c) 2025 - 2026. Haixing Hu. All rights reserved.
 
 本项目基于 Apache License 2.0 授权。完整许可证文本请参阅
-[LICENSE](LICENSE)。
+[LICENSE](https://www.apache.org/licenses/LICENSE-2.0)。
 
 ## 贡献
 
