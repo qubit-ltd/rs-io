@@ -1,6 +1,6 @@
 [package]
 name = "qubit-io"
-version = "0.19.7"
+version = "0.19.8"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Haixing Hu <starfish.hu@gmail.com>"]
@@ -47,9 +47,10 @@ tokio = ["dep:tokio"]
 
 [dependencies]
 digest = { version = "^0.11", optional = true, default-features = false }
-qubit-utils = "^0.3"
 futures-io = { version = "^0.3", optional = true }
 tokio = { version = "^1.54", features = ["io-util"], optional = true }
+
+qubit-utils = "^0.3"
 
 [dev-dependencies]
 sha2 = "^0.11"
