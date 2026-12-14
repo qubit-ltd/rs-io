@@ -12,17 +12,24 @@ use crate::Buffer;
 /// output.
 ///
 /// `Pending` contains items not reported as written when every inner write
-/// returned a determinate result. An underlying `Ok(0)` is converted by the
-/// wrapper to `WriteZero` after recording zero progress, so the retained
-/// suffix remains pending. An underlying call that directly returns an error
-/// with kind `WriteZero` is passed through and leaves recovery indeterminate,
-/// like any other non-`Interrupted` write error.
+/// returned a determinate result. An underlying `Ok(0)` while draining buffered
+/// items or while `write_fully` still needs progress is converted by the
+/// wrapper to `WriteZero` after recording zero progress. A suffix already in
+/// the buffer remains pending; a large `write_fully` request sent directly to
+/// the inner output remains owned by the caller. A large single `write`
+/// delegated directly to the inner output instead passes through `Ok(0)`. An
+/// underlying call that directly returns an error with kind `WriteZero` is
+/// passed through and leaves recovery indeterminate, like any other
+/// non-`Interrupted` write error.
 ///
-/// `Indeterminate` means an underlying I/O call unwound, a write returned a
-/// non-`Interrupted` error, or a write reported an impossible count. The call
-/// may have produced external effects that cannot be matched to the retained
-/// buffer. Use `into_parts()` and reconcile those effects externally before
-/// deciding whether any retained items can be replayed.
+/// `Indeterminate` means an underlying write, flush, position query, or seek
+/// unwound; a write returned a non-`Interrupted` error; or a write reported an
+/// impossible count. The call may have produced external effects that cannot
+/// be matched to the retained buffer. A normally returned flush, position
+/// query, or seek error does not itself change this status, though an ordinary
+/// seek first drains pending items. `Current(0)` queries position without
+/// draining. Use `into_parts()` and reconcile external effects before deciding
+/// whether any retained items can be replayed, even when the buffer is empty.
 ///
 /// # Type Parameters
 ///

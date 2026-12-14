@@ -301,10 +301,17 @@ buffered output cannot perform asynchronous I/O. The
 recovery of unread or pending items.
 
 Synchronous buffered output exposes recovery as `Pending` or `Indeterminate`.
-The latter follows an inner write panic, non-interrupted error, or impossible count;
-check external side effects before deciding whether any retained items can be
-replayed. See the user guide for the
-recovery path and its limits.
+A large single `write` delegated to the inner output passes through `Ok(0)`;
+draining buffered items or `write_fully` converts `Ok(0)` to `WriteZero` only
+when more progress is required. When `write_fully` bypasses the buffer, its
+request remains with the caller; when draining buffered items, the unwritten
+suffix remains `Pending`. A directly returned non-`Interrupted` write error,
+including `WriteZero`, an impossible count, or an unwind during write, flush,
+position query, or seek makes recovery indeterminate. Normally returned flush,
+position, and seek errors do not themselves change recovery status. Ordinary
+seeking drains first; `Current(0)` does not. Reconcile external effects before
+replaying retained items, even when the buffer is empty. See the user guide for
+details.
 
 ### Content digests
 

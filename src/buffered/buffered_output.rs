@@ -320,8 +320,9 @@ where
     /// # Returns
     ///
     /// Returns the wrapped output and the recovery state holding items in
-    /// logical write order. An underlying I/O unwind, non-`Interrupted` write
-    /// error, or impossible write count yields
+    /// logical write order. An unwind during an underlying write, flush,
+    /// position query, or seek; a non-`Interrupted` write error; or an
+    /// impossible write count yields
     /// [`BufferedOutputRecovery::Indeterminate`]. Reconcile external effects
     /// before deciding whether retained items can be replayed; this remains
     /// necessary even when the returned buffer is empty.
@@ -449,7 +450,8 @@ where
     /// # Returns
     ///
     /// Returns the number of items accepted. Buffered writes return `count`;
-    /// direct writes return the item count reported by the wrapped writer.
+    /// direct writes return the item count reported by the wrapped writer,
+    /// including a direct `Ok(0)`.
     ///
     /// # Errors
     ///
@@ -457,7 +459,8 @@ where
     /// large input directly to the wrapped writer. Flush failures include
     /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
     /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
-    /// it reports more items than the requested range contained. Returns
+    /// it reports more items than the requested range contained. A large
+    /// request bypassing the buffer passes through `Ok(0)` unchanged. Returns
     /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
     /// recovery.
     ///
@@ -498,7 +501,9 @@ where
     ///
     /// # Returns
     ///
-    /// Returns the number of items accepted from `input`.
+    /// Returns the number of items accepted from `input`. A large request
+    /// delegated directly to the wrapped writer returns its count unchanged,
+    /// including `Ok(0)`.
     ///
     /// # Errors
     ///
@@ -506,7 +511,8 @@ where
     /// large input directly to the wrapped writer. Returns
     /// [`ErrorKind::InvalidData`] if the wrapped writer reports accepting more
     /// items than requested, or [`ErrorKind::Other`] if an inner I/O operation
-    /// has indeterminate recovery.
+    /// has indeterminate recovery. A directly returned non-`Interrupted` write
+    /// error makes recovery indeterminate.
     ///
     /// # Panics
     ///
@@ -542,7 +548,9 @@ where
     /// large input directly to the wrapped writer. Flush failures include
     /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
     /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
-    /// it reports more items than the requested range contained. Returns
+    /// it reports more items than the requested range contained. For a large
+    /// request bypassing the buffer, `Ok(0)` also becomes `WriteZero` when more
+    /// progress is required, while the caller retains the request. Returns
     /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
     /// recovery.
     ///
@@ -585,9 +593,13 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any I/O error produced while flushing pending items or writing a
-    /// large input directly to the wrapped writer, or [`ErrorKind::Other`] if
-    /// an inner I/O operation has indeterminate recovery.
+    /// Returns [`ErrorKind::WriteZero`] if the wrapped writer returns `Ok(0)`
+    /// while more progress is required, any I/O error produced while flushing
+    /// pending items or writing a large input directly, or [`ErrorKind::Other`] if
+    /// an inner I/O operation has indeterminate recovery. A large request
+    /// bypassing the buffer gets wrapper-generated `WriteZero` when the wrapped
+    /// writer returns `Ok(0)` and progress is still required; that request
+    /// remains with the caller rather than the recovery buffer.
     ///
     /// # Panics
     ///
@@ -696,7 +708,9 @@ where
     /// write error, including `WriteZero`, is passed through and leaves
     /// recovery indeterminate unless it is `Interrupted`. After a successful
     /// drain, a normally returned error from [`Seekable::seek_to`] is passed
-    /// through and does not make recovery indeterminate. Returns
+    /// through and does not make recovery indeterminate. A position query
+    /// error from `Current(0)` has the same rule, and that request does not
+    /// drain the buffer. Returns
     /// [`ErrorKind::Other`] if recovery is already indeterminate on entry.
     ///
     /// # Panics
@@ -1038,13 +1052,15 @@ where
     ///
     /// # Returns
     ///
-    /// Returns the number of items accepted.
+    /// Returns the number of items accepted. A large request delegated directly
+    /// to the wrapped writer returns its count unchanged, including `Ok(0)`.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::WriteZero`] if pending items cannot be drained or
     /// [`ErrorKind::InvalidData`] if the wrapped output reports an invalid
-    /// count. Other errors are propagated from the wrapped output.
+    /// count. Other errors are propagated from the wrapped output. A directly
+    /// returned non-`Interrupted` write error makes recovery indeterminate.
     ///
     /// # Panics
     ///
@@ -1100,9 +1116,11 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::WriteZero`] if the wrapped output cannot make
-    /// progress or [`ErrorKind::InvalidData`] if it reports an invalid count.
-    /// Other errors are propagated from the wrapped output.
+    /// Returns [`ErrorKind::WriteZero`] if the wrapped output returns `Ok(0)`
+    /// while more progress is required or pending items cannot be drained, or
+    /// [`ErrorKind::InvalidData`] if it reports an invalid count. Other errors
+    /// are propagated from the wrapped output. A large request bypassing the
+    /// buffer remains with the caller rather than the recovery buffer.
     ///
     /// # Panics
     ///

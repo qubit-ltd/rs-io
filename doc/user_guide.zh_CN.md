@@ -411,7 +411,7 @@ fn main() -> io::Result<()> {
 ```
 
 
-输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。`Pending` 表示依据正常返回的写入结果尚未报告写出的窗口；`Indeterminate` 表示底层 I/O 调用曾 panic，缓冲中的元素可能已经产生副作用，不能盲目重放。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
+输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。`Pending` 表示依据正常返回的写入结果尚未报告写出的窗口；`Indeterminate` 表示底层写入返回非 `Interrupted` 错误或不可能的计数，或写入、flush、位置查询、seek 调用 unwind。此类调用可能已产生外部副作用，因此不能盲目重放。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
 
 ```rust
 use std::io::{self, Cursor};
@@ -445,9 +445,9 @@ fn main() -> io::Result<()> {
 }
 ```
 
-这些输出状态和中毒行为描述的是同步 `BufferedOutput`。已确认写出的前缀会从待写窗口移除，不要重发整批数据。若底层写入返回 `Ok(0)`，包装器会在记录已知零进度后生成 `WriteZero`，未写后缀仍处于 `Pending`。若底层直接返回错误且错误类型为 `WriteZero`，该错误会原样透传，恢复状态为 `Indeterminate`，与其他非 `Interrupted` 写入错误相同。报告超出请求数量的写入也会使恢复状态无法确定。底层写入、flush、位置查询或 seek 调用 unwind 时，同样会使恢复状态无法确定。
+这些输出状态和中毒行为描述的是同步 `BufferedOutput`。已确认写出的前缀会从待写窗口移除，不要重发整批数据。委托给底层的大块单次 `write` 会原样透传底层的 `Ok(0)`。排空缓冲或 `write_fully` 仍需进度时，底层 `Ok(0)` 才会使包装器在记录已知零进度后生成 `WriteZero`。排空已有缓冲时，未写后缀会保留在 `Pending`；`write_fully` 的大块请求若绕过缓冲，则仍由调用者持有，不会存入恢复缓冲。若底层直接返回错误且错误类型为 `WriteZero`，该错误会原样透传，恢复状态为 `Indeterminate`，与其他非 `Interrupted` 写入错误相同。报告超出请求数量的写入也会使恢复状态无法确定。底层写入、flush、位置查询或 seek 调用 unwind 时，同样会使恢复状态无法确定。
 
-底层 flush 或 seek 正常返回的错误发生在缓冲排空后，会原样透传，单独看不会使恢复状态无法确定。排空待写数据时的失败则不同：底层直接返回非 `Interrupted` 写入错误或报告超量会使恢复状态无法确定；底层返回 `Ok(0)` 后由包装器生成的 `WriteZero` 则保留待写后缀。恢复状态为 `Indeterminate` 时，使用 `into_parts()`，并在决定是否安全重放前核对外部副作用。即使返回的缓冲为空，也必须核对，因为无法从缓冲推断已完成的副作用。正常完成时应显式调用 `flush` 并检查结果。
+底层 flush、位置查询或 seek 正常返回的错误会原样透传，单独看不会使恢复状态无法确定。普通定位会先排空待写数据；`Current(0)` 查询位置但不排空。排空待写数据时的失败则不同：底层直接返回非 `Interrupted` 写入错误或报告超量会使恢复状态无法确定；底层返回 `Ok(0)` 后由包装器生成的 `WriteZero` 则保留待写后缀。恢复状态为 `Indeterminate` 时，使用 `into_parts()`，并在决定是否安全重放前核对外部副作用。即使返回的缓冲为空，也必须核对，因为无法从缓冲推断已完成的副作用。正常完成时应显式调用 `flush` 并检查结果。
 
 `AsyncBufferedOutput` 返回 `(inner, Buffer)`，不返回 `BufferedOutputRecovery`，也不记录底层 I/O panic 后的中毒状态。若捕获了 panic，不能仅凭保留窗口判断哪些写入已在外部发生；应核对副作用后再决定是否重试或重放。正常返回的错误和取消仍遵循下文所述的已报告进度规则。这些恢复规则以底层 I/O 调用遵守正常返回合同为前提。
 
