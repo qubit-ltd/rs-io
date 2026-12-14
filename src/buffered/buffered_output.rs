@@ -819,6 +819,22 @@ where
     }
 
     /// Classifies a normally returned inner write result for recovery.
+    ///
+    /// # Parameters
+    ///
+    /// - `result`: The wrapped writer's returned write result.
+    /// - `count`: The maximum number of items requested from the writer.
+    ///
+    /// # Returns
+    ///
+    /// Returns the validated write result and updates whether recovery is
+    /// determinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the wrapped writer's error, or [`ErrorKind::InvalidData`] if it
+    /// reports more items than requested. Both cases leave recovery
+    /// indeterminate unless the error is [`ErrorKind::Interrupted`].
     fn finish_inner_write(&mut self, result: Result<usize>, count: usize) -> Result<usize> {
         match result {
             Ok(written) => {
