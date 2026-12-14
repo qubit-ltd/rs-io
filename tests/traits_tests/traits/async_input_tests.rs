@@ -13,8 +13,7 @@ use std::io::ErrorKind;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -256,7 +255,7 @@ fn test_async_input_pending_registers_waker_without_progress() {
 
     impl Wake for TestWake {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.store_relaxed(true);
         }
     }
 
@@ -275,7 +274,7 @@ fn test_async_input_pending_registers_waker_without_progress() {
         .as_ref()
         .expect("pending read should register the current waker");
     registered_waker.wake_by_ref();
-    assert!(wake_state.0.load(Ordering::Relaxed));
+    assert!(wake_state.0.load_relaxed());
 }
 
 #[test]
@@ -502,7 +501,7 @@ fn test_read_fully_async_yields_after_ready_progress_budget() {
 
     impl Wake for TestWake {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.store_relaxed(true);
         }
     }
 
@@ -514,7 +513,7 @@ fn test_read_fully_async_yields_after_ready_progress_budget() {
     let mut future = ReadFullyFuture::new(Pin::new(&mut input), &mut output);
 
     assert!(Future::poll(Pin::new(&mut future), &mut cx).is_pending());
-    assert!(wake_state.0.load(Ordering::Relaxed));
+    assert!(wake_state.0.load_relaxed());
     assert!(future.items_read() > 0);
     assert!(future.items_read() < ITEM_COUNT);
 
@@ -538,7 +537,7 @@ fn test_read_exactly_async_yields_after_ready_progress_budget() {
 
     impl Wake for TestWake {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.store_relaxed(true);
         }
     }
 
@@ -550,7 +549,7 @@ fn test_read_exactly_async_yields_after_ready_progress_budget() {
     let mut future = ReadExactFuture::new(Pin::new(&mut input), &mut output);
 
     assert!(Future::poll(Pin::new(&mut future), &mut cx).is_pending());
-    assert!(wake_state.0.load(Ordering::Relaxed));
+    assert!(wake_state.0.load_relaxed());
     assert!(future.items_read() > 0);
     assert!(future.items_read() < ITEM_COUNT);
 
