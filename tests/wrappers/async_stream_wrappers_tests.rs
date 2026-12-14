@@ -19,8 +19,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -910,10 +909,10 @@ struct WakeCounter(AtomicUsize);
 
 impl Wake for WakeCounter {
     fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
 }
 
@@ -924,9 +923,9 @@ fn notify_probe(state: &Rc<RefCell<ProbeState>>, stage: ProbeStage, counter: &Wa
         state.ready[index] = true;
         state.wakers[index].take().expect("pending probe must save a waker")
     };
-    let previous = counter.0.load(Ordering::SeqCst);
+    let previous = counter.0.load_seq_cst();
     waker.wake();
-    assert_eq!(previous + 1, counter.0.load(Ordering::SeqCst));
+    assert_eq!(previous + 1, counter.0.load_seq_cst());
 }
 
 fn move_pin_box<T>(value: Pin<Box<T>>) -> Pin<Box<T>> {

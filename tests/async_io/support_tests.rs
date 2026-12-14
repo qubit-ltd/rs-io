@@ -12,14 +12,13 @@ use std::io::ErrorKind;
 use std::io::Result;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncOutput;
 
 #[derive(Default)]
@@ -27,11 +26,11 @@ pub(super) struct BudgetWakeCounter(pub(super) AtomicUsize);
 
 impl Wake for BudgetWakeCounter {
     fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
 }
 

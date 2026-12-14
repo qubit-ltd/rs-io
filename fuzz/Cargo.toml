@@ -2,7 +2,7 @@
 name = "qubit-io-fuzz"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.100.1"
 publish = false
 
 [package.metadata]
@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "^0.4"
+qubit-atomic = { version = "^0.19", path = "../../rs-atomic" }
 qubit-io = { version = "^0.19", path = "../" }
 
 [[bin]]

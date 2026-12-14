@@ -13,8 +13,7 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -243,7 +242,7 @@ struct WakeFlag(AtomicBool);
 
 impl Wake for WakeFlag {
     fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.store_seq_cst(true);
     }
 }
 
@@ -734,11 +733,11 @@ fn test_async_buffered_input_yields_after_bounded_ready_refills() -> io::Result<
     let waker = Waker::from(Arc::clone(&flag));
     let mut cx = Context::from_waker(&waker);
 
-    assert!(!flag.0.load(Ordering::SeqCst));
+    assert!(!flag.0.load_seq_cst());
     assert!(Pin::new(&mut input).poll_fill_until(&mut cx, 65).is_pending());
     assert_eq!(64, input.unread_len());
     assert!(
-        flag.0.swap(false, Ordering::SeqCst),
+        flag.0.seq_cst().swap(false),
         "budget exhaustion should schedule a wake"
     );
 
@@ -914,12 +913,12 @@ fn test_async_buffered_output_yields_after_bounded_ready_drains() -> io::Result<
     assert_eq!(1, complete(output.write_async(&[64]))?);
     assert_eq!(65, output.pending_len());
 
-    assert!(!flag.0.load(Ordering::SeqCst));
+    assert!(!flag.0.load_seq_cst());
     assert!(Pin::new(&mut output).poll_flush(&mut cx).is_pending());
     assert_eq!(1, output.pending_len());
     assert_eq!(64, output.inner().values.len());
     assert!(
-        flag.0.swap(false, Ordering::SeqCst),
+        flag.0.seq_cst().swap(false),
         "budget exhaustion should schedule a wake"
     );
 
