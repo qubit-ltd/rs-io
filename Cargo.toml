@@ -1,13 +1,12 @@
 [package]
 name = "qubit-io"
-version = "0.19.8"
+version = "0.20.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.100.1"
 authors = ["Haixing Hu <starfish.hu@gmail.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/qubit-ltd/rs-io"
 description = "Runtime-neutral synchronous and asynchronous item-stream I/O for Rust"
-homepage = "https://github.com/qubit-ltd/rs-io"
 documentation = "https://docs.rs/qubit-io"
 readme = "README.md"
 keywords = ["io", "async", "stream", "buffer", "qubit"]
@@ -50,7 +49,7 @@ digest = { version = "^0.11", optional = true, default-features = false }
 futures-io = { version = "^0.3", optional = true }
 tokio = { version = "^1.54", features = ["io-util"], optional = true }
 
-qubit-utils = "^0.3"
+qubit-utils = "^0.4"
 
 [dev-dependencies]
 qubit-atomic = { version = "^0.19", path = "../rs-atomic" }

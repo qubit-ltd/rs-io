@@ -3,7 +3,7 @@
 [![Rust CI](https://github.com/qubit-ltd/rs-io/actions/workflows/ci.yml/badge.svg)](https://github.com/qubit-ltd/rs-io/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/endpoint?url=https://qubit-ltd.github.io/rs-io/coverage-badge.json)](https://qubit-ltd.github.io/rs-io/coverage/)
 [![Crates.io](https://img.shields.io/crates/v/qubit-io.svg?color=blue)](https://crates.io/crates/qubit-io)
-[![Rust](https://img.shields.io/badge/rust-1.94+-blue.svg?logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100.1+-blue.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![中文文档](https://img.shields.io/badge/文档-中文版-blue.svg)](README.zh_CN.md)
 
@@ -42,7 +42,7 @@ adapter or digest dependency.
 
 ```toml
 [dependencies]
-qubit-io = "0.19"
+qubit-io = "0.20"
 ```
 
 ## Quick start: process business records
@@ -311,7 +311,7 @@ For a SHA-256 fingerprint, enable `digest` and add a compatible algorithm:
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19", features = ["digest"] }
+qubit-io = { version = "0.20", features = ["digest"] }
 sha2 = "0.11"
 ```
 
@@ -368,7 +368,7 @@ Tokio:
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19", features = ["tokio"] }
+qubit-io = { version = "0.20", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 ```
 

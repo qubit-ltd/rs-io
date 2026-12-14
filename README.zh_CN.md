@@ -3,7 +3,7 @@
 [![Rust CI](https://github.com/qubit-ltd/rs-io/actions/workflows/ci.yml/badge.svg)](https://github.com/qubit-ltd/rs-io/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/endpoint?url=https://qubit-ltd.github.io/rs-io/coverage-badge.json)](https://qubit-ltd.github.io/rs-io/coverage/)
 [![Crates.io](https://img.shields.io/crates/v/qubit-io.svg?color=blue)](https://crates.io/crates/qubit-io)
-[![Rust](https://img.shields.io/badge/rust-1.94+-blue.svg?logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100.1+-blue.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![English Document](https://img.shields.io/badge/Document-English-blue.svg)](README.md)
 
@@ -38,7 +38,7 @@ Rust 类型。库和应用开发者可以直接围绕这些元素编写处理算
 
 ```toml
 [dependencies]
-qubit-io = "0.19"
+qubit-io = "0.20"
 ```
 
 ## 快速开始：处理业务记录流
@@ -285,7 +285,7 @@ tee 会保留主路已经报告的进度。`Ok(n)` 只表示主路传输了 n �
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19", features = ["digest"] }
+qubit-io = { version = "0.20", features = ["digest"] }
 sha2 = "0.11"
 ```
 
@@ -336,7 +336,7 @@ fn main() -> io::Result<()> {
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19", features = ["tokio"] }
+qubit-io = { version = "0.20", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 ```
 
