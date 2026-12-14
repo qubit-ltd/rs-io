@@ -11,11 +11,18 @@ use crate::Buffer;
 /// Describes the recovery status of items retained by a synchronous buffered
 /// output.
 ///
-/// `Pending` is safe to retry according to completed write results. Zero
-/// progress and `Interrupted` writes remain pending.
-/// `Indeterminate` means an inner write panicked, returned a non-interrupted
-/// error, or reported an impossible count, and may have produced external
-/// effects that cannot be matched to the retained buffer.
+/// `Pending` contains items not reported as written when every inner write
+/// returned a determinate result. An underlying `Ok(0)` is converted by the
+/// wrapper to `WriteZero` after recording zero progress, so the retained
+/// suffix remains pending. An underlying call that directly returns an error
+/// with kind `WriteZero` is passed through and leaves recovery indeterminate,
+/// like any other non-`Interrupted` write error.
+///
+/// `Indeterminate` means an underlying I/O call unwound, a write returned a
+/// non-`Interrupted` error, or a write reported an impossible count. The call
+/// may have produced external effects that cannot be matched to the retained
+/// buffer. Use `into_parts()` and reconcile those effects externally before
+/// deciding whether any retained items can be replayed.
 ///
 /// # Type Parameters
 ///
@@ -44,8 +51,8 @@ pub enum BufferedOutputRecovery<T>
 where
     T: Clone + Default,
 {
-    /// Items not reported as written when every inner write outcome was safe
-    /// to retry.
+    /// Items not reported as written when every inner write outcome established
+    /// the completed progress.
     ///
     /// The contained buffer remains in logical write order and may be retried,
     /// subject to any direct changes made through `inner_mut`.
@@ -53,14 +60,15 @@ where
         #[doc = "The retained items in logical write order; they may be retried after accounting for direct changes made through `inner_mut`."]
          Buffer<T>,
     ),
-    /// Items retained after an inner write panicked, returned a
-    /// non-interrupted error, or reported an impossible count.
+    /// Items retained after an underlying I/O call unwound, a write returned a
+    /// non-`Interrupted` error, or a write reported an impossible count.
     ///
-    /// The inner write may have committed any prefix of these items, so
-    /// automatically replaying the buffer could duplicate output. An empty
-    /// buffer does not prove that the inner write had no effects.
+    /// The underlying call may have committed an unknown prefix, so replaying
+    /// the buffer could duplicate output. An empty buffer does not prove that
+    /// the call had no effects. Use `into_parts()` and reconcile external
+    /// effects before deciding whether replay is safe.
     Indeterminate(
-        #[doc = "The retained items whose committed prefix is unknown after an inner write panic, non-interrupted error, or impossible count; replay may duplicate output."]
+        #[doc = "The retained items whose committed prefix is unknown after an underlying I/O unwind, non-Interrupted write error, or impossible write count; replay may duplicate output."]
          Buffer<T>,
     ),
 }
