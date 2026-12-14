@@ -142,6 +142,8 @@ fn parse_declaration(declaration: &str) -> Result<(String, String), String> {
                 parse_features(value)
                     .ok_or_else(|| format!("invalid inline-table features: {declaration}"))?,
             );
+        } else {
+            return Err(format!("unsupported inline-table key {key}: {declaration}"));
         }
     }
     if versions.len() != 1 {
@@ -254,4 +256,59 @@ fn test_rejects_invalid_version_fixtures() {
             "fixture should fail: {label}"
         );
     }
+}
+
+#[test]
+fn test_rejects_invalid_inline_table_fields() {
+    let fixture = version_fixture("0.20", "1.100.1", "0.20.0");
+    let invalid_cases = [
+        (
+            "invalid TOML value",
+            "version = \"0.20.0\", features",
+            "version = @, features",
+        ),
+        (
+            "unknown inline-table key",
+            "version = \"0.20.0\", features",
+            "version = \"0.20.0\", typo = @, features",
+        ),
+        (
+            "unknown feature value",
+            "features = [\"digest\"]",
+            "features = [\"unknown\"]",
+        ),
+        (
+            "duplicate version key",
+            "version = \"0.20.0\", features",
+            "version = \"0.20.0\", version = \"0.20.0\", features",
+        ),
+        (
+            "duplicate features key",
+            "features = [\"digest\"]",
+            "features = [\"digest\"], features = [\"digest\"]",
+        ),
+    ];
+    for (label, original, replacement) in invalid_cases {
+        let malformed = fixture.replacen(original, replacement, 1);
+        assert_ne!(malformed, fixture, "fixture substitution failed: {label}");
+        assert!(
+            check_document(&malformed, "0.20", "1.100.1").is_err(),
+            "fixture should fail: {label}"
+        );
+    }
+}
+
+#[test]
+fn test_out_of_fence_declaration_does_not_count() {
+    let fixture = version_fixture("0.20", "1.100.1", "0.20.0");
+    let outside_fence = fixture.replacen(
+        "```toml\nqubit-io = { version = \"0.20.0\", features = [\"futures-io\"] }\n```",
+        "qubit-io = { version = \"0.20.0\", features = [\"futures-io\"] }",
+        1,
+    );
+    assert_ne!(outside_fence, fixture, "fixture substitution failed");
+    assert!(
+        check_document(&outside_fence, "0.20", "1.100.1").is_err(),
+        "out-of-fence declaration must not satisfy the install example count"
+    );
 }
