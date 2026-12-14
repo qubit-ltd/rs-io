@@ -14,7 +14,6 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -205,12 +204,12 @@ fn test_write_fully_future_pauses_when_ready_budget_is_exhausted() {
     let counter = Arc::new(BudgetWakeCounter::default());
     let waker = Waker::from(Arc::clone(&counter));
     let mut cx = Context::from_waker(&waker);
-    let before = counter.0.load(Ordering::SeqCst);
+    let before = counter.0.load_seq_cst();
 
     assert!(matches!(Future::poll(Pin::new(&mut future), &mut cx), Poll::Pending));
     assert_eq!(64, future.items_written());
     assert!(
-        counter.0.load(Ordering::SeqCst) > before,
+        counter.0.load_seq_cst() > before,
         "budget Pending must schedule another poll"
     );
     assert!(matches!(
