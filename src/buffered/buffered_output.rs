@@ -286,7 +286,7 @@ where
     #[inline(always)]
     #[must_use]
     pub fn spare_raw_parts_mut(&mut self) -> (&mut [O::Item], usize, usize) {
-        assert!(!self.panicked, "buffered output is poisoned after an inner I/O panic");
+        assert!(!self.panicked, "buffered output recovery is indeterminate");
         self.buffer.spare_raw_parts_mut()
     }
 
@@ -385,7 +385,7 @@ where
     /// [`Self::spare_raw_parts_mut`] have been initialized.
     #[inline(always)]
     pub unsafe fn advance(&mut self, count: usize) {
-        assert!(!self.panicked, "buffered output is poisoned after an inner I/O panic");
+        assert!(!self.panicked, "buffered output recovery is indeterminate");
         // SAFETY: The caller guarantees that `count` is within spare capacity.
         unsafe {
             self.buffer.advance(count);
@@ -689,10 +689,10 @@ where
         }
     }
 
-    /// Rejects further operations after an inner I/O call panicked.
+    /// Rejects further operations after an inner write leaves recovery indeterminate.
     fn ensure_not_panicked(&self) -> Result<()> {
         if self.panicked {
-            return Err(Error::other("buffered output is poisoned after an inner I/O panic"));
+            return Err(Error::other("buffered output recovery is indeterminate"));
         }
         Ok(())
     }
