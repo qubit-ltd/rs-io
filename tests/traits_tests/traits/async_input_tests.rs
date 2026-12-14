@@ -13,12 +13,12 @@ use std::io::ErrorKind;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::sync::Arc;
-use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_io::AsyncInput;
 use qubit_io::ReadExactFuture;
 use qubit_io::ReadFullyFuture;
@@ -86,7 +86,7 @@ impl AsyncInput for ScriptedAsyncInput {
 
 #[test]
 fn test_scripted_async_input_preserves_data_suffix_across_small_reads() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![ReadStep::Data(vec![1, 2, 3])]));
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![ReadStep::Data(vec![1, 2, 3])]));
     let mut cx = context();
     let mut output = [0];
 
@@ -113,8 +113,8 @@ fn test_scripted_async_input_zero_length_read_does_not_consume_data() {
     let mut input = Box::pin(ScriptedAsyncInput::new(vec![ReadStep::Data(vec![7])]));
     let mut cx = context();
     let mut empty = [];
-    // SAFETY: The empty destination and zero count require no memory access; the
-    // pinned input stays in place.
+    // SAFETY: The empty destination and zero count require no memory access;
+    // the pinned input stays in place.
     assert!(matches!(
         unsafe { AsyncInput::poll_read_unchecked(input.as_mut(), &mut cx, &mut empty, 0, 0) },
         Poll::Ready(Ok(0))
@@ -137,8 +137,8 @@ fn test_scripted_async_input_zero_length_read_does_not_consume_pending_or_error(
     ]));
     let mut cx = context();
     let mut empty = [];
-    // SAFETY: The empty destination and zero count require no memory access; the
-    // pinned input stays in place.
+    // SAFETY: The empty destination and zero count require no memory access;
+    // the pinned input stays in place.
     assert!(matches!(
         unsafe { AsyncInput::poll_read_unchecked(input.as_mut(), &mut cx, &mut empty, 0, 0) },
         Poll::Ready(Ok(0))
@@ -201,7 +201,7 @@ fn context() -> Context<'static> {
 
 #[test]
 fn test_async_input_is_object_safe_and_defaults_to_unbuffered() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![]));
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![]));
     let input: Pin<&mut dyn AsyncInput<Item = u8>> = input.as_mut();
 
     assert!(!input.is_buffered());
@@ -236,7 +236,7 @@ fn test_async_input_zero_length_read_does_not_poll_inner() {
 #[test]
 fn test_async_input_poll_read_rejects_forbidden_error_kinds() {
     for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
-        let mut input = Box::pin(ScriptedAsyncInput::new(vec![ReadStep::Error(kind)]));
+        let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![ReadStep::Error(kind)]));
         let mut output = [0_u8; 1];
         let mut cx = context();
 
@@ -279,7 +279,7 @@ fn test_async_input_pending_registers_waker_without_progress() {
 
 #[test]
 fn test_read_async_preserves_pending_then_returns_partial_read() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![
         ReadStep::Pending,
         ReadStep::Data(vec![1, 2]),
     ]));
@@ -298,7 +298,7 @@ fn test_read_async_preserves_pending_then_returns_partial_read() {
 
 #[test]
 fn test_read_fully_async_handles_pending_partial_and_eof() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![
         ReadStep::Data(vec![1, 2]),
         ReadStep::Pending,
         ReadStep::Data(vec![3]),
@@ -320,7 +320,7 @@ fn test_read_fully_async_handles_pending_partial_and_eof() {
 
 #[test]
 fn test_read_exact_async_reports_unexpected_eof_with_progress() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![ReadStep::Data(vec![1, 2]), ReadStep::Eof]));
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![ReadStep::Data(vec![1, 2]), ReadStep::Eof]));
     let mut output = [0_u8; 3];
     let mut future = ReadExactFuture::new(input.as_mut(), &mut output);
     let mut cx = context();
@@ -335,7 +335,7 @@ fn test_read_exact_async_reports_unexpected_eof_with_progress() {
 
 #[test]
 fn test_read_exact_async_preserves_pending_and_input_errors() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![
         ReadStep::Pending,
         ReadStep::Error(ErrorKind::PermissionDenied),
     ]));
@@ -353,7 +353,7 @@ fn test_read_exact_async_preserves_pending_and_input_errors() {
 
 #[test]
 fn test_read_exact_async_empty_destination_and_repoll_contract() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![]));
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![]));
     let mut output = [];
     let mut future = ReadExactFuture::new(input.as_mut(), &mut output);
     let mut cx = context();
@@ -465,7 +465,7 @@ fn test_read_async_default_method_performs_one_read() {
 
 #[test]
 fn test_read_fully_async_returns_non_interrupted_error() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![ReadStep::Error(
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![ReadStep::Error(
         ErrorKind::PermissionDenied,
     )]));
     let mut output = [0_u8; 2];
@@ -481,7 +481,7 @@ fn test_read_fully_async_returns_non_interrupted_error() {
 
 #[test]
 fn test_read_fully_async_completes_when_destination_is_full() {
-    let mut input = Box::pin(ScriptedAsyncInput::new(vec![ReadStep::Data(vec![1, 2])]));
+    let mut input = std::pin::pin!(ScriptedAsyncInput::new(vec![ReadStep::Data(vec![1, 2])]));
     let mut output = [0_u8; 2];
     let mut future = ReadFullyFuture::new(input.as_mut(), &mut output);
     let mut cx = context();

@@ -14,12 +14,12 @@ use std::io::ErrorKind;
 use std::io::Result;
 use std::pin::Pin;
 use std::sync::Arc;
-use qubit_atomic::atomic::primitive::AtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncDigestInput;
 use qubit_io::AsyncInput;
 use qubit_io::BoxAsyncInput;
@@ -303,10 +303,7 @@ fn test_async_digest_input_digest_all_budget_cancellation_and_errors() {
     let mut future = AsyncDigestInput::<_, Sha256>::digest_all(stream.as_mut());
     assert_eq!(0, counter.0.load_seq_cst());
     assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
-    assert!(
-        counter.0.load_seq_cst() > 0,
-        "budget Pending must schedule a wake"
-    );
+    assert!(counter.0.load_seq_cst() > 0, "budget Pending must schedule a wake");
     assert_eq!(Sha256::digest([b'x'; 65]), ready(Pin::new(&mut future).poll(&mut cx)));
     drop(future);
     for (step, expected) in [
@@ -332,7 +329,7 @@ fn test_async_digest_input_digest_all_budget_cancellation_and_errors() {
 #[test]
 #[should_panic(expected = "DigestAllFuture polled after completion")]
 fn test_async_digest_input_digest_all_rejects_poll_after_completion() {
-    let mut stream = Box::pin(PinnedStream::default());
+    let mut stream = std::pin::pin!(PinnedStream::default());
     let mut future = AsyncDigestInput::<_, Sha256>::digest_all(stream.as_mut());
     let mut cx = Context::from_waker(Waker::noop());
     let _ = ready(Pin::new(&mut future).poll(&mut cx));

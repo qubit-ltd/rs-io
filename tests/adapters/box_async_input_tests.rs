@@ -36,7 +36,8 @@ impl AsyncInput for PinnedByteInput {
         index: usize,
         count: usize,
     ) -> Poll<std::io::Result<usize>> {
-        // SAFETY: The pinned field is not moved while accessing the other fields.
+        // SAFETY: The pinned field is not moved while accessing the other
+        // fields.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
         let remaining = this.items.len() - this.position;
         let read = remaining.min(count);

@@ -417,7 +417,8 @@ where
         // SAFETY: Only the non-structurally-pinned buffer is accessed; the
         // pinned inner output remains untouched.
         let this = unsafe { self.get_unchecked_mut() };
-        // SAFETY: The caller guarantees the spare range is initialized and fits.
+        // SAFETY: The caller guarantees the spare range is initialized and
+        // fits.
         unsafe {
             this.buffer.advance(count);
         }
@@ -494,7 +495,8 @@ where
                     if let Err(error) = validate_write_count(written, this.buffer.available()) {
                         return Poll::Ready(Err(error));
                     }
-                    // SAFETY: The local check validated `written` against the pending slice.
+                    // SAFETY: The local check validated `written` against the
+                    // pending slice.
                     unsafe {
                         this.buffer.consume(written);
                     }

@@ -19,12 +19,12 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use qubit_atomic::atomic::primitive::AtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncChecksumInput;
 use qubit_io::AsyncChecksumOutput;
 use qubit_io::AsyncClose;

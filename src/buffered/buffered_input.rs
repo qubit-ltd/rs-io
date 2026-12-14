@@ -692,8 +692,9 @@ where
                             return result;
                         }
                         let current_cursor = self.buffer.position();
-                        // SAFETY: Only the cursor changed within the same retained window;
-                        // restoring the prior cursor stays inside its unchanged bounds.
+                        // SAFETY: Only the cursor changed within the same
+                        // retained window; restoring the prior cursor stays
+                        // inside its unchanged bounds.
                         unsafe {
                             if current_cursor > previous_cursor {
                                 self.buffer.rewind(current_cursor - previous_cursor);

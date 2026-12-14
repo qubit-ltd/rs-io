@@ -14,12 +14,12 @@ use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use qubit_atomic::atomic::primitive::AtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
@@ -473,8 +473,8 @@ impl PinnedTokioInput {
 
 impl AsyncRead for PinnedTokioInput {
     fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<Result<()>> {
-        // SAFETY: only unpinned fields are accessed; the !Unpin value remains in its
-        // pinned box.
+        // SAFETY: only unpinned fields are accessed; the !Unpin value remains
+        // in its pinned box.
         let this = unsafe { self.get_unchecked_mut() };
         this.check();
         if this.position == 0 && output.remaining() > 0 {
@@ -494,8 +494,8 @@ impl AsyncInput for PinnedTokioInput {
         index: usize,
         count: usize,
     ) -> Poll<Result<usize>> {
-        // SAFETY: the pinned value and PhantomPinned field are never moved; only
-        // ordinary fields are mutated.
+        // SAFETY: the pinned value and PhantomPinned field are never moved;
+        // only ordinary fields are mutated.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
         this.check();
         if this.position == 0 && count > 0 {
@@ -515,7 +515,7 @@ fn test_tokio_read_bridges_support_pinned_inner_values() {
         position: 0,
         _pin: PhantomPinned,
     };
-    let mut input = Box::pin(TokioInput::new(inner));
+    let mut input = std::pin::pin!(TokioInput::new(inner));
     let mut bytes = [0; 1];
     assert_eq!(
         1,
@@ -533,7 +533,7 @@ fn test_tokio_read_bridges_support_pinned_inner_values() {
         position: 0,
         _pin: PhantomPinned,
     };
-    let mut input = Box::pin(TokioAsyncRead::new(inner));
+    let mut input = std::pin::pin!(TokioAsyncRead::new(inner));
     let mut bytes = [0; 1];
     let mut buffer = ReadBuf::new(&mut bytes);
     AsyncRead::poll_read(input.as_mut(), &mut cx, &mut buffer)
@@ -558,20 +558,22 @@ impl PinnedTokioOutput {
 
 impl AsyncWrite for PinnedTokioOutput {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<Result<usize>> {
-        // SAFETY: the !Unpin inner stays in its pinned box; only its Vec field is
-        // modified.
+        // SAFETY: the !Unpin inner stays in its pinned box; only its Vec field
+        // is modified.
         let this = unsafe { self.get_unchecked_mut() };
         this.check();
         this.data.extend_from_slice(input);
         Poll::Ready(Ok(input.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned inner is not moved.
+        // SAFETY: only an ordinary field is read; the pinned inner is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned inner is not moved.
+        // SAFETY: only an ordinary field is read; the pinned inner is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
@@ -586,15 +588,16 @@ impl AsyncOutput for PinnedTokioOutput {
         index: usize,
         count: usize,
     ) -> Poll<Result<usize>> {
-        // SAFETY: the !Unpin inner stays in its pinned box; only its Vec field is
-        // modified.
+        // SAFETY: the !Unpin inner stays in its pinned box; only its Vec field
+        // is modified.
         let this = unsafe { self.get_unchecked_mut() };
         this.check();
         this.data.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned inner is not moved.
+        // SAFETY: only an ordinary field is read; the pinned inner is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
@@ -602,7 +605,8 @@ impl AsyncOutput for PinnedTokioOutput {
 
 impl AsyncClose for PinnedTokioOutput {
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned inner is not moved.
+        // SAFETY: only an ordinary field is read; the pinned inner is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
@@ -616,7 +620,7 @@ fn test_tokio_write_bridges_support_pinned_inner_values() {
         data: Vec::new(),
         _pin: PhantomPinned,
     };
-    let mut output = Box::pin(TokioOutput::new(inner));
+    let mut output = std::pin::pin!(TokioOutput::new(inner));
     assert_eq!(
         2,
         AsyncOutput::poll_write(output.as_mut(), &mut cx, b"ab")
@@ -634,7 +638,7 @@ fn test_tokio_write_bridges_support_pinned_inner_values() {
         data: Vec::new(),
         _pin: PhantomPinned,
     };
-    let mut output = Box::pin(TokioAsyncWrite::new(inner));
+    let mut output = std::pin::pin!(TokioAsyncWrite::new(inner));
     assert_eq!(
         2,
         AsyncWrite::poll_write(output.as_mut(), &mut cx, b"cd")

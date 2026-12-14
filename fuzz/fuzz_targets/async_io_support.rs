@@ -16,12 +16,12 @@ use std::io::ErrorKind;
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
-use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_io::AsyncBufferedInput;
 use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
@@ -375,7 +375,8 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
             3 => {
                 let count = usize::from(operation >> 5).min(input.unread_len());
                 assert!(count <= input.unread_len());
-                // SAFETY: `count` is bounded by the current unread window above.
+                // SAFETY: `count` is bounded by the current unread window
+                // above.
                 unsafe { input.consume(count) };
                 cursor += count;
             }

@@ -189,8 +189,8 @@ fn test_scripted_read_fully_input_preserves_data_suffix_across_small_reads() {
 fn test_scripted_read_fully_input_zero_length_read_does_not_consume_data() {
     let mut input = ScriptedReadFullyInput::new(vec![ReadFullyStep::Data(vec![7])]);
     let mut empty = [];
-    // SAFETY: The empty destination and zero count require no memory access; index
-    // zero is valid.
+    // SAFETY: The empty destination and zero count require no memory access;
+    // index zero is valid.
     assert_eq!(
         0,
         unsafe { input.read_fully_unchecked(&mut empty, 0, 0) }.expect("empty read should succeed")
@@ -205,8 +205,8 @@ fn test_scripted_read_fully_input_zero_length_read_does_not_consume_data() {
 fn test_scripted_read_fully_input_zero_length_read_does_not_consume_error_step() {
     let mut input = ScriptedReadFullyInput::new(vec![ReadFullyStep::Interrupted, ReadFullyStep::Data(vec![7])]);
     let mut empty = [];
-    // SAFETY: The empty destination and zero count require no memory access; index
-    // zero is valid.
+    // SAFETY: The empty destination and zero count require no memory access;
+    // index zero is valid.
     assert_eq!(
         0,
         unsafe { input.read_fully_unchecked(&mut empty, 0, 0) }.expect("empty read should succeed")

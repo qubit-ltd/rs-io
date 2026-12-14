@@ -13,12 +13,12 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
-use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_io::AsyncBufferedInput;
 use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
@@ -736,10 +736,7 @@ fn test_async_buffered_input_yields_after_bounded_ready_refills() -> io::Result<
     assert!(!flag.0.load_seq_cst());
     assert!(Pin::new(&mut input).poll_fill_until(&mut cx, 65).is_pending());
     assert_eq!(64, input.unread_len());
-    assert!(
-        flag.0.seq_cst().swap(false),
-        "budget exhaustion should schedule a wake"
-    );
+    assert!(flag.0.seq_cst().swap(false), "budget exhaustion should schedule a wake");
 
     assert!(
         Pin::new(&mut input)
@@ -917,10 +914,7 @@ fn test_async_buffered_output_yields_after_bounded_ready_drains() -> io::Result<
     assert!(Pin::new(&mut output).poll_flush(&mut cx).is_pending());
     assert_eq!(1, output.pending_len());
     assert_eq!(64, output.inner().values.len());
-    assert!(
-        flag.0.seq_cst().swap(false),
-        "budget exhaustion should schedule a wake"
-    );
+    assert!(flag.0.seq_cst().swap(false), "budget exhaustion should schedule a wake");
 
     Pin::new(&mut output)
         .poll_flush(&mut cx)
