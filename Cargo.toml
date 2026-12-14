@@ -1,3 +1,13 @@
+[workspace]
+exclude = ["fuzz"]
+
+[workspace.metadata.rs-infra]
+verify-path-dependency-branches = true
+
+[workspace.metadata.rs-infra.path-dependencies."../rs-atomic"]
+git = "https://github.com/qubit-ltd/rs-atomic.git"
+branch = "dev-starfish"
+
 [package]
 name = "qubit-io"
 version = "0.20.0"

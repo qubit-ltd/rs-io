@@ -140,9 +140,96 @@ fn test_regular_write_error_recovers_pending_suffix() {
     assert_eq!(ErrorKind::Other, error.kind());
     assert_eq!(b"a", sink.bytes.as_slice());
     match recovery {
-        BufferedOutputRecovery::Pending(buffer) => assert_eq!(b"bc", buffer.readable()),
-        BufferedOutputRecovery::Indeterminate(_) => panic!("ordinary errors must remain retryable"),
+        BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(b"bc", buffer.readable()),
+        BufferedOutputRecovery::Pending(_) => panic!("ordinary write errors may have side effects"),
     }
+}
+
+#[derive(Clone, Default)]
+struct ObservableErrorSink(Arc<Mutex<(usize, Vec<u8>)>>);
+
+impl Output for ObservableErrorSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> std::io::Result<usize> {
+        let mut state = self.0.lock().expect("observable sink mutex should be available");
+        state.0 += 1;
+        match state.0 {
+            1 => {
+                state.1.push(input[index]);
+                Ok(1)
+            }
+            2 => {
+                state.1.push(input[index]);
+                Err(Error::other("scripted side-effecting write error"))
+            }
+            _ => {
+                state.1.extend_from_slice(&input[index..index + count]);
+                Ok(count)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_side_effecting_write_error_is_not_replayed_or_classified_pending() {
+    let sink = ObservableErrorSink::default();
+    let state = Arc::clone(&sink.0);
+    let mut output = BufferedOutput::with_capacity(sink, 4);
+    output.write_fully(b"abc").expect("buffer should accept input");
+    let error = output
+        .flush()
+        .expect_err("second write should fail after its side effect");
+    assert_eq!(ErrorKind::Other, error.kind());
+    let after_error = state.lock().expect("state mutex should be available").clone();
+    assert_eq!(2, after_error.0);
+    assert_eq!(b"ab", after_error.1.as_slice());
+    drop(output);
+    let after_drop = state.lock().expect("state mutex should be available").clone();
+    assert_eq!(after_error, after_drop, "drop must not replay uncertain bytes");
+}
+
+#[test]
+fn test_side_effecting_write_error_parts_keep_only_unconfirmed_suffix() {
+    let sink = ObservableErrorSink::default();
+    let state = Arc::clone(&sink.0);
+    let mut output = BufferedOutput::with_capacity(sink, 4);
+    output.write_fully(b"abc").expect("buffer should accept input");
+    let error = output
+        .flush()
+        .expect_err("second write should fail after its side effect");
+    assert_eq!(ErrorKind::Other, error.kind());
+    let (sink, recovery) = output.into_parts();
+    assert_eq!(2, state.lock().expect("state mutex should be available").0);
+    match recovery {
+        BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(b"bc", buffer.readable()),
+        BufferedOutputRecovery::Pending(_) => panic!("ordinary write errors may have side effects"),
+    }
+    drop(sink);
+    assert_eq!(2, state.lock().expect("state mutex should be available").0);
+}
+
+#[test]
+fn test_large_direct_write_error_is_indeterminate_with_no_buffered_suffix() {
+    let sink = ObservableErrorSink::default();
+    let state = Arc::clone(&sink.0);
+    state.lock().expect("state mutex should be available").0 = 1;
+    let mut output = BufferedOutput::with_capacity(sink, 4);
+    let error = output
+        .write(b"large")
+        .expect_err("direct write should fail after side effect");
+    assert_eq!(ErrorKind::Other, error.kind());
+    let after_error = state.lock().expect("state mutex should be available").clone();
+    assert_eq!(2, after_error.0);
+    assert_eq!(b"l", after_error.1.as_slice());
+    let (sink, recovery) = output.into_parts();
+    assert!(matches!(recovery, BufferedOutputRecovery::Indeterminate(buffer) if buffer.is_empty()));
+    drop(sink);
+    assert_eq!(after_error, *state.lock().expect("state mutex should be available"));
 }
 
 #[test]
@@ -394,7 +481,7 @@ fn test_non_copy_items_are_dropped_once_after_panic_recovery() {
 }
 
 #[test]
-fn test_non_copy_items_are_dropped_once_after_pending_error_recovery() {
+fn test_non_copy_items_are_dropped_once_after_indeterminate_error_recovery() {
     let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
     DROP_COUNTS.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&counts)));
     let input = [DropItem::default(), DropItem::default()];
@@ -404,9 +491,9 @@ fn test_non_copy_items_are_dropped_once_after_pending_error_recovery() {
     let (_inner, recovery) = output.into_parts();
     assert_eq!(ErrorKind::Other, error.kind());
     match &recovery {
-        BufferedOutputRecovery::Pending(buffer) => assert_eq!(1, buffer.readable().len()),
-        BufferedOutputRecovery::Indeterminate(_) => {
-            panic!("normally returned write errors must remain retryable")
+        BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(1, buffer.readable().len()),
+        BufferedOutputRecovery::Pending(_) => {
+            panic!("ordinary write errors may have side effects")
         }
     }
     drop(recovery);

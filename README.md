@@ -301,8 +301,9 @@ buffered output cannot perform asynchronous I/O. The
 recovery of unread or pending items.
 
 Synchronous buffered output exposes recovery as `Pending` or `Indeterminate`.
-The latter follows a panic during inner I/O; check external side effects before
-deciding whether any retained items can be replayed. See the user guide for the
+The latter follows an inner write panic, non-interrupted error, or impossible count;
+check external side effects before deciding whether any retained items can be
+replayed. See the user guide for the
 recovery path and its limits.
 
 ### Content digests

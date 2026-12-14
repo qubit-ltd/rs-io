@@ -890,18 +890,15 @@ fn test_flush_buffer_returns_write_zero() {
 }
 
 #[test]
-fn test_flush_buffer_preserves_unwritten_suffix_after_error() {
-    let writer = ScriptedWriter::new(vec![
-        WriteStep::Accept(2),
-        WriteStep::Error(ErrorKind::BrokenPipe, "write failed"),
-    ]);
+fn test_flush_buffer_preserves_unwritten_suffix_after_zero_progress() {
+    let writer = ScriptedWriter::new(vec![WriteStep::Accept(2), WriteStep::Zero]);
     let mut output = BufferedOutput::with_capacity(writer, 8);
     output.write_fully(b"abcd").expect("buffered write should succeed");
 
     let error = output
         .ensure_spare_capacity(8)
         .expect_err("writer error should be returned");
-    assert_eq!(ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(ErrorKind::WriteZero, error.kind());
     assert_eq!(b"ab", output.inner().output.as_slice());
 
     output.inner_mut().steps.push_back(WriteStep::Accept(2));
@@ -949,7 +946,7 @@ fn test_flush_error_leaves_output_available_for_parts_recovery() {
     match recovery {
         BufferedOutputRecovery::Pending(buffer) => assert_eq!(b"abc", buffer.readable()),
         BufferedOutputRecovery::Indeterminate(_) => {
-            panic!("ordinary write errors remain retryable")
+            panic!("zero progress is safe to retry")
         }
     }
 }
@@ -1229,6 +1226,8 @@ fn test_flush_buffer_rejects_invalid_write_count() {
         .expect_err("overreported flush count should be rejected");
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
+    let (_, recovery) = output.into_parts();
+    assert!(matches!(recovery, BufferedOutputRecovery::Indeterminate(buffer) if buffer.readable() == b"abc"));
 }
 
 #[test]
@@ -1240,6 +1239,8 @@ fn test_write_rejects_invalid_delegated_write_count() {
         .expect_err("overreported delegated write count should be rejected");
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
+    let (_, recovery) = output.into_parts();
+    assert!(matches!(recovery, BufferedOutputRecovery::Indeterminate(buffer) if buffer.is_empty()));
 }
 
 #[test]

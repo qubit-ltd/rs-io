@@ -11,9 +11,11 @@ use crate::Buffer;
 /// Describes the recovery status of items retained by a synchronous buffered
 /// output.
 ///
-/// `Pending` is safe to retry according to completed write results.
-/// `Indeterminate` means an inner I/O operation panicked and may have produced
-/// external effects that cannot be matched to the retained buffer.
+/// `Pending` is safe to retry according to completed write results. Zero
+/// progress and `Interrupted` writes remain pending.
+/// `Indeterminate` means an inner write panicked, returned a non-interrupted
+/// error, or reported an impossible count, and may have produced external
+/// effects that cannot be matched to the retained buffer.
 ///
 /// # Type Parameters
 ///
@@ -42,7 +44,8 @@ pub enum BufferedOutputRecovery<T>
 where
     T: Clone + Default,
 {
-    /// Items not reported as written by any normally returning inner call.
+    /// Items not reported as written when every inner write outcome was safe
+    /// to retry.
     ///
     /// The contained buffer remains in logical write order and may be retried,
     /// subject to any direct changes made through `inner_mut`.
@@ -50,13 +53,14 @@ where
         #[doc = "The retained items in logical write order; they may be retried after accounting for direct changes made through `inner_mut`."]
          Buffer<T>,
     ),
-    /// Items retained after an inner I/O operation panicked.
+    /// Items retained after an inner write panicked, returned a
+    /// non-interrupted error, or reported an impossible count.
     ///
-    /// The inner operation may have committed any prefix of these items, so
+    /// The inner write may have committed any prefix of these items, so
     /// automatically replaying the buffer could duplicate output. An empty
-    /// buffer does not prove that the panicking operation had no effects.
+    /// buffer does not prove that the inner write had no effects.
     Indeterminate(
-        #[doc = "The retained items whose committed prefix is unknown because an inner I/O operation panicked; replay may duplicate output."]
+        #[doc = "The retained items whose committed prefix is unknown after an inner write panic, non-interrupted error, or impossible count; replay may duplicate output."]
          Buffer<T>,
     ),
 }
