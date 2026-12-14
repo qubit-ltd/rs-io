@@ -16,8 +16,7 @@ use std::io::ErrorKind;
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -279,7 +278,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
     let mut output_closed = false;
 
     for (step, operation) in operations.iter().copied().take(max_steps).enumerate() {
-        wake.0.store(false, Ordering::SeqCst);
+        wake.0.store_seq_cst(false);
         let kind = operation % 8;
         let cancel_once = operation & 0x80 != 0;
         match kind {
@@ -291,7 +290,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                 let result = match first {
                     Poll::Ready(result) => Some(result),
                     Poll::Pending if cancel_once => {
-                        assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake");
+                        assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake");
                         drop(future);
                         None
                     }
@@ -304,7 +303,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                                     break;
                                 }
                                 Poll::Pending => {
-                                    assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake")
+                                    assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake")
                                 }
                             }
                         }
@@ -323,7 +322,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                 let filled = if cancel_once {
                     match Pin::new(&mut input).poll_fill_more(&mut context) {
                         Poll::Pending => {
-                            assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake");
+                            assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake");
                             None
                         }
                         Poll::Ready(result) => Some(result),
@@ -353,7 +352,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                 let filled = if cancel_once {
                     match Pin::new(&mut input).poll_fill_until(&mut context, request) {
                         Poll::Pending => {
-                            assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake");
+                            assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake");
                             None
                         }
                         Poll::Ready(result) => Some(result),
@@ -389,7 +388,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                     Poll::Ready(Ok(written)) => accepted.extend_from_slice(&input[..written]),
                     Poll::Ready(Err(error)) => panic!("scripted write failed: {error}"),
                     Poll::Pending if cancel_once => {
-                        assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake");
+                        assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake");
                         drop(future);
                     }
                     Poll::Pending => {
@@ -405,7 +404,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                 if cancel_once {
                     let result = Pin::new(&mut output).poll_ensure_spare_capacity(&mut context, count);
                     if result.is_pending() {
-                        assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake");
+                        assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake");
                     }
                 } else {
                     drive_observed(
@@ -422,7 +421,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                 if cancel_once {
                     let mut flush = output.flush_async();
                     if Future::poll(Pin::new(&mut flush), &mut context).is_pending() {
-                        assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake");
+                        assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake");
                         drop(flush);
                     } else {
                         drop(flush);
@@ -438,7 +437,7 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
                     let mut close = output.close_async();
                     match Future::poll(Pin::new(&mut close), &mut context) {
                         Poll::Pending => {
-                            assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake");
+                            assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake");
                         }
                         Poll::Ready(Ok(())) => output_closed = true,
                         Poll::Ready(Err(error)) => {
@@ -483,11 +482,11 @@ struct ObservedWake(AtomicBool);
 
 impl Wake for ObservedWake {
     fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.store_seq_cst(true);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.store_seq_cst(true);
     }
 }
 
@@ -499,7 +498,7 @@ where
     for _ in 0..max_polls {
         match future.as_mut().poll(context) {
             Poll::Ready(output) => return Some(output),
-            Poll::Pending => assert!(wake.0.swap(false, Ordering::SeqCst), "scripted Pending must wake"),
+            Poll::Pending => assert!(wake.0.seq_cst().swap(false), "scripted Pending must wake"),
         }
     }
     None
