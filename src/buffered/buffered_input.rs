@@ -433,6 +433,12 @@ where
     /// `Ok(false)` means EOF was reached before the requested item count became
     /// available.
     ///
+    /// A request larger than the buffer capacity returns an error without
+    /// changing the unread window. EOF before `count` items leaves the partial
+    /// window readable. Errors from the wrapped input, including
+    /// [`ErrorKind::UnexpectedEof`], also leave already readable items in the
+    /// window.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidInput`] when `count` exceeds the internal
@@ -456,8 +462,10 @@ where
     ///
     /// Unlike [`Self::fill_until`], this method treats EOF before the requested
     /// item count as [`ErrorKind::UnexpectedEof`]. Any partial items buffered
-    /// before EOF are consumed so callers observe the same logical position as
-    /// a failed exact read.
+    /// before normal EOF are consumed so callers observe the same logical
+    /// position as a failed exact read. A request larger than capacity leaves
+    /// the unread window unchanged. Errors returned directly by the wrapped
+    /// input, including [`ErrorKind::UnexpectedEof`], preserve readable items.
     ///
     /// # Parameters
     ///

@@ -2,7 +2,7 @@
 
 [English](user_guide.md) | [项目介绍](../README.zh_CN.md) | [API 文档](https://docs.rs/qubit-io/qubit_io/)
 
-本手册面向需要处理字节、字符或业务对象流的 Rust 开发者，以及需要扩展流实现的库作者。内容适用于 `qubit-io 0.19` 系列，要求 Rust 1.94 或更新版本，使用 Rust 2024 edition。API 链接打开最新发布版本的文档；使用其他版本时，请在 docs.rs 选择对应版本。
+本手册面向需要处理字节、字符或业务对象流的 Rust 开发者，以及需要扩展流实现的库作者。内容适用于 `qubit-io 0.20` 系列，要求 Rust 1.100.1 或更新版本，使用 Rust 2024 edition。API 链接打开最新发布版本的文档；使用其他版本时，请在 docs.rs 选择对应版本。
 
 ## 目录
 
@@ -45,7 +45,7 @@ Input<Item = Sale> → 业务处理 → Output<Item = CategoryRevenue>
 
 ```toml
 [dependencies]
-qubit-io = "0.19.1"
+qubit-io = "0.20.0"
 ```
 
 默认 feature 为空，不需要异步运行时。将下列完整程序保存为 `src/main.rs`，运行 `cargo run`。程序使用内存来源和接收端作为入门练习；断言全部通过且退出码为 0 即表示成功，不产生终端输出。
@@ -388,7 +388,7 @@ fn main() -> io::Result<()> {
 
 ### 预读、待写数据与所有权恢复
 
-输入可能预读。`unread()`、`unread_len()` 查看尚未交给调用方的元素；`fill_more`、`fill_until` 可以补充缓冲，`ensure_available` 在无法取得所需数量时返回错误。`into_parts()` 不执行 I/O，返回底层输入和 `Buffer`，后者的 `readable()` 是必须先处理的未读窗口。`fill_until(n)` 在 EOF 且不足 `n` 项时返回 `false`，并保留未读尾部；`ensure_available(n)` 则返回 `UnexpectedEof` 并消费这个不足窗口。同步与异步输入缓冲遵循相同区别。需要保留截断内容时使用 `fill_until`；`ensure_available` 失败后不要假设窗口仍然存在。
+输入可能预读。`unread()`、`unread_len()` 查看尚未交给调用方的元素；`fill_more`、`fill_until` 可以补充缓冲，`ensure_available` 在无法取得所需数量时返回错误。`into_parts()` 不执行 I/O，返回底层输入和 `Buffer`，后者的 `readable()` 是必须先处理的未读窗口。请求数量超过缓冲容量时会报错，且不会改变未读窗口。`fill_until(n)` 在正常 EOF 且不足 `n` 项时返回 `false`，并保留未读窗口；`ensure_available(n)` 则在正常 EOF 时返回 `UnexpectedEof` 并消费这个不足窗口。底层输入直接返回的错误（包括底层自身的 `UnexpectedEof`）会保留已有可读元素。同步与异步输入缓冲遵循相同区别。需要保留截断内容时使用 `fill_until`；`ensure_available` 因正常 EOF 失败后，不要假设窗口仍然存在。
 
 ```rust
 use std::io;
@@ -445,7 +445,7 @@ fn main() -> io::Result<()> {
 }
 ```
 
-这些输出状态和中毒行为描述的是同步 `BufferedOutput`。flush 失败后应保留该包装器。若排空时正常返回错误，已成功写出的前缀会从待写窗口移除；不要重发整批数据。若底层 I/O 调用 panic，包装器会进入中毒状态，后续经包装器发起的 I/O 会被拒绝。此时 `into_parts()` 返回 `Indeterminate`，即使缓冲为空也不能据此判断底层没有副作用；应先由应用核对外部状态，不要直接重放。没有发生 panic 时，`into_parts()` 返回 `Pending`。底层 `flush` 失败时待写窗口也可能已经为空；只有错误语义及其副作用允许时才重试刷新。
+这些输出状态和中毒行为描述的是同步 `BufferedOutput`。flush 失败后，应先检查错误，再决定是否可以继续使用该包装器。已确认写出的前缀会从待写窗口移除，不要重发整批数据。底层普通写入错误或报告超出请求数量的写入会使交付状态无法确定，并使包装器中毒，处理方式与底层 I/O panic 相同。此时 `into_parts()` 返回 `Indeterminate`，即使缓冲为空也不能据此判断底层没有副作用。创建新包装器或重放数据前，先核对外部副作用。`WriteZero` 则表示没有进度，剩余窗口状态是确定的。
 
 `AsyncBufferedOutput` 返回 `(inner, Buffer)`，不返回 `BufferedOutputRecovery`，也不记录底层 I/O panic 后的中毒状态。若捕获了 panic，不能仅凭保留窗口判断哪些写入已在外部发生；应核对副作用后再决定是否重试或重放。正常返回的错误和取消仍遵循下文所述的已报告进度规则。这些恢复规则以底层 I/O 调用遵守正常返回合同为前提。
 
@@ -533,7 +533,7 @@ fn main() -> io::Result<()> {
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19.1", features = ["digest"] }
+qubit-io = { version = "0.20.0", features = ["digest"] }
 sha2 = "0.11"
 ```
 
@@ -753,7 +753,7 @@ fn main() -> io::Result<()> {
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19.1", features = ["tokio"] }
+qubit-io = { version = "0.20.0", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 ```
 
@@ -821,7 +821,7 @@ async fn main() -> io::Result<()> {
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19.1", features = ["futures-io"] }
+qubit-io = { version = "0.20.0", features = ["futures-io"] }
 futures = "0.3"
 ```
 

@@ -2,7 +2,7 @@
 
 [简体中文](user_guide.zh_CN.md) | [Project overview](../README.md) | [API documentation](https://docs.rs/qubit-io/qubit_io/)
 
-This guide is for Rust developers processing streams of bytes, characters, or business objects, and library authors implementing new streams. It covers the `qubit-io 0.19` series and requires Rust 1.94 or later, using the Rust 2024 edition. API links open the latest published documentation; select the matching version on docs.rs when using another release.
+This guide is for Rust developers processing streams of bytes, characters, or business objects, and library authors implementing new streams. It covers the `qubit-io 0.20` series and requires Rust 1.100.1 or later, using the Rust 2024 edition. API links open the latest published documentation; select the matching version on docs.rs when using another release.
 
 ## Contents
 
@@ -45,7 +45,7 @@ Create a Rust 2024 binary project and add this dependency to `Cargo.toml`:
 
 ```toml
 [dependencies]
-qubit-io = "0.19.1"
+qubit-io = "0.20.0"
 ```
 
 The default feature set is empty; no async runtime is needed. Save the complete program below as `src/main.rs` and run `cargo run`. Its in-memory source and sink are an introductory exercise. Passing assertions and exit code 0 indicate success; the program prints nothing.
@@ -402,7 +402,7 @@ Object buffering is not a zero-cost move: initialization and transfer may call `
 
 Inputs can prefetch. Inspect `unread()` and `unread_len()` for items not yet delivered. `fill_more` and `fill_until` replenish the window; `ensure_available` reports an error if the requested count cannot be obtained. `into_parts()` performs no I/O and returns the inner input plus its `Buffer`. Process that buffer's `readable()` window before continuing with the inner source.
 
-`fill_until(n)` returns `false` at EOF when fewer than `n` items are available and keeps the unread tail. `ensure_available(n)` instead returns `UnexpectedEof` and consumes that insufficient window. The synchronous and asynchronous input buffers follow the same distinction. Use `fill_until` when truncated data must be retained; after `ensure_available` fails, do not expect the window to remain available.
+A request above buffer capacity fails without changing the unread window. `fill_until(n)` returns `false` at normal EOF when fewer than `n` items are available and keeps the unread tail. `ensure_available(n)` instead returns `UnexpectedEof` at normal EOF and consumes that insufficient window. A direct error from the wrapped input, including its own `UnexpectedEof`, preserves readable items. The synchronous and asynchronous input buffers follow the same distinction. Use `fill_until` when truncated data must be retained; after `ensure_available` fails from normal EOF, do not expect the window to remain available.
 
 ```rust
 use std::io;
@@ -459,7 +459,7 @@ fn main() -> io::Result<()> {
 }
 ```
 
-These output states and poisoning behavior describe synchronous `BufferedOutput`. Retain that wrapper after flush failure. If draining fails normally, successfully written prefixes are removed from the pending window; do not resend the entire batch. If an inner I/O call panics, the wrapper becomes poisoned and future I/O through it is rejected. `into_parts()` then returns `Indeterminate`, including when the buffer is empty, because completed side effects cannot be inferred. Do not replay that payload without application-level reconciliation. Without a panic, `into_parts()` returns `Pending`; its window may be empty while the inner `flush` failed. Retry flushing only when the underlying failure and its side effects permit retry.
+These output states and poisoning behavior describe synchronous `BufferedOutput`. After a flush failure, inspect the error before deciding whether the wrapper can be retained. Successfully reported prefixes are removed from the pending window; do not resend the entire batch. An ordinary inner write error or an over-reported write count makes delivery indeterminate and poisons the wrapper, just like an inner I/O panic. `into_parts()` then returns `Indeterminate`, including when the buffer is empty, because completed side effects cannot be inferred. Reconcile the external effects before constructing a new wrapper or replaying data. A `WriteZero` result is different: it reports no progress, so the remaining window is known.
 
 `AsyncBufferedOutput` returns `(inner, Buffer)` rather than `BufferedOutputRecovery` and does not track poisoning after an inner I/O panic. If a panic is caught, the retained window alone cannot establish which external writes occurred; reconcile those effects before retrying or replaying data. Normally returned errors and cancellation follow the reported-progress rules described below. These recovery rules assume that inner I/O calls obey their normal return contracts.
 
@@ -547,7 +547,7 @@ For fixed-output digests such as SHA-256, enable `digest` and add a compatible a
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19.1", features = ["digest"] }
+qubit-io = { version = "0.20.0", features = ["digest"] }
 sha2 = "0.11"
 ```
 
@@ -764,7 +764,7 @@ Use these dependencies in an independent project's `Cargo.toml`. The application
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19.1", features = ["tokio"] }
+qubit-io = { version = "0.20.0", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 ```
 
@@ -832,7 +832,7 @@ In another independent project, use:
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.19.1", features = ["futures-io"] }
+qubit-io = { version = "0.20.0", features = ["futures-io"] }
 futures = "0.3"
 ```
 
