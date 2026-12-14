@@ -11,70 +11,73 @@ use std::collections::BTreeSet;
 const ENGLISH_GUIDE: &str = include_str!("../doc/user_guide.md");
 const CHINESE_GUIDE: &str = include_str!("../doc/user_guide.zh_CN.md");
 
-fn package_series() -> String {
-    format!(
-        "{}.{}",
-        env!("CARGO_PKG_VERSION_MAJOR"),
-        env!("CARGO_PKG_VERSION_MINOR")
-    )
-}
-
-fn check_document(document: &str) -> Result<(), String> {
-    let series = package_series();
-    let rust_version = env!("CARGO_PKG_RUST_VERSION");
-    let introduction = document.lines().take(8).collect::<Vec<_>>().join("\n");
-    if !introduction.contains(&format!("qubit-io {series}")) {
-        return Err(format!("guide introduction must name qubit-io {series}"));
+fn check_document(
+    document: &str,
+    expected_package_series: &str,
+    expected_rust_version: &str,
+) -> Result<(), String> {
+    if !valid_decimal_components(expected_package_series, &[2]) {
+        return Err(format!(
+            "invalid expected package series {expected_package_series}"
+        ));
     }
-    if !introduction.contains(&format!("Rust {rust_version}")) {
-        return Err(format!("guide introduction must require Rust {rust_version}"));
+    let mut series_components = expected_package_series.split('.');
+    let major = series_components.next().unwrap_or_default();
+    let minor = series_components.next().unwrap_or_default();
+
+    let opening = document.lines().take(8).collect::<Vec<_>>().join("\n");
+    if !opening_has_version(&opening, "qubit-io ", expected_package_series) {
+        return Err(format!(
+            "guide opening must name qubit-io {expected_package_series}"
+        ));
+    }
+    if !opening_has_version(&opening, "Rust ", expected_rust_version) {
+        return Err(format!(
+            "guide opening must require Rust {expected_rust_version}"
+        ));
     }
 
     let mut declarations = Vec::new();
-    let mut rest = document;
-    while let Some(start) = rest.find("qubit-io =") {
-        let declaration = &rest[start..];
-        let end = declaration
-            .find('}')
-            .map_or_else(|| declaration.find('\n').unwrap_or(declaration.len()), |i| i + 1);
-        declarations.push(&declaration[..end]);
-        rest = &declaration[end..];
+    let mut in_toml_fence = false;
+    for line in document.lines() {
+        let trimmed = line.trim();
+        if !in_toml_fence {
+            if trimmed == "```toml" {
+                in_toml_fence = true;
+            }
+        } else if trimmed.starts_with("```") {
+            in_toml_fence = false;
+        } else if let Some(declaration) = trimmed.strip_prefix("qubit-io") {
+            if declaration.trim_start().starts_with('=') {
+                declarations.push(trimmed);
+            }
+        }
     }
     if declarations.len() != 4 {
         return Err(format!(
-            "expected exactly four qubit-io install declarations, found {}",
+            "expected exactly four qubit-io install declarations in TOML fences, found {}",
             declarations.len()
         ));
     }
 
     let mut supported = BTreeSet::new();
     for declaration in declarations {
-        let version = if let Some(version) = declaration
-            .split_once("version = \"")
-            .and_then(|(_, s)| s.split_once('"').map(|(v, _)| v))
-        {
-            version
-        } else if let Some(version) = declaration
-            .split_once("qubit-io = \"")
-            .and_then(|(_, s)| s.split_once('"').map(|(v, _)| v))
-        {
-            version
-        } else {
-            return Err(format!("install declaration has no readable version: {declaration}"));
-        };
-        if !(version == series || version.starts_with(&format!("{series}."))) {
+        let (version, features) = parse_declaration(declaration)?;
+        if !valid_decimal_components(version, &[2, 3]) {
+            return Err(format!("invalid install declaration version {version}"));
+        }
+        let components = version.split('.').collect::<Vec<_>>();
+        if components[0] != major || components[1] != minor {
             return Err(format!(
-                "install declaration version {version} is outside current package series {series}"
+                "install declaration version {version} is outside current package series {expected_package_series}"
             ));
         }
-        let kind = if declaration.contains("features = [\"digest\"]") {
-            "digest"
-        } else if declaration.contains("features = [\"tokio\"]") {
-            "tokio"
-        } else if declaration.contains("features = [\"futures-io\"]") {
-            "futures-io"
-        } else {
-            "default"
+        let kind = match features.as_str() {
+            "digest" => "digest",
+            "tokio" => "tokio",
+            "futures-io" => "futures-io",
+            "" => "default",
+            other => return Err(format!("unexpected qubit-io features {other}")),
         };
         if !supported.insert(kind) {
             return Err(format!("duplicate {kind} install declaration"));
@@ -91,33 +94,148 @@ fn check_document(document: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn test_both_guides_match_package_versions() {
-    check_document(ENGLISH_GUIDE).unwrap_or_else(|error| panic!("English guide: {error}"));
-    check_document(CHINESE_GUIDE).unwrap_or_else(|error| panic!("Chinese guide: {error}"));
+fn opening_has_version(opening: &str, field: &str, expected: &str) -> bool {
+    opening.find(field).is_some_and(|start| {
+        let value = &opening[start + field.len()..];
+        let actual = value
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric() || *character == '.')
+            .collect::<String>();
+        actual == expected
+    })
+}
+
+fn parse_declaration(declaration: &str) -> Result<(String, String), String> {
+    let (_, value) = declaration
+        .split_once('=')
+        .ok_or_else(|| format!("install declaration has no value: {declaration}"))?;
+    let value = value.trim();
+    if let Some(value) = value.strip_prefix('"') {
+        let (version, tail) = value
+            .split_once('"')
+            .ok_or_else(|| format!("unterminated install version: {declaration}"))?;
+        if !tail.trim().is_empty() {
+            return Err(format!("extra text after direct version: {declaration}"));
+        }
+        return Ok((version.to_owned(), String::new()));
+    }
+    let table = value
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .ok_or_else(|| format!("expected direct string or inline table: {declaration}"))?;
+    let mut versions = Vec::new();
+    let mut feature_sets = Vec::new();
+    for field in table.split(',') {
+        let (key, value) = field
+            .split_once('=')
+            .ok_or_else(|| format!("invalid inline table field: {field}"))?;
+        let key = key.trim();
+        let value = value.trim();
+        if key == "version" {
+            versions.push(parse_quoted(value).ok_or_else(|| {
+                format!("inline-table version must be one quoted string: {declaration}")
+            })?);
+        } else if key == "features" {
+            feature_sets.push(
+                parse_features(value)
+                    .ok_or_else(|| format!("invalid inline-table features: {declaration}"))?,
+            );
+        }
+    }
+    if versions.len() != 1 {
+        return Err(format!(
+            "inline table must contain exactly one version, found {}: {declaration}",
+            versions.len()
+        ));
+    }
+    if feature_sets.len() > 1 {
+        return Err(format!("duplicate features field: {declaration}"));
+    }
+    Ok((versions.remove(0), feature_sets.pop().unwrap_or_default()))
+}
+
+fn parse_quoted(value: &str) -> Option<String> {
+    let value = value.strip_prefix('"')?;
+    let (text, tail) = value.split_once('"')?;
+    tail.trim().is_empty().then(|| text.to_owned())
+}
+
+fn parse_features(value: &str) -> Option<String> {
+    let value = value.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if value.is_empty() {
+        return Some(String::new());
+    }
+    let feature = parse_quoted(value)?;
+    matches!(feature.as_str(), "digest" | "tokio" | "futures-io").then_some(feature)
+}
+
+fn valid_decimal_components(version: &str, allowed_lengths: &[usize]) -> bool {
+    let components = version.split('.').collect::<Vec<_>>();
+    allowed_lengths.contains(&components.len())
+        && components.iter().all(|component| {
+            !component.is_empty()
+                && component.bytes().all(|byte| byte.is_ascii_digit())
+                && (component == &"0" || !component.starts_with('0'))
+        })
 }
 
 #[test]
-fn test_reports_outdated_install_version_clearly() {
-    let normalized = ENGLISH_GUIDE
-        .replace("0.19.1", "0.20.0")
-        .replace("qubit-io 0.19", "qubit-io 0.20");
-    let copied = normalized.replacen("qubit-io = \"0.20.0\"", "qubit-io = \"9.8.7\"", 1);
-    let error = check_document(&copied).expect_err("outdated install version should fail");
-    assert!(error.contains("9.8.7"), "unexpected error: {error}");
-    assert!(error.contains(&package_series()), "unexpected error: {error}");
-}
-
-#[test]
-fn test_reports_outdated_rust_requirement_clearly() {
-    let normalized = ENGLISH_GUIDE
-        .replace("0.19.1", "0.20.0")
-        .replace("qubit-io 0.19", "qubit-io 0.20");
-    let copied = normalized.replacen("Rust 1.100.1", "Rust 0.0", 1);
-    let error = check_document(&copied).expect_err("outdated Rust requirement should fail");
-    assert!(error.contains("Rust"), "unexpected error: {error}");
-    assert!(
-        error.contains(env!("CARGO_PKG_RUST_VERSION")),
-        "unexpected error: {error}"
+fn test_both_real_guides_match_package_metadata() {
+    let package_series = format!(
+        "{}.{}",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR")
     );
+    let rust_version = env!("CARGO_PKG_RUST_VERSION");
+    check_document(ENGLISH_GUIDE, &package_series, rust_version)
+        .unwrap_or_else(|error| panic!("English guide: {error}"));
+    check_document(CHINESE_GUIDE, &package_series, rust_version)
+        .unwrap_or_else(|error| panic!("Chinese guide: {error}"));
+}
+
+fn version_fixture(package_series: &str, rust_version: &str, install_version: &str) -> String {
+    format!(
+        "# Guide\n\nThis guide covers qubit-io {package_series} and requires Rust {rust_version}.\n\n```toml\nqubit-io = \"{install_version}\"\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"digest\"] }}\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"tokio\"] }}\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"futures-io\"] }}\n```\n"
+    )
+}
+
+#[test]
+fn test_accepts_valid_future_package_and_rust_versions() {
+    let future = version_fixture("0.21", "1.200.0", "0.21.7");
+    check_document(&future, "0.21", "1.200.0").unwrap();
+}
+
+#[test]
+fn test_rejects_invalid_version_fixtures() {
+    let cases = [
+        ("Rust 1.100.10", "0.20", "0.20", "1.100.10", "0.20.0"),
+        (
+            "different full package series",
+            "0.20",
+            "0.21",
+            "1.100.1",
+            "0.20.0",
+        ),
+        (
+            "invalid version text",
+            "0.20",
+            "0.20",
+            "1.100.1",
+            "0.20.invalid",
+        ),
+        (
+            "extra version component",
+            "0.20",
+            "0.20",
+            "1.100.1",
+            "0.20.0.1",
+        ),
+    ];
+    for (label, expected_series, actual_series, actual_rust, install_version) in cases {
+        let fixture = version_fixture(actual_series, actual_rust, install_version);
+        assert!(
+            check_document(&fixture, expected_series, "1.100.1").is_err(),
+            "fixture should fail: {label}"
+        );
+    }
 }
