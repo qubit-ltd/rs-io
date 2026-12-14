@@ -99,7 +99,9 @@ fn opening_has_version(opening: &str, field: &str, expected: &str) -> bool {
         let value = &opening[start + field.len()..];
         let actual = value
             .chars()
-            .take_while(|character| character.is_ascii_alphanumeric() || *character == '.')
+            .take_while(|character| {
+                character.is_ascii_alphanumeric() || matches!(*character, '.' | '-' | '+')
+            })
             .collect::<String>();
         actual == expected
     })
@@ -195,7 +197,7 @@ fn test_both_real_guides_match_package_metadata() {
 
 fn version_fixture(package_series: &str, rust_version: &str, install_version: &str) -> String {
     format!(
-        "# Guide\n\nThis guide covers qubit-io {package_series} and requires Rust {rust_version}.\n\n```toml\nqubit-io = \"{install_version}\"\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"digest\"] }}\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"tokio\"] }}\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"futures-io\"] }}\n```\n"
+        "# Guide\n\nThis guide covers qubit-io {package_series} and requires Rust {rust_version} or later.\n\n```toml\nqubit-io = \"{install_version}\"\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"digest\"] }}\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"tokio\"] }}\n```\n\n```toml\nqubit-io = {{ version = \"{install_version}\", features = [\"futures-io\"] }}\n```\n"
     )
 }
 
@@ -209,6 +211,20 @@ fn test_accepts_valid_future_package_and_rust_versions() {
 fn test_rejects_invalid_version_fixtures() {
     let cases = [
         ("Rust 1.100.10", "0.20", "0.20", "1.100.10", "0.20.0"),
+        (
+            "Rust version suffix",
+            "0.20",
+            "0.20",
+            "1.100.1-beta",
+            "0.20.0",
+        ),
+        (
+            "Rust version build suffix",
+            "0.20",
+            "0.20",
+            "1.100.1+metadata",
+            "0.20.0",
+        ),
         (
             "different full package series",
             "0.20",
