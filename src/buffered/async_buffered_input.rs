@@ -431,10 +431,20 @@ where
     /// - `cx`: Task context used to register a wake-up.
     /// - `count`: Minimum number of unread items to make available.
     ///
+    /// A request larger than capacity returns an error without changing the
+    /// unread window. Normal EOF before `count` items returns `Ok(false)` and
+    /// preserves the partial window. An error returned by the wrapped input,
+    /// including [`io::ErrorKind::UnexpectedEof`], preserves already readable
+    /// items.
+    ///
+    /// [`Poll::Pending`] can mean the wrapped input is waiting, or that this
+    /// poll reached its ready-operation budget. Budget exhaustion wakes the
+    /// task before yielding; items already read remain in the window.
+    ///
     /// # Returns
     ///
     /// Returns `Ok(true)` when `count` items are available, `Ok(false)` at
-    /// EOF, or [`Poll::Pending`] while the wrapped input is not ready.
+    /// EOF, or [`Poll::Pending`] while more polling is needed.
     ///
     /// # Errors
     ///
@@ -475,14 +485,24 @@ where
     /// - `cx`: Task context used to register a wake-up.
     /// - `count`: Minimum number of unread items to make available.
     ///
+    /// A request larger than capacity returns an error without changing the
+    /// unread window. If normal EOF arrives before `count` items, this method
+    /// consumes the incomplete window and returns [`io::ErrorKind::UnexpectedEof`].
+    /// Errors returned directly by the wrapped input, including
+    /// [`io::ErrorKind::UnexpectedEof`], preserve readable items.
+    ///
+    /// [`Poll::Pending`] can mean the wrapped input is waiting, or that the
+    /// delegated fill reached its ready-operation budget. Budget exhaustion
+    /// wakes the task, and items already read remain in the window.
+    ///
     /// # Returns
     ///
     /// Returns a ready success after `count` items are available, or
-    /// [`Poll::Pending`] while the wrapped input is not ready.
+    /// [`Poll::Pending`] while more polling is needed.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::UnexpectedEof`] after discarding an incomplete
+    /// Returns [`io::ErrorKind::UnexpectedEof`] after discarding an incomplete
     /// unread window, [`ErrorKind::InvalidInput`] when `count` exceeds the
     /// buffer capacity, [`ErrorKind::InvalidData`] when the wrapped input
     /// reports an excessive count, or another error reported by the wrapped
@@ -558,7 +578,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::UnexpectedEof`] after discarding incomplete unread
+    /// Returns [`io::ErrorKind::UnexpectedEof`] after discarding incomplete unread
     /// data when the wrapped input ends early, [`ErrorKind::InvalidInput`] when
     /// `count` exceeds the buffer capacity, or an error from the wrapped input.
     pub async fn ensure_available_async(&mut self, count: usize) -> io::Result<()> {
