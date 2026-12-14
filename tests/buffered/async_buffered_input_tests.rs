@@ -14,8 +14,7 @@ use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -339,11 +338,11 @@ struct FlagWake(Arc<AtomicBool>);
 
 impl Wake for FlagWake {
     fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.store_seq_cst(true);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.store_seq_cst(true);
     }
 }
 
@@ -352,11 +351,11 @@ fn drive_input<T>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>)
     let waker = Waker::from(Arc::new(FlagWake(woke.clone())));
     let mut cx = Context::from_waker(&waker);
     for _ in 0..64 {
-        woke.store(false, Ordering::SeqCst);
+        woke.store_seq_cst(false);
         match poll(&mut cx) {
             Poll::Ready(Ok(value)) => return value,
             Poll::Ready(Err(error)) => panic!("pinned input failed: {error}"),
-            Poll::Pending => assert!(woke.load(Ordering::SeqCst), "Pending must wake"),
+            Poll::Pending => assert!(woke.load_seq_cst(), "Pending must wake"),
         }
     }
     panic!("pinned input exceeded the poll limit")
