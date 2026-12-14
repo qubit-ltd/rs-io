@@ -601,8 +601,9 @@ where
     /// progress while draining the buffer, [`ErrorKind::InvalidData`] if the
     /// writer reports an impossible item count, or any error returned by
     /// [`Output::flush`] on the wrapped output.
-    /// Returns [`ErrorKind::Other`] if an inner I/O operation panicked or an
-    /// inner write left recovery indeterminate.
+    /// Returns [`ErrorKind::Other`] if recovery is already indeterminate on
+    /// entry, typically after a prior panic, non-interrupted write error, or
+    /// impossible count.
     #[inline]
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_recovery_is_determinate()?;
