@@ -39,10 +39,10 @@ use crate::traits::validate_write_count;
 /// written before recovering the wrapped writer. Recovery reports whether
 /// pending items are safe to retry or may overlap with effects of an
 /// indeterminate inner write.
-/// Dropping a non-poisoned `BufferedOutput` makes a best-effort attempt to
-/// write pending buffered items, but drop-time errors are ignored. A poisoned
-/// value skips this attempt. For arbitrary item types, `BufferedOutput` also
-/// supports [`Seekable`]-based seeking in item offsets.
+/// Dropping a `BufferedOutput` with determinate recovery makes a best-effort
+/// attempt to write pending buffered items, but drop-time errors are ignored.
+/// An indeterminate value skips this attempt. For arbitrary item types,
+/// `BufferedOutput` also supports [`Seekable`]-based seeking in item offsets.
 ///
 /// # Type Parameters
 ///
@@ -74,8 +74,8 @@ where
     inner: O,
     /// Storage retaining accepted but unwritten items.
     buffer: Buffer<O::Item>,
-    /// Whether an inner I/O call is active or previously unwound.
-    panicked: bool,
+    /// Whether an inner I/O operation is active or recovery is indeterminate.
+    recovery_indeterminate: bool,
 }
 
 impl<O> BufferedOutput<O>
@@ -125,7 +125,7 @@ where
         Self {
             inner,
             buffer: Buffer::with_capacity(capacity),
-            panicked: false,
+            recovery_indeterminate: false,
         }
     }
 
@@ -155,7 +155,7 @@ where
         Ok(Self {
             inner,
             buffer: Buffer::try_with_capacity(capacity)?,
-            panicked: false,
+            recovery_indeterminate: false,
         })
     }
 
@@ -286,7 +286,7 @@ where
     #[inline(always)]
     #[must_use]
     pub fn spare_raw_parts_mut(&mut self) -> (&mut [O::Item], usize, usize) {
-        assert!(!self.panicked, "buffered output is poisoned after an inner I/O panic");
+        assert!(!self.recovery_indeterminate, "buffered output recovery is indeterminate");
         self.buffer.spare_raw_parts_mut()
     }
 
@@ -317,8 +317,7 @@ where
     /// # Returns
     ///
     /// Returns the wrapped output and the recovery state holding items in
-    /// logical write order. A previously panicking or indeterminate inner
-    /// write yields
+    /// logical write order. An inner write with indeterminate recovery yields
     /// [`BufferedOutputRecovery::Indeterminate`].
     #[inline]
     #[must_use = "the returned inner output and pending buffer must be handled"]
@@ -327,10 +326,10 @@ where
         // SAFETY: `this` will not be dropped, so reading both fields moves them
         // out exactly once. Read the Copy flag before moving either field.
         unsafe {
-            let panicked = this.panicked;
+            let recovery_indeterminate = this.recovery_indeterminate;
             let inner = ptr::read(&this.inner);
             let buffer = ptr::read(&this.buffer);
-            let recovery = if panicked {
+            let recovery = if recovery_indeterminate {
                 BufferedOutputRecovery::Indeterminate(buffer)
             } else {
                 BufferedOutputRecovery::Pending(buffer)
@@ -385,7 +384,7 @@ where
     /// [`Self::spare_raw_parts_mut`] have been initialized.
     #[inline(always)]
     pub unsafe fn advance(&mut self, count: usize) {
-        assert!(!self.panicked, "buffered output is poisoned after an inner I/O panic");
+        assert!(!self.recovery_indeterminate, "buffered output recovery is indeterminate");
         // SAFETY: The caller guarantees that `count` is within spare capacity.
         unsafe {
             self.buffer.advance(count);
@@ -411,7 +410,7 @@ where
     /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate recovery.
     #[inline]
     pub fn ensure_spare_capacity(&mut self, count: usize) -> Result<()> {
-        self.ensure_not_panicked()?;
+        self.ensure_recovery_is_determinate()?;
         if count > self.buffer.capacity() {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -463,7 +462,7 @@ where
     /// valid range inside `input` and that the addition does not overflow.
     #[inline]
     pub unsafe fn write_unchecked(&mut self, input: &[O::Item], input_index: usize, count: usize) -> Result<usize> {
-        self.ensure_not_panicked()?;
+        self.ensure_recovery_is_determinate()?;
         // Keep this boundary in sync with `std::io::BufWriter`: it uses
         // `< spare_capacity()` intentionally so buffer-sized writes skip the
         // memcpy+advance hot path. That path is only for strictly smaller
@@ -545,7 +544,7 @@ where
     /// valid range inside `input` and that the addition does not overflow.
     #[inline]
     pub unsafe fn write_fully_unchecked(&mut self, input: &[O::Item], input_index: usize, count: usize) -> Result<()> {
-        self.ensure_not_panicked()?;
+        self.ensure_recovery_is_determinate()?;
         // Keep this boundary in sync with `std::io::BufWriter`: it uses
         // `< spare_capacity()` intentionally so buffer-sized writes skip the
         // memcpy+advance hot path. That path is only for strictly smaller
@@ -602,15 +601,16 @@ where
     /// progress while draining the buffer, [`ErrorKind::InvalidData`] if the
     /// writer reports an impossible item count, or any error returned by
     /// [`Output::flush`] on the wrapped output.
-    /// Returns [`ErrorKind::Other`] if an inner I/O operation previously
-    /// panicked.
+    /// Returns [`ErrorKind::Other`] if recovery is already indeterminate on
+    /// entry, typically after a prior panic, non-interrupted write error, or
+    /// impossible count.
     #[inline]
     pub fn flush(&mut self) -> Result<()> {
-        self.ensure_not_panicked()?;
+        self.ensure_recovery_is_determinate()?;
         self.flush_buffer()?;
-        self.panicked = true;
+        self.recovery_indeterminate = true;
         let result = Output::flush(&mut self.inner);
-        self.panicked = false;
+        self.recovery_indeterminate = false;
         result
     }
 
@@ -634,10 +634,10 @@ where
     where
         O: SeekableOutput,
     {
-        self.ensure_not_panicked()?;
-        self.panicked = true;
+        self.ensure_recovery_is_determinate()?;
+        self.recovery_indeterminate = true;
         let result = Seekable::seek_to(&mut self.inner, SeekFrom::Current(0));
-        self.panicked = false;
+        self.recovery_indeterminate = false;
         let position = result?;
         position.checked_add(self.buffer.available() as u64).ok_or_else(|| {
             Error::new(
@@ -676,23 +676,24 @@ where
     where
         O: SeekableOutput,
     {
-        self.ensure_not_panicked()?;
+        self.ensure_recovery_is_determinate()?;
         match position {
             SeekFrom::Current(0) => self.stream_position(),
             other => {
                 self.flush_buffer()?;
-                self.panicked = true;
+                self.recovery_indeterminate = true;
                 let result = Seekable::seek_to(&mut self.inner, other);
-                self.panicked = false;
+                self.recovery_indeterminate = false;
                 result
             }
         }
     }
 
-    /// Rejects further operations after an inner I/O call panicked.
-    fn ensure_not_panicked(&self) -> Result<()> {
-        if self.panicked {
-            return Err(Error::other("buffered output is poisoned after an inner I/O panic"));
+    /// Rejects further operations after an inner write leaves recovery
+    /// indeterminate.
+    fn ensure_recovery_is_determinate(&self) -> Result<()> {
+        if self.recovery_indeterminate {
+            return Err(Error::other("buffered output recovery is indeterminate"));
         }
         Ok(())
     }
@@ -723,7 +724,7 @@ where
             let available = self.buffer.available();
             // SAFETY: `position..position + available` is the current readable
             // range maintained by `Buffer`.
-            self.panicked = true;
+            self.recovery_indeterminate = true;
             let result = unsafe { self.inner.write_unchecked(self.buffer.data(), position, available) };
             let result = self.finish_inner_write(result, available);
             match result {
@@ -802,7 +803,7 @@ where
     #[inline]
     unsafe fn write_inner(&mut self, input: &[O::Item], input_index: usize, count: usize) -> Result<usize> {
         // SAFETY: The caller guarantees the source range is valid.
-        self.panicked = true;
+        self.recovery_indeterminate = true;
         let result = unsafe { self.inner.write_unchecked(input, input_index, count) };
         self.finish_inner_write(result, count)
     }
@@ -812,11 +813,11 @@ where
         match result {
             Ok(written) => {
                 validate_write_count(written, count)?;
-                self.panicked = false;
+                self.recovery_indeterminate = false;
                 Ok(written)
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {
-                self.panicked = false;
+                self.recovery_indeterminate = false;
                 Err(error)
             }
             Err(error) => Err(error),
@@ -1141,12 +1142,12 @@ where
     O: Output,
     O::Item: Clone + Default,
 {
-    /// Attempts a best-effort drain unless an inner I/O call previously
-    /// panicked.
+    /// Attempts a best-effort drain unless an inner write has left recovery
+    /// indeterminate.
     ///
     /// Any drain error is ignored because destructors cannot report it.
     fn drop(&mut self) {
-        if !self.panicked {
+        if !self.recovery_indeterminate {
             drop(self.flush_buffer());
         }
     }
