@@ -754,7 +754,8 @@ fn test_read_exact_or_eof_unchecked_rejects_overreported_count() {
             calls: 0,
         };
         let mut output = [b'.'; 6];
-        // SAFETY: output[1..5] is valid; only the reader's reported count is invalid.
+        // SAFETY: output[1..5] is valid; only the reader's reported count is
+        // invalid.
         let error = unsafe { reader.read_exact_or_eof_unchecked(&mut output, 1, 4) }.expect_err("invalid count");
         assert_eq!(ErrorKind::InvalidData, error.kind());
         assert_eq!(if prefix_pending { 2 } else { 1 }, reader.calls);

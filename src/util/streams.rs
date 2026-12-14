@@ -406,7 +406,8 @@ impl Streams {
             }
             if read < requested {
                 if !collected.is_empty() {
-                    // SAFETY: The entire collected slice is initialized and in range.
+                    // SAFETY: The entire collected slice is initialized and in
+                    // range.
                     unsafe {
                         output.write_fully_unchecked(&collected, 0, collected.len())?;
                     }

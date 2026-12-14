@@ -13,9 +13,9 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::Mutex;
+
 use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_atomic::atomic::primitive::AtomicUsize;
-
 use qubit_io::BufferedOutput;
 use qubit_io::BufferedOutputRecovery;
 use qubit_io::Output;

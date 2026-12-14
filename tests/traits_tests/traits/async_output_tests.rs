@@ -13,12 +13,12 @@ use std::io::ErrorKind;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::sync::Arc;
-use qubit_atomic::atomic::primitive::AtomicBool;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_io::AsyncOutput;
 use qubit_io::WriteFullyFuture;
 
@@ -143,7 +143,7 @@ fn context() -> Context<'static> {
 
 #[test]
 fn test_async_output_is_object_safe_and_defaults_to_unbuffered() {
-    let mut output = Box::pin(ScriptedAsyncOutput::new(vec![]));
+    let mut output = std::pin::pin!(ScriptedAsyncOutput::new(vec![]));
     let output: Pin<&mut dyn AsyncOutput<Item = u8>> = output.as_mut();
 
     assert!(!output.is_buffered());
@@ -236,7 +236,7 @@ fn test_write_fully_async_handles_pending_and_partial_writes() {
 
 #[test]
 fn test_write_fully_async_reports_write_zero() {
-    let mut output = Box::pin(ScriptedAsyncOutput::new(vec![WriteStep::Zero]));
+    let mut output = std::pin::pin!(ScriptedAsyncOutput::new(vec![WriteStep::Zero]));
     let mut future = WriteFullyFuture::new(output.as_mut(), &[1, 2, 3]);
     let mut cx = context();
 
@@ -249,7 +249,7 @@ fn test_write_fully_async_reports_write_zero() {
 
 #[test]
 fn test_write_fully_async_returns_non_interrupted_error() {
-    let mut output = Box::pin(ScriptedAsyncOutput::new(vec![WriteStep::Error(ErrorKind::BrokenPipe)]));
+    let mut output = std::pin::pin!(ScriptedAsyncOutput::new(vec![WriteStep::Error(ErrorKind::BrokenPipe)]));
     let mut future = WriteFullyFuture::new(output.as_mut(), &[1, 2, 3]);
     let mut cx = context();
 

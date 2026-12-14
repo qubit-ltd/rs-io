@@ -412,7 +412,8 @@ where
                 if let Err(error) = validate_read_count(read, requested) {
                     return Poll::Ready(Err(error));
                 }
-                // SAFETY: The local check validated `read` against the spare tail.
+                // SAFETY: The local check validated `read` against the spare
+                // tail.
                 unsafe {
                     this.buffer.advance(read);
                 }
@@ -663,7 +664,8 @@ where
                 if let Err(error) = validate_read_count(fetched, this.buffer.capacity()) {
                     return Poll::Ready(Err(error));
                 }
-                // SAFETY: The local check validated `fetched` against the backing buffer.
+                // SAFETY: The local check validated `fetched` against the
+                // backing buffer.
                 unsafe {
                     this.buffer.advance(fetched);
                 }

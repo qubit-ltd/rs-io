@@ -85,7 +85,7 @@ fn test_parameter_and_opaque_return_preserve_pinned_pending_reads() {
         ItemInput::new(&['你', '🦀'])
     }
 
-    let mut input = Box::pin(input());
+    let mut input = std::pin::pin!(input());
     let mut cx = Context::from_waker(Waker::noop());
     let mut items = ['\0'; 2];
     assert!(
@@ -110,7 +110,7 @@ fn test_parameter_and_opaque_return_preserve_pinned_pending_reads() {
 
 #[test]
 fn test_unsized_base_trait_automatically_satisfies_specialized_bound() {
-    let mut input = Box::pin(ItemInput::new(&['你', '🦀']));
+    let mut input = std::pin::pin!(ItemInput::new(&['你', '🦀']));
     let input: Pin<&mut dyn AsyncInput<Item = char>> = input.as_mut();
     let mut cx = Context::from_waker(Waker::noop());
     let mut items = ['\0'; 2];

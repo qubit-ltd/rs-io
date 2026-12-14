@@ -13,7 +13,6 @@ use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use qubit_atomic::atomic::primitive::AtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -21,6 +20,7 @@ use std::task::Waker;
 
 use futures_io::AsyncRead;
 use futures_io::AsyncWrite;
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
@@ -435,8 +435,8 @@ impl PinnedFuturesInput {
 
 impl AsyncRead for PinnedFuturesInput {
     fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<std::io::Result<usize>> {
-        // SAFETY: only ordinary fields are accessed; the !Unpin inner remains in its
-        // pinned box.
+        // SAFETY: only ordinary fields are accessed; the !Unpin inner remains
+        // in its pinned box.
         let this = unsafe { self.get_unchecked_mut() };
         this.check();
         if this.position == 0 && !output.is_empty() {
@@ -457,8 +457,8 @@ impl AsyncInput for PinnedFuturesInput {
         index: usize,
         count: usize,
     ) -> Poll<std::io::Result<usize>> {
-        // SAFETY: only ordinary fields are accessed; the !Unpin inner remains in its
-        // pinned box.
+        // SAFETY: only ordinary fields are accessed; the !Unpin inner remains
+        // in its pinned box.
         let this = unsafe { self.get_unchecked_mut() };
         this.check();
         if this.position == 0 && count > 0 {
@@ -486,19 +486,22 @@ impl PinnedFuturesOutput {
 
 impl AsyncWrite for PinnedFuturesOutput {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<std::io::Result<usize>> {
-        // SAFETY: only an ordinary Vec field is changed; the pinned value is not moved.
+        // SAFETY: only an ordinary Vec field is changed; the pinned value is
+        // not moved.
         let this = unsafe { self.get_unchecked_mut() };
         this.check();
         this.data.extend_from_slice(input);
         Poll::Ready(Ok(input.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned value is not moved.
+        // SAFETY: only an ordinary field is read; the pinned value is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned value is not moved.
+        // SAFETY: only an ordinary field is read; the pinned value is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
@@ -513,14 +516,16 @@ impl AsyncOutput for PinnedFuturesOutput {
         index: usize,
         count: usize,
     ) -> Poll<std::io::Result<usize>> {
-        // SAFETY: only an ordinary Vec field is changed; the pinned value is not moved.
+        // SAFETY: only an ordinary Vec field is changed; the pinned value is
+        // not moved.
         let this = unsafe { self.get_unchecked_mut() };
         this.check();
         this.data.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned value is not moved.
+        // SAFETY: only an ordinary field is read; the pinned value is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
@@ -528,7 +533,8 @@ impl AsyncOutput for PinnedFuturesOutput {
 
 impl AsyncClose for PinnedFuturesOutput {
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // SAFETY: only an ordinary field is read; the pinned value is not moved.
+        // SAFETY: only an ordinary field is read; the pinned value is not
+        // moved.
         unsafe { self.get_unchecked_mut() }.check();
         Poll::Ready(Ok(()))
     }
@@ -537,7 +543,7 @@ impl AsyncClose for PinnedFuturesOutput {
 #[test]
 fn test_futures_bridges_support_pinned_inner_values() {
     let mut cx = context();
-    let mut input = Box::pin(FuturesInput::new(PinnedFuturesInput {
+    let mut input = std::pin::pin!(FuturesInput::new(PinnedFuturesInput {
         address: Cell::new(0),
         position: 0,
         _pin: PhantomPinned,
@@ -552,7 +558,7 @@ fn test_futures_bridges_support_pinned_inner_values() {
     let _ = AsyncInput::poll_read(input.as_mut(), &mut cx, &mut bytes)
         .expect_ready("pinned EOF ready")
         .expect("read succeeds");
-    let mut input = Box::pin(FuturesAsyncRead::new(PinnedFuturesInput {
+    let mut input = std::pin::pin!(FuturesAsyncRead::new(PinnedFuturesInput {
         address: Cell::new(0),
         position: 0,
         _pin: PhantomPinned,
@@ -563,7 +569,7 @@ fn test_futures_bridges_support_pinned_inner_values() {
             .expect_ready("pinned futures read ready")
             .expect("read succeeds")
     );
-    let mut output = Box::pin(FuturesOutput::new(PinnedFuturesOutput {
+    let mut output = std::pin::pin!(FuturesOutput::new(PinnedFuturesOutput {
         address: Cell::new(0),
         data: Vec::new(),
         _pin: PhantomPinned,
@@ -580,7 +586,7 @@ fn test_futures_bridges_support_pinned_inner_values() {
     AsyncClose::poll_close(output.as_mut(), &mut cx)
         .expect_ready("pinned close ready")
         .expect("close succeeds");
-    let mut output = Box::pin(FuturesAsyncWrite::new(PinnedFuturesOutput {
+    let mut output = std::pin::pin!(FuturesAsyncWrite::new(PinnedFuturesOutput {
         address: Cell::new(0),
         data: Vec::new(),
         _pin: PhantomPinned,

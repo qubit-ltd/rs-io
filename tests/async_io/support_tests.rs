@@ -16,9 +16,9 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
-use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncOutput;
 
 #[derive(Default)]

@@ -125,7 +125,8 @@ fn validate_append_windows(input: &[u8], width: usize) {
             buffer_windows.push(buffer.readable().to_vec());
             buffer.clear();
         }
-        // SAFETY: the fixture length and buffer capacity are multiples of width.
+        // SAFETY: the fixture length and buffer capacity are multiples of
+        // width.
         unsafe {
             buffer.copy_from(input, input_index, width);
         }
