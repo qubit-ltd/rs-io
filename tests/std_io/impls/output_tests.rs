@@ -124,6 +124,11 @@ struct RecordingFailingStdWriter(Vec<u8>);
 
 struct FailingFlushStdWriter;
 
+#[derive(Default)]
+struct RecordingStdWriter {
+    observed: Vec<Vec<u8>>,
+}
+
 impl Write for FailingStdWriter {
     /// Returns a deterministic standard writer failure.
     fn write(&mut self, _input: &[u8]) -> std::io::Result<usize> {
@@ -131,6 +136,17 @@ impl Write for FailingStdWriter {
     }
 
     /// Completes flushing because the test writer buffers no data.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Write for RecordingStdWriter {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        self.observed.push(input.to_vec());
+        Ok(input.len())
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -216,13 +232,20 @@ fn test_write_blanket_impl_propagates_std_write_error() {
 }
 
 #[test]
-fn test_write_blanket_impl_range_predicates_cover_empty_end_and_invalid_ranges() {
-    let len = 3;
-    let valid = |index: usize, count: usize| index.checked_add(count).is_some_and(|end| end <= len);
+fn test_write_unchecked_passes_empty_tail_and_selected_source_to_std_writer() {
+    let mut writer = RecordingStdWriter::default();
 
-    assert!(valid(len, 0), "an empty range at the end is valid");
-    assert!(!valid(len, 1), "a range beyond the end is invalid");
-    assert!(!valid(usize::MAX, 1), "an overflowing range is invalid");
+    // SAFETY: b"abcd"[4..4] is a valid empty source range.
+    let written = unsafe { Output::write_unchecked(&mut writer, b"abcd", 4, 0) }
+        .expect("empty write should succeed");
+    assert_eq!(0, written);
+    assert_eq!(vec![Vec::new()], writer.observed);
+
+    // SAFETY: b"abcd"[1..3] is a valid source range.
+    let written = unsafe { Output::write_unchecked(&mut writer, b"abcd", 1, 2) }
+        .expect("write from selected source should succeed");
+    assert_eq!(2, written);
+    assert_eq!(vec![Vec::new(), b"bc".to_vec()], writer.observed);
 }
 
 #[test]
