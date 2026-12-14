@@ -236,10 +236,9 @@ fn test_write_unchecked_passes_empty_tail_and_selected_source_to_std_writer() {
     let mut writer = RecordingStdWriter::default();
 
     // SAFETY: b"abcd"[4..4] is a valid empty source range.
-    let written = unsafe { Output::write_unchecked(&mut writer, b"abcd", 4, 0) }
-        .expect("empty write should succeed");
+    let written = unsafe { Output::write_unchecked(&mut writer, b"abcd", 4, 0) }.expect("empty write should succeed");
     assert_eq!(0, written);
-    assert_eq!(vec![Vec::new()], writer.observed);
+    assert_eq!(vec![Vec::<u8>::new()], writer.observed);
 
     // SAFETY: b"abcd"[1..3] is a valid source range.
     let written = unsafe { Output::write_unchecked(&mut writer, b"abcd", 1, 2) }

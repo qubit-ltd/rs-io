@@ -196,8 +196,7 @@ fn test_read_unchecked_passes_empty_tail_and_selected_destination_to_std_reader(
     let mut output = [b'.'; 4];
 
     // SAFETY: output[4..4] is a valid empty destination range.
-    let read = unsafe { Input::read_unchecked(&mut reader, &mut output, 4, 0) }
-        .expect("empty read should succeed");
+    let read = unsafe { Input::read_unchecked(&mut reader, &mut output, 4, 0) }.expect("empty read should succeed");
     assert_eq!(0, read);
     assert_eq!([b'.'; 4], output);
     assert_eq!(vec![0], reader.observed_lengths);

@@ -11,15 +11,9 @@ use std::collections::BTreeSet;
 const ENGLISH_GUIDE: &str = include_str!("../doc/user_guide.md");
 const CHINESE_GUIDE: &str = include_str!("../doc/user_guide.zh_CN.md");
 
-fn check_document(
-    document: &str,
-    expected_package_series: &str,
-    expected_rust_version: &str,
-) -> Result<(), String> {
+fn check_document(document: &str, expected_package_series: &str, expected_rust_version: &str) -> Result<(), String> {
     if !valid_decimal_components(expected_package_series, &[2]) {
-        return Err(format!(
-            "invalid expected package series {expected_package_series}"
-        ));
+        return Err(format!("invalid expected package series {expected_package_series}"));
     }
     let mut series_components = expected_package_series.split('.');
     let major = series_components.next().unwrap_or_default();
@@ -27,14 +21,10 @@ fn check_document(
 
     let opening = document.lines().take(8).collect::<Vec<_>>().join("\n");
     if !opening_has_version(&opening, "qubit-io ", expected_package_series) {
-        return Err(format!(
-            "guide opening must name qubit-io {expected_package_series}"
-        ));
+        return Err(format!("guide opening must name qubit-io {expected_package_series}"));
     }
     if !opening_has_version(&opening, "Rust ", expected_rust_version) {
-        return Err(format!(
-            "guide opening must require Rust {expected_rust_version}"
-        ));
+        return Err(format!("guide opening must require Rust {expected_rust_version}"));
     }
 
     let mut declarations = Vec::new();
@@ -47,10 +37,10 @@ fn check_document(
             }
         } else if trimmed.starts_with("```") {
             in_toml_fence = false;
-        } else if let Some(declaration) = trimmed.strip_prefix("qubit-io") {
-            if declaration.trim_start().starts_with('=') {
-                declarations.push(trimmed);
-            }
+        } else if let Some(declaration) = trimmed.strip_prefix("qubit-io")
+            && declaration.trim_start().starts_with('=')
+        {
+            declarations.push(trimmed);
         }
     }
     if declarations.len() != 4 {
@@ -63,7 +53,7 @@ fn check_document(
     let mut supported = BTreeSet::new();
     for declaration in declarations {
         let (version, features) = parse_declaration(declaration)?;
-        if !valid_decimal_components(version, &[2, 3]) {
+        if !valid_decimal_components(&version, &[2, 3]) {
             return Err(format!("invalid install declaration version {version}"));
         }
         let components = version.split('.').collect::<Vec<_>>();
@@ -95,13 +85,11 @@ fn check_document(
 }
 
 fn opening_has_version(opening: &str, field: &str, expected: &str) -> bool {
-    opening.find(field).is_some_and(|start| {
+    opening.match_indices(field).any(|(start, _)| {
         let value = &opening[start + field.len()..];
         let actual = value
             .chars()
-            .take_while(|character| {
-                character.is_ascii_alphanumeric() || matches!(*character, '.' | '-' | '+')
-            })
+            .take_while(|character| character.is_ascii_alphanumeric() || matches!(*character, '.' | '-' | '+'))
             .collect::<String>();
         actual == expected
     })
@@ -134,14 +122,13 @@ fn parse_declaration(declaration: &str) -> Result<(String, String), String> {
         let key = key.trim();
         let value = value.trim();
         if key == "version" {
-            versions.push(parse_quoted(value).ok_or_else(|| {
-                format!("inline-table version must be one quoted string: {declaration}")
-            })?);
-        } else if key == "features" {
-            feature_sets.push(
-                parse_features(value)
-                    .ok_or_else(|| format!("invalid inline-table features: {declaration}"))?,
+            versions.push(
+                parse_quoted(value)
+                    .ok_or_else(|| format!("inline-table version must be one quoted string: {declaration}"))?,
             );
+        } else if key == "features" {
+            feature_sets
+                .push(parse_features(value).ok_or_else(|| format!("invalid inline-table features: {declaration}"))?);
         } else {
             return Err(format!("unsupported inline-table key {key}: {declaration}"));
         }
@@ -213,13 +200,7 @@ fn test_accepts_valid_future_package_and_rust_versions() {
 fn test_rejects_invalid_version_fixtures() {
     let cases = [
         ("Rust 1.100.10", "0.20", "0.20", "1.100.10", "0.20.0"),
-        (
-            "Rust version suffix",
-            "0.20",
-            "0.20",
-            "1.100.1-beta",
-            "0.20.0",
-        ),
+        ("Rust version suffix", "0.20", "0.20", "1.100.1-beta", "0.20.0"),
         (
             "Rust version build suffix",
             "0.20",
@@ -227,27 +208,9 @@ fn test_rejects_invalid_version_fixtures() {
             "1.100.1+metadata",
             "0.20.0",
         ),
-        (
-            "different full package series",
-            "0.20",
-            "0.21",
-            "1.100.1",
-            "0.20.0",
-        ),
-        (
-            "invalid version text",
-            "0.20",
-            "0.20",
-            "1.100.1",
-            "0.20.invalid",
-        ),
-        (
-            "extra version component",
-            "0.20",
-            "0.20",
-            "1.100.1",
-            "0.20.0.1",
-        ),
+        ("different full package series", "0.20", "0.21", "1.100.1", "0.20.0"),
+        ("invalid version text", "0.20", "0.20", "1.100.1", "0.20.invalid"),
+        ("extra version component", "0.20", "0.20", "1.100.1", "0.20.0.1"),
     ];
     for (label, expected_series, actual_series, actual_rust, install_version) in cases {
         let fixture = version_fixture(actual_series, actual_rust, install_version);
