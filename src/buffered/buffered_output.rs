@@ -320,8 +320,11 @@ where
     /// # Returns
     ///
     /// Returns the wrapped output and the recovery state holding items in
-    /// logical write order. An inner write with indeterminate recovery yields
-    /// [`BufferedOutputRecovery::Indeterminate`].
+    /// logical write order. An underlying I/O unwind, non-`Interrupted` write
+    /// error, or impossible write count yields
+    /// [`BufferedOutputRecovery::Indeterminate`]. Reconcile external effects
+    /// before deciding whether retained items can be replayed; this remains
+    /// necessary even when the returned buffer is empty.
     #[inline]
     #[must_use = "the returned inner output and pending buffer must be handled"]
     pub fn into_parts(self) -> (O, BufferedOutputRecovery<O::Item>) {
@@ -605,14 +608,21 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-interrupted I/O error produced while flushing buffered
-    /// items, [`ErrorKind::WriteZero`] if the wrapped writer cannot make
-    /// progress while draining the buffer, [`ErrorKind::InvalidData`] if the
-    /// writer reports an impossible item count, or any error returned by
-    /// [`Output::flush`] on the wrapped output.
-    /// Returns [`ErrorKind::Other`] if recovery is already indeterminate on
-    /// entry, typically after a prior panic, non-interrupted write error, or
-    /// impossible count.
+    /// Returns [`ErrorKind::WriteZero`] if an underlying write returns
+    /// `Ok(0)` while draining the buffer; this wrapper-generated error records
+    /// known zero progress, leaving the unwritten suffix in `Pending`. An error
+    /// returned directly by the underlying write, including a direct
+    /// [`ErrorKind::WriteZero`], is passed through; every non-`Interrupted`
+    /// write error leaves recovery indeterminate. Also returns
+    /// [`ErrorKind::InvalidData`] if the writer reports an impossible item
+    /// count, or any error returned by [`Output::flush`] after the buffer has
+    /// drained. A normally returned flush error is passed through and does not
+    /// make recovery indeterminate. Returns [`ErrorKind::Other`] if recovery
+    /// is already indeterminate on entry.
+    ///
+    /// # Panics
+    ///
+    /// If an underlying write or flush call unwinds, recovery is indeterminate.
     #[inline]
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_recovery_is_determinate()?;
@@ -634,10 +644,15 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any error produced while querying the wrapped output position.
-    /// Returns [`ErrorKind::InvalidData`] if adding the pending item count
-    /// overflows `u64`, or [`ErrorKind::Other`] if an inner I/O operation
-    /// has indeterminate recovery.
+    /// Returns any error normally produced while querying the wrapped output
+    /// position. Such a returned seek error is passed through and does not
+    /// make recovery indeterminate. Returns [`ErrorKind::InvalidData`] if
+    /// adding the pending item count overflows `u64`, or [`ErrorKind::Other`]
+    /// if recovery is already indeterminate on entry.
+    ///
+    /// # Panics
+    ///
+    /// If the underlying position query unwinds, recovery is indeterminate.
     #[inline]
     pub fn stream_position(&mut self) -> Result<u64>
     where
@@ -674,13 +689,19 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-interrupted I/O error produced while flushing buffered
-    /// items, [`ErrorKind::WriteZero`] if the wrapped output cannot make
-    /// progress while draining the buffer, [`ErrorKind::InvalidData`] if the
-    /// writer reports an impossible item count, or any error returned by
-    /// [`Seekable::seek_to`] on the wrapped output. Returns
-    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
-    /// recovery.
+    /// Returns a draining error if pending items cannot be written, including
+    /// the wrapper-generated [`ErrorKind::WriteZero`] after an underlying
+    /// `Ok(0)` (known zero progress), or [`ErrorKind::InvalidData`] if the
+    /// writer reports an impossible count. A directly returned underlying
+    /// write error, including `WriteZero`, is passed through and leaves
+    /// recovery indeterminate unless it is `Interrupted`. After a successful
+    /// drain, a normally returned error from [`Seekable::seek_to`] is passed
+    /// through and does not make recovery indeterminate. Returns
+    /// [`ErrorKind::Other`] if recovery is already indeterminate on entry.
+    ///
+    /// # Panics
+    ///
+    /// If an underlying write or seek call unwinds, recovery is indeterminate.
     #[inline]
     pub fn seek_to(&mut self, position: SeekFrom) -> Result<u64>
     where
@@ -721,13 +742,19 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-interrupted I/O error produced by the wrapped writer.
-    /// Such an error leaves recovery indeterminate because the write may have
-    /// produced external effects. Returns [`ErrorKind::WriteZero`] if the
-    /// writer reports a zero-length write before all buffered items are
-    /// drained. Returns [`ErrorKind::InvalidData`] if the writer reports more
-    /// items than the pending buffer range contained; this also leaves
-    /// recovery indeterminate.
+    /// Returns any non-`Interrupted` error directly returned by the wrapped
+    /// writer; it leaves recovery indeterminate because the write may have
+    /// produced external effects, including when the error kind is
+    /// [`ErrorKind::WriteZero`]. If the writer returns `Ok(0)` before all
+    /// buffered items are drained, the wrapper generates
+    /// [`ErrorKind::WriteZero`] after recording known zero progress, so the
+    /// retained suffix remains `Pending`. Returns [`ErrorKind::InvalidData`]
+    /// if the writer reports more items than the pending range contained; this
+    /// leaves recovery indeterminate.
+    ///
+    /// # Panics
+    ///
+    /// If an underlying write call unwinds, recovery is indeterminate.
     fn flush_buffer(&mut self) -> Result<()> {
         while !self.buffer.is_empty() {
             let position = self.buffer.position();
