@@ -286,7 +286,10 @@ where
     #[inline(always)]
     #[must_use]
     pub fn spare_raw_parts_mut(&mut self) -> (&mut [O::Item], usize, usize) {
-        assert!(!self.recovery_indeterminate, "buffered output recovery is indeterminate");
+        assert!(
+            !self.recovery_indeterminate,
+            "buffered output recovery is indeterminate"
+        );
         self.buffer.spare_raw_parts_mut()
     }
 
@@ -384,7 +387,10 @@ where
     /// [`Self::spare_raw_parts_mut`] have been initialized.
     #[inline(always)]
     pub unsafe fn advance(&mut self, count: usize) {
-        assert!(!self.recovery_indeterminate, "buffered output recovery is indeterminate");
+        assert!(
+            !self.recovery_indeterminate,
+            "buffered output recovery is indeterminate"
+        );
         // SAFETY: The caller guarantees that `count` is within spare capacity.
         unsafe {
             self.buffer.advance(count);
@@ -407,7 +413,8 @@ where
     /// items. Returns [`ErrorKind::InvalidInput`] if `count` exceeds the buffer
     /// capacity. Returns [`ErrorKind::InvalidData`] if the wrapped writer
     /// reports more items than the pending buffer range contained. Returns
-    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate recovery.
+    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
+    /// recovery.
     #[inline]
     pub fn ensure_spare_capacity(&mut self, count: usize) -> Result<()> {
         self.ensure_recovery_is_determinate()?;
@@ -448,7 +455,8 @@ where
     /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
     /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
     /// it reports more items than the requested range contained. Returns
-    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate recovery.
+    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
+    /// recovery.
     ///
     /// # Panics
     ///
@@ -532,7 +540,8 @@ where
     /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
     /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
     /// it reports more items than the requested range contained. Returns
-    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate recovery.
+    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
+    /// recovery.
     ///
     /// # Panics
     ///
@@ -670,7 +679,8 @@ where
     /// progress while draining the buffer, [`ErrorKind::InvalidData`] if the
     /// writer reports an impossible item count, or any error returned by
     /// [`Seekable::seek_to`] on the wrapped output. Returns
-    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate recovery.
+    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
+    /// recovery.
     #[inline]
     pub fn seek_to(&mut self, position: SeekFrom) -> Result<u64>
     where

@@ -155,13 +155,24 @@ impl Output for ObservableErrorSink {
         let mut state = self.0.lock().expect("observable sink mutex should be available");
         state.0 += 1;
         match state.0 {
-            1 => { state.1.push(input[index]); Ok(1) }
-            2 => { state.1.push(input[index]); Err(Error::other("scripted side-effecting write error")) }
-            _ => { state.1.extend_from_slice(&input[index..index + count]); Ok(count) }
+            1 => {
+                state.1.push(input[index]);
+                Ok(1)
+            }
+            2 => {
+                state.1.push(input[index]);
+                Err(Error::other("scripted side-effecting write error"))
+            }
+            _ => {
+                state.1.extend_from_slice(&input[index..index + count]);
+                Ok(count)
+            }
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -170,7 +181,9 @@ fn test_side_effecting_write_error_is_not_replayed_or_classified_pending() {
     let state = Arc::clone(&sink.0);
     let mut output = BufferedOutput::with_capacity(sink, 4);
     output.write_fully(b"abc").expect("buffer should accept input");
-    let error = output.flush().expect_err("second write should fail after its side effect");
+    let error = output
+        .flush()
+        .expect_err("second write should fail after its side effect");
     assert_eq!(ErrorKind::Other, error.kind());
     let after_error = state.lock().expect("state mutex should be available").clone();
     assert_eq!(2, after_error.0);
@@ -186,7 +199,9 @@ fn test_side_effecting_write_error_parts_keep_only_unconfirmed_suffix() {
     let state = Arc::clone(&sink.0);
     let mut output = BufferedOutput::with_capacity(sink, 4);
     output.write_fully(b"abc").expect("buffer should accept input");
-    let error = output.flush().expect_err("second write should fail after its side effect");
+    let error = output
+        .flush()
+        .expect_err("second write should fail after its side effect");
     assert_eq!(ErrorKind::Other, error.kind());
     let (sink, recovery) = output.into_parts();
     assert_eq!(2, state.lock().expect("state mutex should be available").0);
@@ -204,7 +219,9 @@ fn test_large_direct_write_error_is_indeterminate_with_no_buffered_suffix() {
     let state = Arc::clone(&sink.0);
     state.lock().expect("state mutex should be available").0 = 1;
     let mut output = BufferedOutput::with_capacity(sink, 4);
-    let error = output.write(b"large").expect_err("direct write should fail after side effect");
+    let error = output
+        .write(b"large")
+        .expect_err("direct write should fail after side effect");
     assert_eq!(ErrorKind::Other, error.kind());
     let after_error = state.lock().expect("state mutex should be available").clone();
     assert_eq!(2, after_error.0);

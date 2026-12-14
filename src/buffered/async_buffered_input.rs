@@ -487,9 +487,10 @@ where
     ///
     /// A request larger than capacity returns an error without changing the
     /// unread window. If normal EOF arrives before `count` items, this method
-    /// consumes the incomplete window and returns [`io::ErrorKind::UnexpectedEof`].
-    /// Errors returned directly by the wrapped input, including
-    /// [`io::ErrorKind::UnexpectedEof`], preserve readable items.
+    /// consumes the incomplete window and returns
+    /// [`io::ErrorKind::UnexpectedEof`]. Errors returned directly by the
+    /// wrapped input, including [`io::ErrorKind::UnexpectedEof`], preserve
+    /// readable items.
     ///
     /// [`Poll::Pending`] can mean the wrapped input is waiting, or that the
     /// delegated fill reached its ready-operation budget. Budget exhaustion
@@ -578,9 +579,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::UnexpectedEof`] after discarding incomplete unread
-    /// data when the wrapped input ends early, [`ErrorKind::InvalidInput`] when
-    /// `count` exceeds the buffer capacity, or an error from the wrapped input.
+    /// Returns [`io::ErrorKind::UnexpectedEof`] after discarding incomplete
+    /// unread data when the wrapped input ends early,
+    /// [`ErrorKind::InvalidInput`] when `count` exceeds the buffer capacity, or
+    /// an error from the wrapped input.
     pub async fn ensure_available_async(&mut self, count: usize) -> io::Result<()> {
         poll_fn(|cx| Pin::new(&mut *self).poll_ensure_available(cx, count)).await
     }

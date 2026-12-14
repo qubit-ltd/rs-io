@@ -1,3 +1,11 @@
+// =============================================================================
+//    Copyright (c) 2026 Haixing Hu.
+//
+//    SPDX-License-Identifier: Apache-2.0
+//
+//    Licensed under the Apache License, Version 2.0.
+// =============================================================================
+
 use std::collections::BTreeSet;
 
 const ENGLISH_GUIDE: &str = include_str!("../doc/user_guide.md");
@@ -19,19 +27,16 @@ fn check_document(document: &str) -> Result<(), String> {
         return Err(format!("guide introduction must name qubit-io {series}"));
     }
     if !introduction.contains(&format!("Rust {rust_version}")) {
-        return Err(format!(
-            "guide introduction must require Rust {rust_version}"
-        ));
+        return Err(format!("guide introduction must require Rust {rust_version}"));
     }
 
     let mut declarations = Vec::new();
     let mut rest = document;
     while let Some(start) = rest.find("qubit-io =") {
         let declaration = &rest[start..];
-        let end = declaration.find('}').map_or_else(
-            || declaration.find('\n').unwrap_or(declaration.len()),
-            |i| i + 1,
-        );
+        let end = declaration
+            .find('}')
+            .map_or_else(|| declaration.find('\n').unwrap_or(declaration.len()), |i| i + 1);
         declarations.push(&declaration[..end]);
         rest = &declaration[end..];
     }
@@ -55,9 +60,7 @@ fn check_document(document: &str) -> Result<(), String> {
         {
             version
         } else {
-            return Err(format!(
-                "install declaration has no readable version: {declaration}"
-            ));
+            return Err(format!("install declaration has no readable version: {declaration}"));
         };
         if !(version == series || version.starts_with(&format!("{series}."))) {
             return Err(format!(
@@ -89,27 +92,24 @@ fn check_document(document: &str) -> Result<(), String> {
 }
 
 #[test]
-fn both_guides_match_package_versions() {
+fn test_both_guides_match_package_versions() {
     check_document(ENGLISH_GUIDE).unwrap_or_else(|error| panic!("English guide: {error}"));
     check_document(CHINESE_GUIDE).unwrap_or_else(|error| panic!("Chinese guide: {error}"));
 }
 
 #[test]
-fn reports_outdated_install_version_clearly() {
+fn test_reports_outdated_install_version_clearly() {
     let normalized = ENGLISH_GUIDE
         .replace("0.19.1", "0.20.0")
         .replace("qubit-io 0.19", "qubit-io 0.20");
     let copied = normalized.replacen("qubit-io = \"0.20.0\"", "qubit-io = \"9.8.7\"", 1);
     let error = check_document(&copied).expect_err("outdated install version should fail");
     assert!(error.contains("9.8.7"), "unexpected error: {error}");
-    assert!(
-        error.contains(&package_series()),
-        "unexpected error: {error}"
-    );
+    assert!(error.contains(&package_series()), "unexpected error: {error}");
 }
 
 #[test]
-fn reports_outdated_rust_requirement_clearly() {
+fn test_reports_outdated_rust_requirement_clearly() {
     let normalized = ENGLISH_GUIDE
         .replace("0.19.1", "0.20.0")
         .replace("qubit-io 0.19", "qubit-io 0.20");

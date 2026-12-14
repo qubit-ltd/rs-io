@@ -232,9 +232,16 @@ fn test_position_guard_drop_retries_failed_explicit_restore_at_original_position
         assert_eq!("restore failed", error.to_string());
     }
 
-    assert_eq!(vec![2, 2], stream.restore_positions, "drop should retry the same original position");
+    assert_eq!(
+        vec![2, 2],
+        stream.restore_positions,
+        "drop should retry the same original position"
+    );
     assert_eq!(2, stream.position, "drop retry should restore the original position");
-    assert_eq!(4, stream.calls, "creation, intervening seek, explicit restore, and drop retry");
+    assert_eq!(
+        4, stream.calls,
+        "creation, intervening seek, explicit restore, and drop retry"
+    );
 }
 
 #[test]

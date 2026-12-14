@@ -218,9 +218,7 @@ fn test_write_blanket_impl_propagates_std_write_error() {
 #[test]
 fn test_write_blanket_impl_range_predicates_cover_empty_end_and_invalid_ranges() {
     let len = 3;
-    let valid = |index: usize, count: usize| {
-        index.checked_add(count).is_some_and(|end| end <= len)
-    };
+    let valid = |index: usize, count: usize| index.checked_add(count).is_some_and(|end| end <= len);
 
     assert!(valid(len, 0), "an empty range at the end is valid");
     assert!(!valid(len, 1), "a range beyond the end is invalid");

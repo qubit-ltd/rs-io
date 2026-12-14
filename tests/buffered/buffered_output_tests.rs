@@ -891,10 +891,7 @@ fn test_flush_buffer_returns_write_zero() {
 
 #[test]
 fn test_flush_buffer_preserves_unwritten_suffix_after_zero_progress() {
-    let writer = ScriptedWriter::new(vec![
-        WriteStep::Accept(2),
-        WriteStep::Zero,
-    ]);
+    let writer = ScriptedWriter::new(vec![WriteStep::Accept(2), WriteStep::Zero]);
     let mut output = BufferedOutput::with_capacity(writer, 8);
     output.write_fully(b"abcd").expect("buffered write should succeed");
 
