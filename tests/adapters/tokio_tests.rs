@@ -14,8 +14,7 @@ use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -181,11 +180,11 @@ struct WakeCounter(AtomicUsize);
 
 impl Wake for WakeCounter {
     fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
 }
 
@@ -273,7 +272,7 @@ fn test_tokio_read_bridges_save_wake_and_resume() {
     let mut bytes = [0; 2];
     assert!(AsyncInput::poll_read(Pin::new(&mut input), &mut cx, &mut bytes).is_pending());
     release(&gate);
-    assert_eq!(1, counter.0.load(Ordering::SeqCst));
+    assert_eq!(1, counter.0.load_seq_cst());
     assert_eq!(
         1,
         AsyncInput::poll_read(Pin::new(&mut input), &mut cx, &mut bytes)
@@ -666,7 +665,7 @@ fn test_tokio_duplex_round_trip_under_backpressure() {
             .expect("first write succeeds")
     );
     assert!(AsyncWrite::poll_write(Pin::new(&mut sender), &mut cx, &payload[1..]).is_pending());
-    let before = counter.0.load(Ordering::SeqCst);
+    let before = counter.0.load_seq_cst();
     let mut first = [0; 1];
     let mut buffer = ReadBuf::new(&mut first);
     AsyncRead::poll_read(Pin::new(&mut receiver), &mut cx, &mut buffer)
@@ -674,7 +673,7 @@ fn test_tokio_duplex_round_trip_under_backpressure() {
         .expect("first read succeeds");
     assert_eq!(&payload[..1], buffer.filled());
     assert!(
-        counter.0.load(Ordering::SeqCst) > before,
+        counter.0.load_seq_cst() > before,
         "freeing duplex capacity must wake the writer through both bridges"
     );
     let mut sent = 1;

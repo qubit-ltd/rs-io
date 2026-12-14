@@ -14,8 +14,7 @@ use std::io::ErrorKind;
 use std::io::Result;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicUsize;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
@@ -40,11 +39,11 @@ struct BudgetWakeCounter(AtomicUsize);
 
 impl Wake for BudgetWakeCounter {
     fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.seq_cst().fetch_add(1);
     }
 }
 
@@ -302,10 +301,10 @@ fn test_async_digest_input_digest_all_budget_cancellation_and_errors() {
         .steps
         .extend((0..65).map(|_| Step::Transfer(1)));
     let mut future = AsyncDigestInput::<_, Sha256>::digest_all(stream.as_mut());
-    assert_eq!(0, counter.0.load(Ordering::SeqCst));
+    assert_eq!(0, counter.0.load_seq_cst());
     assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
     assert!(
-        counter.0.load(Ordering::SeqCst) > 0,
+        counter.0.load_seq_cst() > 0,
         "budget Pending must schedule a wake"
     );
     assert_eq!(Sha256::digest([b'x'; 65]), ready(Pin::new(&mut future).poll(&mut cx)));
