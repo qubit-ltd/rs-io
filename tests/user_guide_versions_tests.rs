@@ -110,7 +110,7 @@ fn check_opening_version(
         .filter(|version| !version.is_empty())
         .filter(|version| {
             version.starts_with(|character: char| character.is_ascii_digit())
-                && version.split('.').count() == expected.split('.').count()
+                && version.contains('.')
         })
         .collect::<BTreeSet<_>>();
     match actual.len() {
@@ -251,6 +251,35 @@ fn test_rejects_conflicting_rust_versions_in_guide_opening() {
     assert!(
         error.contains("1.100.10") && error.contains("1.100.1"),
         "diagnostic should include conflicting and expected versions: {error}"
+    );
+}
+
+#[test]
+fn test_rejects_opening_versions_with_conflicting_component_counts() {
+    let rust_fixture = version_fixture("0.20", "1.100.1.0 and Rust 1.100.1", "0.20.0");
+    let rust_error = check_document(&rust_fixture, "0.20", "1.100.1").unwrap_err();
+    assert!(
+        rust_error.contains("Rust conflict"),
+        "unexpected diagnostic: {rust_error}"
+    );
+    assert!(
+        rust_error.contains("1.100.1.0"),
+        "diagnostic should include the extra-component token: {rust_error}"
+    );
+
+    let package_fixture = version_fixture("0.20", "1.100.1", "0.20.0").replacen(
+        "qubit-io 0.20",
+        "qubit-io 0.20.1 and qubit-io 0.20",
+        1,
+    );
+    let package_error = check_document(&package_fixture, "0.20", "1.100.1").unwrap_err();
+    assert!(
+        package_error.contains("package series conflict"),
+        "unexpected diagnostic: {package_error}"
+    );
+    assert!(
+        package_error.contains("0.20.1"),
+        "diagnostic should include the extra-component token: {package_error}"
     );
 }
 
