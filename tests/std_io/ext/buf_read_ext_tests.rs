@@ -429,6 +429,8 @@ fn test_limited_delimiter_boundaries_preserve_consumption_and_rollback() {
         limit: usize,
         expected: Option<&'a [u8]>,
         position: u64,
+        read_count: Option<usize>,
+        discard_count: Option<usize>,
     }
 
     let cases = [
@@ -437,30 +439,40 @@ fn test_limited_delimiter_boundaries_preserve_consumption_and_rollback() {
             limit: 0,
             expected: Some(b""),
             position: 0,
+            read_count: Some(0),
+            discard_count: Some(0),
         },
         Case {
             bytes: b"x",
             limit: 0,
             expected: None,
             position: 0,
+            read_count: None,
+            discard_count: None,
         },
         Case {
             bytes: b"a\n",
             limit: 2,
             expected: Some(b"a\n"),
             position: 2,
+            read_count: Some(2),
+            discard_count: Some(2),
         },
         Case {
             bytes: b"ab\n",
             limit: 2,
             expected: None,
             position: 2,
+            read_count: None,
+            discard_count: None,
         },
         Case {
             bytes: b"ab",
             limit: 2,
             expected: Some(b"ab"),
             position: 2,
+            read_count: Some(2),
+            discard_count: Some(2),
         },
     ];
 
@@ -469,12 +481,17 @@ fn test_limited_delimiter_boundaries_preserve_consumption_and_rollback() {
         limit,
         expected,
         position,
+        read_count,
+        discard_count,
     } in cases
     {
         let mut input = Cursor::new(bytes.to_vec());
         let mut output = b"prefix".to_vec();
         let result = input.read_until_limited_into(b'\n', &mut output, limit);
         assert_eq!(expected.is_none(), result.is_err(), "bytes={bytes:?}, limit={limit}");
+        if let Some(expected_count) = read_count {
+            assert_eq!(expected_count, *result.as_ref().expect("successful delimiter read"));
+        }
         assert_eq!(position, input.position());
         if let Some(expected) = expected {
             assert_eq!(expected, &output[b"prefix".len()..]);
@@ -489,6 +506,9 @@ fn test_limited_delimiter_boundaries_preserve_consumption_and_rollback() {
         let mut input = Cursor::new(bytes.to_vec());
         let result = input.discard_until_limited(b'\n', limit);
         assert_eq!(expected.is_none(), result.is_err(), "bytes={bytes:?}, limit={limit}");
+        if let Some(expected_count) = discard_count {
+            assert_eq!(expected_count, *result.as_ref().expect("successful delimiter discard"));
+        }
         assert_eq!(position, input.position());
         if expected.is_none() {
             assert_eq!(

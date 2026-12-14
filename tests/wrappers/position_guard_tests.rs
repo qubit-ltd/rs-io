@@ -69,16 +69,24 @@ impl Seek for PositionFailingSeek {
 
 struct RestoreFailingSeek {
     position: u64,
+    restore_position: u64,
     calls: usize,
     panic_on_restore: bool,
+    fail_restore: bool,
+    fail_first_restore: bool,
+    restore_positions: Vec<u64>,
 }
 
 impl RestoreFailingSeek {
     fn new(position: u64) -> Self {
         Self {
             position,
+            restore_position: position,
             calls: 0,
             panic_on_restore: false,
+            fail_restore: true,
+            fail_first_restore: false,
+            restore_positions: Vec::new(),
         }
     }
 }
@@ -88,10 +96,21 @@ impl Seek for RestoreFailingSeek {
         self.calls += 1;
         match position {
             SeekFrom::Current(0) => Ok(self.position),
-            SeekFrom::Start(position) if position == self.position && self.panic_on_restore => {
+            SeekFrom::Start(position) if position == self.restore_position && self.panic_on_restore => {
                 panic!("restore panicked");
             }
-            SeekFrom::Start(position) if position == self.position => Err(Error::other("restore failed")),
+            SeekFrom::Start(position) if position == self.restore_position => {
+                self.restore_positions.push(position);
+                if self.fail_first_restore {
+                    self.fail_first_restore = false;
+                    Err(Error::other("restore failed"))
+                } else if self.fail_restore {
+                    Err(Error::other("restore failed"))
+                } else {
+                    self.position = position;
+                    Ok(position)
+                }
+            }
             SeekFrom::Start(position) => {
                 self.position = position;
                 Ok(position)
@@ -192,6 +211,30 @@ fn test_position_guard_drop_ignores_restore_error() {
     }
 
     assert_eq!(2, stream.calls, "creation and drop should each seek once");
+}
+
+#[test]
+fn test_position_guard_drop_retries_failed_explicit_restore_at_original_position() {
+    let mut stream = RestoreFailingSeek::new(2);
+    stream.fail_first_restore = true;
+    stream.fail_restore = false;
+
+    {
+        let mut guard = PositionGuard::new(&mut stream).expect("guard should capture position");
+        assert_eq!(2, guard.position());
+        guard
+            .inner_mut()
+            .seek(SeekFrom::Start(7))
+            .expect("intervening seek should succeed");
+
+        let error = guard.restore().expect_err("first restore should fail");
+        assert_eq!(ErrorKind::Other, error.kind());
+        assert_eq!("restore failed", error.to_string());
+    }
+
+    assert_eq!(vec![2, 2], stream.restore_positions, "drop should retry the same original position");
+    assert_eq!(2, stream.position, "drop retry should restore the original position");
+    assert_eq!(4, stream.calls, "creation, intervening seek, explicit restore, and drop retry");
 }
 
 #[test]
