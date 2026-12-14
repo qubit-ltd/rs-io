@@ -595,8 +595,8 @@ where
     ///
     /// Returns [`ErrorKind::WriteZero`] if the wrapped writer returns `Ok(0)`
     /// while more progress is required, any I/O error produced while flushing
-    /// pending items or writing a large input directly, or [`ErrorKind::Other`] if
-    /// an inner I/O operation has indeterminate recovery. A large request
+    /// pending items or writing a large input directly, or [`ErrorKind::Other`]
+    /// if an inner I/O operation has indeterminate recovery. A large request
     /// bypassing the buffer gets wrapper-generated `WriteZero` when the wrapped
     /// writer returns `Ok(0)` and progress is still required; that request
     /// remains with the caller rather than the recovery buffer.
