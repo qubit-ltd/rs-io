@@ -123,10 +123,23 @@ struct OverreportingStdReader;
 
 struct FailingStdReader;
 
+#[derive(Default)]
+struct RecordingStdReader {
+    observed_lengths: Vec<usize>,
+}
+
 impl Read for FailingStdReader {
     /// Returns a deterministic standard reader failure.
     fn read(&mut self, _output: &mut [u8]) -> std::io::Result<usize> {
         Err(Error::new(ErrorKind::PermissionDenied, "read failed"))
+    }
+}
+
+impl Read for RecordingStdReader {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        self.observed_lengths.push(output.len());
+        output.fill(b'x');
+        Ok(output.len())
     }
 }
 
@@ -178,13 +191,23 @@ fn test_read_blanket_impl_propagates_std_read_error() {
 }
 
 #[test]
-fn test_read_blanket_impl_range_predicates_cover_empty_end_and_invalid_ranges() {
-    let len = 3;
-    let valid = |index: usize, count: usize| index.checked_add(count).is_some_and(|end| end <= len);
+fn test_read_unchecked_passes_empty_tail_and_selected_destination_to_std_reader() {
+    let mut reader = RecordingStdReader::default();
+    let mut output = [b'.'; 4];
 
-    assert!(valid(len, 0), "an empty range at the end is valid");
-    assert!(!valid(len, 1), "a range beyond the end is invalid");
-    assert!(!valid(usize::MAX, 1), "an overflowing range is invalid");
+    // SAFETY: output[4..4] is a valid empty destination range.
+    let read = unsafe { Input::read_unchecked(&mut reader, &mut output, 4, 0) }
+        .expect("empty read should succeed");
+    assert_eq!(0, read);
+    assert_eq!([b'.'; 4], output);
+    assert_eq!(vec![0], reader.observed_lengths);
+
+    // SAFETY: output[1..3] is a valid destination range.
+    let read = unsafe { Input::read_unchecked(&mut reader, &mut output, 1, 2) }
+        .expect("read into selected destination should succeed");
+    assert_eq!(2, read);
+    assert_eq!(*b".xx.", output);
+    assert_eq!(vec![0, 2], reader.observed_lengths);
 }
 
 #[test]
