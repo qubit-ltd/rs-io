@@ -13,9 +13,8 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use qubit_atomic::atomic::primitive::AtomicBool;
+use qubit_atomic::atomic::primitive::AtomicUsize;
 
 use qubit_io::BufferedOutput;
 use qubit_io::BufferedOutputRecovery;
@@ -276,7 +275,7 @@ impl Seekable for PanicSeekSink {
     type Unit = u8;
 
     fn seek_to(&mut self, _position: std::io::SeekFrom) -> std::io::Result<u64> {
-        if self.0.swap(false, Ordering::SeqCst) {
+        if self.0.seq_cst().swap(false) {
             panic!("scripted seek panic");
         }
         Ok(0)
@@ -286,7 +285,7 @@ impl Seekable for PanicSeekSink {
 #[test]
 fn test_seek_panic_is_indeterminate_and_blocks_position_queries() {
     let inner = PanicSeekSink::default();
-    inner.0.store(true, Ordering::SeqCst);
+    inner.0.store_seq_cst(true);
     let mut output = BufferedOutput::with_capacity(inner, 4);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         output.seek_to(std::io::SeekFrom::Start(0))
@@ -322,7 +321,7 @@ impl Default for DropItem {
         DROP_COUNTS.with(|counts| {
             let counts = counts.borrow();
             let counts = counts.as_ref().expect("drop counters should be installed");
-            counts.0.fetch_add(1, Ordering::SeqCst);
+            counts.0.seq_cst().fetch_add(1);
             Self(Arc::clone(counts))
         })
     }
@@ -330,14 +329,14 @@ impl Default for DropItem {
 
 impl Clone for DropItem {
     fn clone(&self) -> Self {
-        self.0.0.fetch_add(1, Ordering::SeqCst);
+        self.0.0.seq_cst().fetch_add(1);
         Self(Arc::clone(&self.0))
     }
 }
 
 impl Drop for DropItem {
     fn drop(&mut self) {
-        self.0.1.fetch_add(1, Ordering::SeqCst);
+        self.0.1.seq_cst().fetch_add(1);
     }
 }
 
@@ -390,7 +389,7 @@ fn test_non_copy_items_are_dropped_once_after_panic_recovery() {
     assert!(matches!(recovery, BufferedOutputRecovery::Indeterminate(_)));
     drop(recovery);
     drop(input);
-    assert_eq!(counts.0.load(Ordering::SeqCst), counts.1.load(Ordering::SeqCst));
+    assert_eq!(counts.0.load_seq_cst(), counts.1.load_seq_cst());
     DROP_COUNTS.with(|slot| *slot.borrow_mut() = None);
 }
 
@@ -412,6 +411,6 @@ fn test_non_copy_items_are_dropped_once_after_pending_error_recovery() {
     }
     drop(recovery);
     drop(input);
-    assert_eq!(counts.0.load(Ordering::SeqCst), counts.1.load(Ordering::SeqCst));
+    assert_eq!(counts.0.load_seq_cst(), counts.1.load_seq_cst());
     DROP_COUNTS.with(|slot| *slot.borrow_mut() = None);
 }
