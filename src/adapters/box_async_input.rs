@@ -11,6 +11,8 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncInput;
+use crate::traits::normalize_async_error;
+use crate::traits::validate_read_count;
 
 /// Adapts an owned pinned boxed asynchronous input, including a trait object.
 ///
@@ -180,6 +182,36 @@ where
         self.get_ref().is_buffered()
     }
 
+    /// Forwards a safe read while preserving the wrapped input's override.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `output`: Destination item slice.
+    ///
+    /// # Returns
+    ///
+    /// Returns a pending state or the wrapped input's validated read result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error reported by the wrapped input, normalized to
+    /// [`std::io::ErrorKind::InvalidData`] for forbidden async error kinds.
+    #[inline(always)]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut [Self::Item],
+    ) -> Poll<std::io::Result<usize>> {
+        if output.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.get_pin_mut()
+            .poll_read(cx, output)
+            .map(|result| result.and_then(|read| validate_read_count(read, output.len()).map(|()| read)))
+            .map(|result| result.map_err(normalize_async_error))
+    }
+
     /// Forwards an unchecked asynchronous read to the pinned boxed input.
     ///
     /// # Parameters
@@ -208,7 +240,12 @@ where
         index: usize,
         count: usize,
     ) -> Poll<std::io::Result<usize>> {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.get_pin_mut().poll_read_unchecked(cx, output, index, count) }
+            .map(|result| result.and_then(|read| validate_read_count(read, count).map(|()| read)))
+            .map(|result| result.map_err(normalize_async_error))
     }
 }

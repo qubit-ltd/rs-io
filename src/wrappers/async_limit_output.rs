@@ -241,7 +241,7 @@ where
                 this.remaining -= written as u64;
                 Poll::Ready(Ok(written))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }

@@ -13,6 +13,7 @@ use std::task::Poll;
 
 use crate::AsyncByteInput;
 use crate::AsyncInput;
+use crate::traits::normalize_async_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous input that counts successfully returned items.
@@ -207,6 +208,10 @@ where
         index: usize,
         count: usize,
     ) -> Poll<io::Result<usize>> {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
+
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
         let destination = &mut output[index..index + count];
@@ -222,7 +227,7 @@ where
                 this.items_read = this.items_read.saturating_add(read_u64);
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }

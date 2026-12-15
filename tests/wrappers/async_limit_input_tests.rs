@@ -33,3 +33,10 @@ fn test_async_limit_input_rejects_safe_overreported_count() {
     assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
     assert_eq!(1, wrapper.remaining());
 }
+#[test]
+fn test_async_limit_input_unchecked_contract() {
+    super::support_tests::check_async_input_wrapper_contract(|kind| {
+        let inner = super::support_tests::AsyncErrorInput(kind);
+        qubit_io::AsyncLimitInput::new(inner, 1)
+    });
+}

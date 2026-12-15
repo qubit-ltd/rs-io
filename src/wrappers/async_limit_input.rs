@@ -12,6 +12,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncInput;
+use crate::traits::normalize_async_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous input that exposes at most a fixed number of items.
@@ -214,7 +215,7 @@ where
                 this.remaining -= read as u64;
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }

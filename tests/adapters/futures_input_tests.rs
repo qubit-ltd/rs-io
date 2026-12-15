@@ -52,3 +52,26 @@ fn test_futures_input_rejects_forbidden_error_kinds() {
         assert_eq!(ErrorKind::InvalidData, error.kind());
     }
 }
+
+struct OverreportReader;
+
+impl AsyncRead for OverreportReader {
+    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, output: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(output.len() + 1))
+    }
+}
+
+#[test]
+fn test_futures_input_unchecked_rejects_overreported_count_and_zero_count() {
+    let mut input = FuturesInput::new(OverreportReader);
+    let mut cx = context();
+    let mut bytes = [0_u8; 1];
+    // SAFETY: The requested range covers the one-element destination.
+    let result = unsafe { AsyncInput::poll_read_unchecked(Pin::new(&mut input), &mut cx, &mut bytes, 0, 1) };
+    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
+    // SAFETY: The zero-count range is valid in the destination.
+    assert!(matches!(
+        unsafe { AsyncInput::poll_read_unchecked(Pin::new(&mut input), &mut cx, &mut bytes, 0, 0) },
+        Poll::Ready(Ok(0))
+    ));
+}

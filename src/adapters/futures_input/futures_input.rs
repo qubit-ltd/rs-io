@@ -15,6 +15,7 @@ use futures_io::AsyncRead;
 
 use crate::AsyncInput;
 use crate::traits::normalize_async_error;
+use crate::traits::validate_read_count;
 use crate::util::UncheckedSlice;
 
 /// Adapts a futures-io [`AsyncRead`] value to Qubit's [`AsyncInput`].
@@ -193,6 +194,10 @@ where
         }
         // SAFETY: The caller guarantees that the destination range is valid.
         let target = unsafe { UncheckedSlice::subslice_mut(output, index, count) };
-        AsyncRead::poll_read(self.get_pin_mut(), cx, target).map(|result| result.map_err(normalize_async_error))
+        AsyncRead::poll_read(self.get_pin_mut(), cx, target).map(|result| {
+            result
+                .and_then(|read| validate_read_count(read, count).map(|()| read))
+                .map_err(normalize_async_error)
+        })
     }
 }

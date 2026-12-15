@@ -670,7 +670,7 @@ where
             let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
             return match inner.poll_read(cx, destination) {
                 Poll::Ready(Ok(read)) => Poll::Ready(validate_read_count(read, count).map(|()| read)),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
                 Poll::Pending => Poll::Pending,
             };
         }
@@ -699,7 +699,7 @@ where
                 }
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }

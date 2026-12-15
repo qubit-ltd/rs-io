@@ -51,3 +51,10 @@ fn test_async_counting_output_preserves_short_progress_before_overreport() {
     ));
     assert_eq!(1, output.items_written());
 }
+#[test]
+fn test_async_counting_output_unchecked_contract() {
+    super::support_tests::check_async_output_wrapper_contract(|kind| {
+        let inner = super::support_tests::AsyncErrorOutput(kind);
+        qubit_io::AsyncCountingOutput::new(inner)
+    });
+}

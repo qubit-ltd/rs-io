@@ -17,6 +17,7 @@ use digest::Output;
 use crate::AsyncByteInput;
 use crate::AsyncInput;
 use crate::DigestAllFuture;
+use crate::traits::normalize_async_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous byte input that computes a digest of successfully returned
@@ -286,6 +287,10 @@ where
         index: usize,
         count: usize,
     ) -> Poll<io::Result<usize>> {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
+
         // SAFETY: Only `inner` is structurally pinned and it is never moved.
         // `hasher` is not structurally pinned and is accessed without Pin.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
@@ -303,7 +308,7 @@ where
                 }
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }
