@@ -235,6 +235,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns an earlier latched branch transfer error without seeking either
+    /// stream. Such an error means the streams may already be out of sync.
+    ///
     /// Returns a source seek error without seeking the branch. If the branch
     /// seek fails, the source remains at its new position.
     ///

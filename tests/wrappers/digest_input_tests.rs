@@ -14,9 +14,11 @@ use std::io::Read;
 use std::io::Result;
 use std::io::SeekFrom;
 
+use qubit_io::ByteInput;
 use qubit_io::DEFAULT_COPY_BUFFER_SIZE;
 use qubit_io::DigestInput;
 use qubit_io::Input;
+use qubit_io::InputRef;
 use qubit_io::Seekable;
 use sha2::Digest;
 use sha2::Sha256;
@@ -233,6 +235,15 @@ fn test_digest_input_digest_all_reads_remaining_input_with_fresh_state() {
         Sha256::digest(b""),
         DigestInput::<_, Sha256>::digest_all(&mut input).expect("empty remainder")
     );
+}
+
+#[test]
+fn test_digest_all_accepts_byte_input_trait_object() {
+    let mut input = Cursor::new(b"abc");
+    let input: &mut dyn ByteInput = &mut input;
+    let mut input = InputRef::new(input);
+    let fingerprint = DigestInput::<_, Sha256>::digest_all(&mut input).expect("digest trait object");
+    assert_eq!(Sha256::digest(b"abc"), fingerprint);
 }
 
 #[test]

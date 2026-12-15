@@ -37,7 +37,7 @@ and wrappers impose the bounds they need. Generic buffering requires
 
 ## Installation
 
-Requires Rust 1.94 or later. The default feature set enables no async ecosystem
+Requires Rust 1.100.1 or later. The default feature set enables no async ecosystem
 adapter or digest dependency.
 
 ```toml
