@@ -7,7 +7,7 @@
 // =============================================================================
 
 #[cfg(coverage)]
-mod coverage_tests {
+mod coverage_cases {
     use std::collections::VecDeque;
     use std::io::Cursor;
     use std::io::ErrorKind;
