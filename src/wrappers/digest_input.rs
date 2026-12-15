@@ -97,6 +97,10 @@ where
     /// buffer can hold. Bytes already consumed are not rewound; no partial
     /// digest is returned.
     ///
+    /// This associated helper requires a sized input type. For a byte-input
+    /// trait object, wrap its mutable reference in [`crate::InputRef`] and pass
+    /// that wrapper to this method.
+    ///
     /// # Examples
     ///
     /// ```

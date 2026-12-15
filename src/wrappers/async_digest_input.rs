@@ -135,6 +135,10 @@ where
     ///
     /// The future returns the input's read error, including invalid counts,
     /// without rewinding input or returning a partial digest.
+    ///
+    /// This associated helper requires a sized input type. For a pinned
+    /// asynchronous byte-input trait object, construct
+    /// [`crate::DigestAllFuture::new`] directly.
     #[inline]
     pub fn digest_all(input: Pin<&mut I>) -> DigestAllFuture<'_, I, D>
     where

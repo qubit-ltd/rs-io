@@ -20,9 +20,11 @@ use std::task::Wake;
 use std::task::Waker;
 
 use qubit_atomic::atomic::primitive::AtomicUsize;
+use qubit_io::AsyncByteInput;
 use qubit_io::AsyncDigestInput;
 use qubit_io::AsyncInput;
 use qubit_io::BoxAsyncInput;
+use qubit_io::DigestAllFuture;
 use sha2::Digest;
 use sha2::Sha256;
 use sha2::Sha512;
@@ -224,6 +226,16 @@ fn test_async_digest_input_digest_all_preserves_progress_across_pending() {
     assert_eq!(3, stream.state.borrow().position);
     let mut future = AsyncDigestInput::<_, Sha256>::digest_all(stream.as_mut());
     assert_eq!(Sha256::digest(b""), ready(Pin::new(&mut future).poll(&mut cx)));
+}
+
+#[test]
+fn test_async_digest_all_accepts_pinned_trait_object() {
+    let mut stream = Box::pin(PinnedStream::default());
+    stream.state.borrow_mut().bytes = b"abc".to_vec();
+    let input: Pin<&mut dyn AsyncByteInput> = stream.as_mut();
+    let mut future = DigestAllFuture::<dyn AsyncByteInput, Sha256>::new(input);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(Sha256::digest(b"abc"), ready(Pin::new(&mut future).poll(&mut cx)));
 }
 
 #[test]

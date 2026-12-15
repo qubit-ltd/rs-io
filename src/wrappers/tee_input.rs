@@ -23,6 +23,8 @@ use crate::wrappers::internal::tee_failure::TeeFailure;
 /// touching either stream. Callers must inspect
 /// [`branch_error`](Self::branch_error) after finite reads or the error
 /// returned by [`into_parts`](Self::into_parts).
+/// Seeking checks for an earlier latched branch transfer error before moving
+/// either stream; seek failures themselves are returned without being latched.
 ///
 /// # Type Parameters
 ///
@@ -243,6 +245,9 @@ where
     /// Returns the resulting absolute source position.
     ///
     /// # Errors
+    ///
+    /// Returns an earlier latched branch transfer error without seeking the
+    /// source. Such an error means the streams may already be out of sync.
     ///
     /// Returns an error reported by the source input.
     #[inline(always)]

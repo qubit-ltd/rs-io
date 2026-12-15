@@ -253,6 +253,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns an earlier latched branch transfer error without seeking either
+    /// output. Such an error means the outputs may already be out of sync.
+    ///
     /// Returns a primary seek error without seeking the branch. If the branch
     /// seek fails, the primary remains at its new position.
     ///

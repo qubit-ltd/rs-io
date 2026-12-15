@@ -10,6 +10,36 @@ use std::collections::BTreeSet;
 
 const ENGLISH_GUIDE: &str = include_str!("../doc/user_guide.md");
 const CHINESE_GUIDE: &str = include_str!("../doc/user_guide.zh_CN.md");
+const ENGLISH_README: &str = include_str!("../README.md");
+const CHINESE_README: &str = include_str!("../README.zh_CN.md");
+
+fn check_readme(document: &str, package_series: &str, rust_version: &str) -> Result<(), String> {
+    let badge = format!("rust-{rust_version}+-blue.svg");
+    if !document.lines().take(10).any(|line| line.contains(&badge)) {
+        return Err(format!("README Rust badge does not contain {rust_version}"));
+    }
+    let installation = document
+        .split_once("## Installation")
+        .or_else(|| document.split_once("## 安装"))
+        .ok_or_else(|| "README is missing its installation section".to_owned())?
+        .1
+        .lines()
+        .take_while(|line| !line.starts_with("## "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    check_opening_version(&installation, "Rust ", "Rust", rust_version)?;
+    let declaration = installation
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("qubit-io = \""))
+        .and_then(|line| line.split_once('"').map(|(version, _)| version))
+        .ok_or_else(|| "README installation section is missing qubit-io TOML dependency".to_owned())?;
+    if declaration != package_series {
+        return Err(format!(
+            "README dependency series is {declaration}; expected {package_series}"
+        ));
+    }
+    Ok(())
+}
 
 fn check_document(document: &str, expected_package_series: &str, expected_rust_version: &str) -> Result<(), String> {
     if !valid_decimal_components(expected_package_series, &[2]) {
@@ -196,6 +226,43 @@ fn test_both_real_guides_match_package_metadata() {
         .unwrap_or_else(|error| panic!("English guide: {error}"));
     check_document(CHINESE_GUIDE, &package_series, rust_version)
         .unwrap_or_else(|error| panic!("Chinese guide: {error}"));
+}
+
+#[test]
+fn test_both_readmes_match_package_metadata() {
+    let package_series = format!(
+        "{}.{}",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR")
+    );
+    let rust_version = env!("CARGO_PKG_RUST_VERSION");
+    check_readme(ENGLISH_README, &package_series, rust_version)
+        .unwrap_or_else(|error| panic!("English README: {error}"));
+    check_readme(CHINESE_README, &package_series, rust_version)
+        .unwrap_or_else(|error| panic!("Chinese README: {error}"));
+}
+
+#[test]
+fn test_readme_version_drift_fixtures_are_rejected() {
+    let package_series = format!(
+        "{}.{}",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR")
+    );
+    let rust_version = env!("CARGO_PKG_RUST_VERSION");
+    for document in [ENGLISH_README, CHINESE_README] {
+        let stale_badge = document.replace(&format!("rust-{rust_version}+"), "rust-1.0+");
+        assert_ne!(stale_badge, document);
+        assert!(check_readme(&stale_badge, &package_series, rust_version).is_err());
+
+        let stale_dependency = document.replace(&format!("qubit-io = \"{package_series}\""), "qubit-io = \"9.9\"");
+        assert_ne!(stale_dependency, document);
+        assert!(check_readme(&stale_dependency, &package_series, rust_version).is_err());
+
+        let stale_installation = document.replace(&format!("Rust {rust_version}"), "Rust 1.0");
+        assert_ne!(stale_installation, document);
+        assert!(check_readme(&stale_installation, &package_series, rust_version).is_err());
+    }
 }
 
 fn version_fixture(package_series: &str, rust_version: &str, install_version: &str) -> String {
