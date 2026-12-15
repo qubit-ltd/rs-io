@@ -125,6 +125,27 @@ where
         }
     }
 
+    /// Forwards a vectored write to the selected output branch.
+    ///
+    /// # Parameters
+    ///
+    /// - `buffers`: Source slices passed to the selected output.
+    ///
+    /// # Returns
+    ///
+    /// Returns the number of items written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error reported by the selected output.
+    #[inline]
+    fn write_vectored(&mut self, buffers: &[&[Self::Item]]) -> Result<usize> {
+        match self {
+            Self::AlreadyBuffered(output) => output.write_vectored(buffers),
+            Self::Buffered(output) => output.write_vectored(buffers),
+        }
+    }
+
     /// Writes all items from an indexed input range.
     ///
     /// # Parameters

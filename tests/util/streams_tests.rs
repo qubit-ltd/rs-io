@@ -688,6 +688,21 @@ fn test_copy_to_end_limited_returns_dyn_tail_probe_error() {
 }
 
 #[test]
+fn test_copy_to_end_limited_validates_tail_probe_read_count() {
+    let mut input = OverreportingByteReader {
+        valid_prefix: false,
+        calls: 0,
+    };
+    let mut output = Vec::new();
+    let error = Streams::copy_to_end_limited(&mut input, &mut output, 0)
+        .expect_err("overreported tail probe count should be rejected");
+
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!("reader reported 2 items for a 1-item buffer", error.to_string());
+    assert!(output.is_empty());
+}
+
+#[test]
 fn test_copy_to_at_most_method_copies_at_most_requested_bytes() {
     let mut input = Cursor::new(b"abcdef".to_vec());
     let mut output = Vec::new();

@@ -406,7 +406,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-interrupted I/O error produced by the wrapped reader.
+    /// Returns [`ErrorKind::InvalidData`] if the wrapped input reports an
+    /// invalid read count. Also returns any non-interrupted I/O error
+    /// produced by the wrapped reader.
     /// Returns [`ErrorKind::InvalidInput`] when the buffer is already full and
     /// no unread items have been consumed; callers must consume buffered items
     /// before refilling in that state. Returns [`ErrorKind::InvalidData`] if a
@@ -597,10 +599,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-interrupted I/O error produced by the wrapped reader.
     /// Returns [`ErrorKind::InvalidData`] if the wrapped reader reports more
     /// items than requested or a previous seek failure left the wrapped input
-    /// position unknown.
+    /// position unknown. Also returns any non-interrupted I/O error produced
+    /// by the wrapped reader.
     ///
     /// # Panics
     ///
@@ -639,7 +641,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-interrupted I/O error produced by the wrapped reader.
+    /// Returns [`ErrorKind::InvalidData`] if the buffered position is invalid
+    /// or the wrapped input reports an invalid read count. Also returns any
+    /// non-interrupted I/O error produced by the wrapped reader.
     ///
     /// # Panics
     ///
@@ -672,7 +676,9 @@ where
     /// cannot be adjusted by the unread buffered item count. Returns any seek
     /// error produced by the wrapped reader. If a delegated seek or in-window
     /// position query fails while a window is retained, the window is discarded
-    /// and an explicit successful absolute seek is required before continuing.
+    /// and an explicit successful absolute seek is required before continuing
+    /// only when unread prefetched items were discarded. A consumed prefix is
+    /// discarded on failure without invalidating the logical position.
     pub fn seek_to(&mut self, position: SeekFrom) -> Result<u64>
     where
         I: SeekableInput,
@@ -693,25 +699,48 @@ where
         match position {
             SeekFrom::Current(offset) => {
                 let previous_cursor = self.buffer.position();
-                if self.seek_within_buffer(offset) {
-                    let result = self.stream_position();
-                    if result.is_err() {
-                        if self.position_invalid {
-                            return result;
-                        }
-                        let current_cursor = self.buffer.position();
-                        // SAFETY: Only the cursor changed within the same
-                        // retained window; restoring the prior cursor stays
-                        // inside its unchanged bounds.
-                        unsafe {
-                            if current_cursor > previous_cursor {
-                                self.buffer.rewind(current_cursor - previous_cursor);
-                            } else {
-                                self.buffer.consume(previous_cursor - current_cursor);
-                            }
-                        }
+                let target_cursor = if offset >= 0 {
+                    let count = offset as u64;
+                    if count > self.unread_len() as u64 {
+                        None
+                    } else {
+                        Some(previous_cursor + count as usize)
                     }
-                    return result;
+                } else {
+                    let count = offset.unsigned_abs();
+                    if count > previous_cursor as u64 {
+                        None
+                    } else {
+                        Some(previous_cursor - count as usize)
+                    }
+                };
+                if let Some(target_cursor) = target_cursor {
+                    let physical_position = match Seekable::seek_to(&mut self.inner, SeekFrom::Current(0)) {
+                        Ok(position) => position,
+                        Err(error) => {
+                            self.invalidate_position_if_window_retained();
+                            return Err(error);
+                        }
+                    };
+                    let target_unread = self.buffer.limit() - target_cursor;
+                    let Some(logical_position) = physical_position.checked_sub(target_unread as u64) else {
+                        self.discard_buffer();
+                        self.position_invalid = true;
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "buffered unread items exceed wrapped input position",
+                        ));
+                    };
+                    if target_cursor > previous_cursor {
+                        // SAFETY: The computed cursor is within the unread
+                        // window.
+                        unsafe { self.buffer.consume(target_cursor - previous_cursor) };
+                    } else if target_cursor < previous_cursor {
+                        // SAFETY: The computed cursor is within the retained
+                        // prefix.
+                        unsafe { self.buffer.rewind(previous_cursor - target_cursor) };
+                    }
+                    return Ok(logical_position);
                 }
                 let adjusted = self.adjusted_current_offset(offset)?;
                 let position = match Seekable::seek_to(&mut self.inner, SeekFrom::Current(adjusted)) {
@@ -759,8 +788,9 @@ where
     /// current position. Returns [`ErrorKind::InvalidData`] if the wrapped
     /// input reports a position before the unread buffered window or a prior
     /// failed seek left its position unknown. A query error or inconsistent
-    /// position discards any retained window; recover with a successful
-    /// [`SeekFrom::Start`] or [`SeekFrom::End`] seek.
+    /// position discards the retained window; position remains invalid only
+    /// if unread prefetched items were discarded. Recover an invalid position
+    /// with a successful [`SeekFrom::Start`] or [`SeekFrom::End`] seek.
     #[inline]
     pub fn stream_position(&mut self) -> Result<u64>
     where
@@ -805,8 +835,9 @@ where
 
     /// Discards a retained window and latches position invalidity when needed.
     fn invalidate_position_if_window_retained(&mut self) {
-        if self.buffer.position() != 0 || self.buffer.limit() != 0 {
-            self.discard_buffer();
+        let has_unread_items = !self.buffer.is_empty();
+        self.discard_buffer();
+        if has_unread_items {
             self.position_invalid = true;
         }
     }
@@ -836,49 +867,6 @@ where
                 "current seek offset underflows after buffered adjustment",
             )
         })
-    }
-
-    /// Attempts to satisfy a relative seek inside the current buffer window.
-    ///
-    /// Positive offsets consume unread items. Negative offsets can rewind into
-    /// the still-retained consumed prefix of the backing buffer. If the target
-    /// is outside the retained buffer contents, the caller must seek the
-    /// wrapped input instead.
-    ///
-    /// # Parameters
-    ///
-    /// - `offset`: Relative offset in input items.
-    ///
-    /// # Returns
-    ///
-    /// Returns `true` when the buffer cursor was moved. Returns `false` when
-    /// the caller must delegate the seek to the wrapped input.
-    #[must_use]
-    fn seek_within_buffer(&mut self, offset: i64) -> bool {
-        if offset >= 0 {
-            let count = offset as u64;
-            if count <= self.unread_len() as u64 {
-                let count = count as usize;
-                // SAFETY: The branch proves that `count` is within the unread
-                // buffer window.
-                unsafe {
-                    self.buffer.consume(count);
-                }
-                return true;
-            }
-            return false;
-        }
-        let count = offset.unsigned_abs();
-        if count <= self.buffer.position() as u64 {
-            let count = count as usize;
-            // SAFETY: The branch proves that `count` is within the retained
-            // consumed prefix.
-            unsafe {
-                self.buffer.rewind(count);
-            }
-            return true;
-        }
-        false
     }
 
     /// Invalidates all buffered items.

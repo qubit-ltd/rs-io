@@ -9,6 +9,7 @@
 use std::io;
 
 use crate::Input;
+use crate::Seekable;
 
 /// Adapts an owned boxed input, including a boxed input trait object.
 ///
@@ -220,5 +221,31 @@ where
     #[inline(always)]
     fn read_fully(&mut self, output: &mut [Self::Item]) -> io::Result<usize> {
         self.inner.read_fully(output)
+    }
+}
+
+impl<I> Seekable for BoxInput<I>
+where
+    I: Input + Seekable + ?Sized,
+{
+    /// Unit used for seek offsets by the wrapped input.
+    type Unit = I::Unit;
+
+    /// Forwards a seek to the boxed input.
+    ///
+    /// # Parameters
+    ///
+    /// - `position`: Target position passed to the wrapped input.
+    ///
+    /// # Returns
+    ///
+    /// Returns the new absolute stream position.
+    ///
+    /// # Errors
+    ///
+    /// Returns the seek error reported by the wrapped input.
+    #[inline(always)]
+    fn seek_to(&mut self, position: std::io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek_to(position)
     }
 }

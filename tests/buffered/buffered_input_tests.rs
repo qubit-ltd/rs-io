@@ -2087,6 +2087,54 @@ fn test_stream_position_returns_underlying_seek_error() {
 }
 
 #[test]
+fn test_failed_position_query_after_consumed_window_clears_prefix_without_invalidating() {
+    let reader = MoveThenFailPositionInput::new(b"abcdefghij");
+    let mut input = BufferedInput::with_capacity(reader, 5);
+    assert!(input.fill_more().expect("initial refill should succeed"));
+    let mut consumed = [0; 5];
+    assert_eq!(5, input.read(&mut consumed).expect("buffered read should succeed"));
+    assert_eq!(0, input.unread_len());
+
+    let error = input
+        .stream_position()
+        .expect_err("scripted position query should fail");
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(0, input.unread_len(), "failed query should clear the consumed prefix");
+    let mut next = [0];
+    assert_eq!(1, input.read(&mut next).expect("reads should remain enabled"));
+    assert_eq!(b'h', next[0]);
+}
+
+#[test]
+fn test_failed_current_seek_after_consumed_window_delegates_negative_offset() {
+    let reader = MoveThenFailPositionInput::new(b"abcdefghij");
+    let mut input = BufferedInput::with_capacity(reader, 5);
+    assert!(input.fill_more().expect("initial refill should succeed"));
+    let mut consumed = [0; 5];
+    assert_eq!(5, input.read(&mut consumed).expect("buffered read should succeed"));
+
+    let error = input
+        .seek_to(SeekFrom::Current(0))
+        .expect_err("scripted position query should fail");
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(0, input.unread_len());
+    assert_eq!(
+        6,
+        input
+            .seek_to(SeekFrom::Current(-1))
+            .expect("negative seek should delegate")
+    );
+    let mut next = [0];
+    assert_eq!(
+        1,
+        input
+            .read(&mut next)
+            .expect("delegated seek should leave reads enabled")
+    );
+    assert_eq!(b'g', next[0]);
+}
+
+#[test]
 fn test_ensure_available_propagates_fill_until_error() {
     let mut input = BufferedInput::new(Cursor::new(b"abc".to_vec()));
 

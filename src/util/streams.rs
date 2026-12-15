@@ -604,7 +604,8 @@ fn copy_to_end_limited_impl(reader: &mut dyn Read, writer: &mut dyn Write, max_b
     loop {
         match reader.read(&mut byte) {
             Ok(0) => return Ok(copied),
-            Ok(_) => {
+            Ok(count) => {
+                validate_read_count(count, byte.len())?;
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     format!("input exceeds maximum length of {max_bytes} bytes"),

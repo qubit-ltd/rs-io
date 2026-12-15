@@ -9,11 +9,16 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::io;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
 use std::rc::Rc;
 
 use qubit_io::BoxOutput;
 use qubit_io::Output;
 use qubit_io::OutputRef;
+use qubit_io::SeekableByteOutput;
+use qubit_io::StdWrite;
 
 struct VectorCharOutput(Rc<RefCell<Vec<char>>>);
 
@@ -152,4 +157,13 @@ fn test_box_output_forwards_trait_object_output() {
     assert!(inner.is_buffered());
     assert_eq!(*items.borrow(), ['b', 'c', 'd', 'e']);
     assert!(flushed.get());
+}
+
+#[test]
+fn test_box_output_seekable_trait_object_and_std_write_seek() {
+    let inner: Box<dyn SeekableByteOutput> = Box::new(std::io::Cursor::new(Vec::new()));
+    let output = BoxOutput::new(inner);
+    let mut writer = StdWrite::new(output);
+    assert_eq!(2, writer.seek(SeekFrom::Start(2)).unwrap());
+    writer.write_all(b"x").unwrap();
 }

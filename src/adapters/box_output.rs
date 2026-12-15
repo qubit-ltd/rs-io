@@ -9,6 +9,7 @@
 use std::io;
 
 use crate::Output;
+use crate::Seekable;
 
 /// Adapts an owned boxed output, including a boxed output trait object.
 ///
@@ -225,5 +226,31 @@ where
     #[inline(always)]
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+impl<O> Seekable for BoxOutput<O>
+where
+    O: Output + Seekable + ?Sized,
+{
+    /// Unit used for seek offsets by the wrapped output.
+    type Unit = O::Unit;
+
+    /// Forwards a seek to the boxed output.
+    ///
+    /// # Parameters
+    ///
+    /// - `position`: Target position passed to the wrapped output.
+    ///
+    /// # Returns
+    ///
+    /// Returns the new absolute stream position.
+    ///
+    /// # Errors
+    ///
+    /// Returns the seek error reported by the wrapped output.
+    #[inline(always)]
+    fn seek_to(&mut self, position: std::io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek_to(position)
     }
 }

@@ -128,6 +128,27 @@ where
         }
     }
 
+    /// Forwards a vectored read to the selected input branch.
+    ///
+    /// # Parameters
+    ///
+    /// - `buffers`: Destination slices passed to the selected input.
+    ///
+    /// # Returns
+    ///
+    /// Returns the number of items read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error reported by the selected input.
+    #[inline]
+    fn read_vectored(&mut self, buffers: &mut [&mut [Self::Item]]) -> Result<usize> {
+        match self {
+            Self::AlreadyBuffered(input) => input.read_vectored(buffers),
+            Self::Buffered(input) => input.read_vectored(buffers),
+        }
+    }
+
     /// Reads items until the indexed output range is full or EOF is reached.
     ///
     /// # Parameters

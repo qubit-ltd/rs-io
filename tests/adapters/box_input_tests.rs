@@ -8,11 +8,16 @@
 
 use std::cell::Cell;
 use std::io;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::rc::Rc;
 
 use qubit_io::BoxInput;
 use qubit_io::Input;
 use qubit_io::InputRef;
+use qubit_io::SeekableByteInput;
+use qubit_io::StdRead;
 
 struct VectorCharInput;
 impl Input for VectorCharInput {
@@ -137,4 +142,15 @@ fn test_box_input_forwards_trait_object_input() {
     let mut inner = input.into_inner();
     assert_eq!(1, inner.read(&mut output[..1]).expect("read should succeed"));
     assert_eq!('e', output[0]);
+}
+
+#[test]
+fn test_box_input_seekable_trait_object_and_std_read_seek() {
+    let inner: Box<dyn SeekableByteInput> = Box::new(std::io::Cursor::new(b"abcdef".to_vec()));
+    let input = BoxInput::new(inner);
+    let mut reader = StdRead::new(input);
+    assert_eq!(2, reader.seek(SeekFrom::Start(2)).unwrap());
+    let mut byte = [0];
+    assert_eq!(1, Read::read(&mut reader, &mut byte).unwrap());
+    assert_eq!(b'c', byte[0]);
 }
