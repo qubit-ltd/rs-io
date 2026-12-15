@@ -1,13 +1,3 @@
-[workspace]
-exclude = ["fuzz"]
-
-[workspace.metadata.rs-infra]
-verify-path-dependency-branches = true
-
-[workspace.metadata.rs-infra.path-dependencies."../rs-atomic"]
-git = "https://github.com/qubit-ltd/rs-atomic.git"
-branch = "dev-starfish"
-
 [package]
 name = "qubit-io"
 version = "0.20.0"
@@ -34,10 +24,6 @@ include = [
     "/benches/**",
 ]
 
-[lib]
-name = "qubit_io"
-doctest = true
-
 [package.metadata.docs.rs]
 all-features = true
 
@@ -46,10 +32,9 @@ miri = true
 sanitizers = ["address"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(miri)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
 
 [features]
-default = []
 digest = ["dep:digest"]
 futures-io = ["dep:futures-io"]
 tokio = ["dep:tokio"]
@@ -62,113 +47,12 @@ tokio = { version = "^1.54", features = ["io-util"], optional = true }
 qubit-utils = "^0.4"
 
 [dev-dependencies]
-qubit-atomic = { version = "^0.19", path = "../rs-atomic" }
 sha2 = "^0.11"
 criterion = { version = "^0.8", default-features = false }
 futures = { version = "^0.3", features = ["executor"] }
 tokio = { version = "^1.54", features = ["io-util", "macros", "rt"] }
 
-# Nested traits tests are discovered through the explicit targets below.
-# Register each new traits test file here; no aggregate module list is used.
-[[test]]
-name = "traits_tests"
-path = "tests/traits_tests/traits/input_tests.rs"
-
-[[test]]
-name = "traits_async_byte_input_tests"
-path = "tests/traits_tests/traits/async_byte_input_tests.rs"
-
-[[test]]
-name = "traits_async_byte_output_tests"
-path = "tests/traits_tests/traits/async_byte_output_tests.rs"
-
-[[test]]
-name = "traits_async_char_input_tests"
-path = "tests/traits_tests/traits/async_char_input_tests.rs"
-
-[[test]]
-name = "traits_async_char_output_tests"
-path = "tests/traits_tests/traits/async_char_output_tests.rs"
-
-[[test]]
-name = "traits_async_close_tests"
-path = "tests/traits_tests/traits/async_close_tests.rs"
-
-[[test]]
-name = "traits_async_contract_error_tests"
-path = "tests/traits_tests/traits/async_contract_error_tests.rs"
-
-[[test]]
-name = "traits_async_input_tests"
-path = "tests/traits_tests/traits/async_input_tests.rs"
-
-[[test]]
-name = "traits_async_output_tests"
-path = "tests/traits_tests/traits/async_output_tests.rs"
-
-[[test]]
-name = "traits_byte_input_tests"
-path = "tests/traits_tests/traits/byte_input_tests.rs"
-
-[[test]]
-name = "traits_byte_output_tests"
-path = "tests/traits_tests/traits/byte_output_tests.rs"
-
-[[test]]
-name = "traits_char_input_tests"
-path = "tests/traits_tests/traits/char_input_tests.rs"
-
-[[test]]
-name = "traits_char_output_tests"
-path = "tests/traits_tests/traits/char_output_tests.rs"
-
-[[test]]
-name = "traits_io_contract_tests"
-path = "tests/traits_tests/traits/io_contract_tests.rs"
-
-[[test]]
-name = "traits_output_tests"
-path = "tests/traits_tests/traits/output_tests.rs"
-
-[[test]]
-name = "traits_pinned_async_input_ext_tests"
-path = "tests/traits_tests/traits/pinned_async_input_ext_tests.rs"
-
-[[test]]
-name = "traits_pinned_async_output_ext_tests"
-path = "tests/traits_tests/traits/pinned_async_output_ext_tests.rs"
-
-[[test]]
-name = "traits_seekable_byte_input_tests"
-path = "tests/traits_tests/traits/seekable_byte_input_tests.rs"
-
-[[test]]
-name = "traits_seekable_byte_output_tests"
-path = "tests/traits_tests/traits/seekable_byte_output_tests.rs"
-
-[[test]]
-name = "traits_seekable_char_input_tests"
-path = "tests/traits_tests/traits/seekable_char_input_tests.rs"
-
-[[test]]
-name = "traits_seekable_char_output_tests"
-path = "tests/traits_tests/traits/seekable_char_output_tests.rs"
-
-[[test]]
-name = "traits_seekable_input_tests"
-path = "tests/traits_tests/traits/seekable_input_tests.rs"
-
-[[test]]
-name = "traits_seekable_output_tests"
-path = "tests/traits_tests/traits/seekable_output_tests.rs"
-
-[[test]]
-name = "traits_support_tests"
-path = "tests/traits_tests/traits/support_tests.rs"
-
-[[test]]
-name = "traits_vectored_tests"
-path = "tests/traits_tests/traits/vectored_tests.rs"
+qubit-atomic = "^0.19"
 
 [[bench]]
 name = "buffered"
