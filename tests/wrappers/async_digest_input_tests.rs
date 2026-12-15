@@ -350,3 +350,10 @@ fn test_async_digest_input_rejects_safe_overreported_count() {
     ));
     assert_eq!(before, wrapper.digest());
 }
+#[test]
+fn test_async_digest_input_unchecked_contract() {
+    super::support_tests::check_async_input_wrapper_contract(|kind| {
+        let inner = super::support_tests::AsyncErrorInput(kind);
+        qubit_io::AsyncDigestInput::new(inner, sha2::Sha256::new())
+    });
+}

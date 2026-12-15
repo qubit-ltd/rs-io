@@ -36,3 +36,10 @@ fn test_async_limit_output_rejects_safe_overreported_count() {
     );
     assert_eq!(1, wrapper.remaining());
 }
+#[test]
+fn test_async_limit_output_unchecked_contract() {
+    super::support_tests::check_async_output_wrapper_contract(|kind| {
+        let inner = super::support_tests::AsyncErrorOutput(kind);
+        qubit_io::AsyncLimitOutput::new(inner, 1)
+    });
+}

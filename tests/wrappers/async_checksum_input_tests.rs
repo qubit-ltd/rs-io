@@ -109,3 +109,10 @@ fn test_async_checksum_input_preserves_chunks_and_skips_empty_reads() {
     ));
     assert_eq!(vec![b"a".to_vec(), b"bc".to_vec()], input.hasher().calls);
 }
+#[test]
+fn test_async_checksum_input_unchecked_contract() {
+    super::support_tests::check_async_input_wrapper_contract(|kind| {
+        let inner = super::support_tests::AsyncErrorInput(kind);
+        qubit_io::AsyncChecksumInput::new(inner, std::collections::hash_map::DefaultHasher::new())
+    });
+}

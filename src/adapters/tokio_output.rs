@@ -15,6 +15,7 @@ use tokio::io::AsyncWrite;
 use crate::AsyncClose;
 use crate::AsyncOutput;
 use crate::traits::normalize_async_error;
+use crate::traits::validate_write_count;
 use crate::util::UncheckedSlice;
 
 /// Adapts a Tokio [`AsyncWrite`] value to Qubit's [`AsyncOutput`].
@@ -161,7 +162,11 @@ where
         }
         // SAFETY: The caller guarantees that the source range is valid.
         let source = unsafe { UncheckedSlice::subslice(input, index, count) };
-        AsyncWrite::poll_write(self.get_pin_mut(), cx, source).map(|result| result.map_err(normalize_async_error))
+        AsyncWrite::poll_write(self.get_pin_mut(), cx, source).map(|result| {
+            result
+                .and_then(|written| validate_write_count(written, count).map(|()| written))
+                .map_err(normalize_async_error)
+        })
     }
 
     /// Polls flushing through the wrapped Tokio writer.

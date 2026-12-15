@@ -526,3 +526,107 @@ impl AsyncOutput for SafeProgressThenOverreportOutput {
         std::task::Poll::Ready(Ok(()))
     }
 }
+
+/// Asynchronous input whose safe read returns a selected forbidden error.
+pub(crate) struct AsyncErrorInput(pub(crate) ErrorKind);
+
+impl AsyncInput for AsyncErrorInput {
+    type Item = u8;
+
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(Error::new(self.0, "scripted async input error")))
+    }
+
+    unsafe fn poll_read_unchecked(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut [u8],
+        _: usize,
+        _: usize,
+    ) -> std::task::Poll<io::Result<usize>> {
+        panic!("the safe override must be used")
+    }
+}
+
+/// Asynchronous output whose safe write returns a selected forbidden error.
+pub(crate) struct AsyncErrorOutput(pub(crate) ErrorKind);
+
+impl AsyncOutput for AsyncErrorOutput {
+    type Item = u8;
+
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(Error::new(self.0, "scripted async output error")))
+    }
+
+    unsafe fn poll_write_unchecked(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> std::task::Poll<io::Result<usize>> {
+        panic!("the safe override must be used")
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Verifies an unchecked async input wrapper skips zero counts and normalizes
+/// errors.
+pub(crate) fn check_async_input_wrapper_contract<W, F>(make: F)
+where
+    W: AsyncInput<Item = u8> + Unpin,
+    F: Fn(ErrorKind) -> W,
+{
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut output = [0_u8; 1];
+    let mut wrapper = make(ErrorKind::Other);
+    // SAFETY: The zero-count range is valid in the output.
+    assert!(matches!(
+        unsafe { AsyncInput::poll_read_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &mut output, 0, 0) },
+        std::task::Poll::Ready(Ok(0))
+    ));
+
+    for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let mut wrapper = make(kind);
+        // SAFETY: The one-item range is valid in the output.
+        let result =
+            unsafe { AsyncInput::poll_read_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &mut output, 0, 1) };
+        assert!(matches!(result, std::task::Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
+    }
+}
+
+/// Verifies an unchecked async output wrapper skips zero counts and normalizes
+/// errors.
+pub(crate) fn check_async_output_wrapper_contract<W, F>(make: F)
+where
+    W: AsyncOutput<Item = u8> + Unpin,
+    F: Fn(ErrorKind) -> W,
+{
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let input = [0_u8; 1];
+    let mut wrapper = make(ErrorKind::Other);
+    // SAFETY: The zero-count range is valid in the input.
+    assert!(matches!(
+        unsafe { AsyncOutput::poll_write_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &input, 0, 0) },
+        std::task::Poll::Ready(Ok(0))
+    ));
+
+    for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let mut wrapper = make(kind);
+        // SAFETY: The one-item range is valid in the input.
+        let result =
+            unsafe { AsyncOutput::poll_write_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &input, 0, 1) };
+        assert!(matches!(result, std::task::Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
+    }
+}

@@ -96,3 +96,10 @@ fn test_async_checksum_output_preserves_chunks_and_skips_empty_writes() {
     assert_eq!(vec![b"a".to_vec(), b"bc".to_vec()], output.hasher().calls);
     assert_eq!(b"abc", output.inner().0.as_slice());
 }
+#[test]
+fn test_async_checksum_output_unchecked_contract() {
+    super::support_tests::check_async_output_wrapper_contract(|kind| {
+        let inner = super::support_tests::AsyncErrorOutput(kind);
+        qubit_io::AsyncChecksumOutput::new(inner, std::collections::hash_map::DefaultHasher::new())
+    });
+}

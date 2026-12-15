@@ -13,6 +13,8 @@ use std::task::Poll;
 
 use crate::AsyncClose;
 use crate::AsyncOutput;
+use crate::traits::normalize_async_error;
+use crate::traits::validate_write_count;
 
 /// Adapts an owned pinned boxed asynchronous output, including a trait object.
 ///
@@ -190,6 +192,32 @@ where
         self.get_ref().is_buffered()
     }
 
+    /// Forwards a safe write while preserving the wrapped output's override.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `input`: Source item slice.
+    ///
+    /// # Returns
+    ///
+    /// Returns a pending state or the wrapped output's validated write result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error reported by the wrapped output, normalized to
+    /// [`std::io::ErrorKind::InvalidData`] for forbidden async error kinds.
+    #[inline(always)]
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, input: &[Self::Item]) -> Poll<Result<usize>> {
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.get_pin_mut()
+            .poll_write(cx, input)
+            .map(|result| result.and_then(|written| validate_write_count(written, input.len()).map(|()| written)))
+            .map(|result| result.map_err(normalize_async_error))
+    }
+
     /// Forwards an unchecked asynchronous write to the pinned boxed output.
     ///
     /// # Parameters
@@ -218,8 +246,13 @@ where
         index: usize,
         count: usize,
     ) -> Poll<Result<usize>> {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.get_pin_mut().poll_write_unchecked(cx, input, index, count) }
+            .map(|result| result.and_then(|written| validate_write_count(written, count).map(|()| written)))
+            .map(|result| result.map_err(normalize_async_error))
     }
 
     /// Forwards an asynchronous flush to the pinned boxed output.
@@ -237,7 +270,9 @@ where
     /// Returns an error reported while flushing the wrapped output.
     #[inline(always)]
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.get_pin_mut().poll_flush(cx)
+        self.get_pin_mut()
+            .poll_flush(cx)
+            .map(|result| result.map_err(normalize_async_error))
     }
 }
 
@@ -260,6 +295,8 @@ where
     /// Returns an error reported while closing the wrapped output.
     #[inline(always)]
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.get_pin_mut().poll_close(cx)
+        self.get_pin_mut()
+            .poll_close(cx)
+            .map(|result| result.map_err(normalize_async_error))
     }
 }

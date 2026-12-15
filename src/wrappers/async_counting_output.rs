@@ -237,6 +237,10 @@ where
         index: usize,
         count: usize,
     ) -> Poll<io::Result<usize>> {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
+
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
         let source = &input[index..index + count];
@@ -252,7 +256,7 @@ where
                 this.items_written = this.items_written.saturating_add(written_u64);
                 Poll::Ready(Ok(written))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }

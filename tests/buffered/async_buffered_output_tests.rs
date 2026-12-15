@@ -638,3 +638,29 @@ fn test_non_unpin_spare_window_advance_and_reserve() {
     drive_output(|cx| output.as_mut().poll_flush(cx));
     assert_eq!(Some(first_address), address.get());
 }
+
+#[test]
+fn test_async_buffered_output_unchecked_zero_count_short_circuits() {
+    let mut output = AsyncBufferedOutput::with_capacity(TestOutput, 1);
+    let mut cx = Context::from_waker(Waker::noop());
+    // SAFETY: The zero-count range is valid in the source.
+    assert!(matches!(
+        unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[0_u8], 0, 0) },
+        Poll::Ready(Ok(0))
+    ));
+}
+
+#[test]
+fn test_async_buffered_output_unchecked_normalizes_inner_errors() {
+    for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::Interrupted] {
+        let mut output = AsyncBufferedOutput::with_capacity(PrefixThenForbiddenOutput::new(kind), 1);
+        let mut cx = Context::from_waker(Waker::noop());
+        // SAFETY: Both one-item ranges are valid sources.
+        assert!(matches!(
+            unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) },
+            Poll::Ready(Ok(1))
+        ));
+        let result = unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[2], 0, 1) };
+        assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+    }
+}

@@ -101,3 +101,10 @@ fn test_futures_async_write_validates_count_and_errors() {
     assert_eq!(error.kind(), ErrorKind::Other);
     assert!(matches!(poll(Action::Pending, b"ab").0, Poll::Pending));
 }
+
+#[test]
+fn test_futures_async_write_empty_input_skips_inner_poll() {
+    let (result, calls) = poll(Action::Count(0), &[]);
+    assert!(matches!(result, Poll::Ready(Ok(0))));
+    assert_eq!(0, calls);
+}

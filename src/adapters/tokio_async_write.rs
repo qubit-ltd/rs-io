@@ -171,6 +171,9 @@ where
     /// checks cannot roll back output side effects that already occurred.
     #[inline(always)]
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, input: &[u8]) -> Poll<std::io::Result<usize>> {
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let requested = input.len();
         self.get_pin_mut().poll_write(cx, input).map(|result| {
             let written = result.map_err(normalize_async_error)?;

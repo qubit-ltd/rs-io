@@ -14,6 +14,7 @@ use std::task::Poll;
 
 use crate::AsyncByteInput;
 use crate::AsyncInput;
+use crate::traits::normalize_async_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous byte input that hashes successfully returned bytes.
@@ -226,6 +227,10 @@ where
         index: usize,
         count: usize,
     ) -> Poll<io::Result<usize>> {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
+
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
         let destination = &mut output[index..index + count];
@@ -242,7 +247,7 @@ where
                 }
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }

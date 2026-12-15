@@ -148,3 +148,10 @@ fn test_async_digest_output_rejects_safe_overreported_count() {
     assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
     assert_eq!(before, wrapper.digest());
 }
+#[test]
+fn test_async_digest_output_unchecked_contract() {
+    super::support_tests::check_async_output_wrapper_contract(|kind| {
+        let inner = super::support_tests::AsyncErrorOutput(kind);
+        qubit_io::AsyncDigestOutput::new(inner, sha2::Sha256::new())
+    });
+}

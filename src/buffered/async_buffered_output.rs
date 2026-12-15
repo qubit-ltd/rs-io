@@ -638,7 +638,7 @@ where
             let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
             return match inner.poll_write(cx, source) {
                 Poll::Ready(Ok(written)) => Poll::Ready(validate_write_count(written, count).map(|()| written)),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
                 Poll::Pending => Poll::Pending,
             };
         }

@@ -65,3 +65,33 @@ fn test_futures_output_rejects_forbidden_error_kinds() {
         assert_eq!(ErrorKind::InvalidData, flush_error.kind());
     }
 }
+
+struct OverreportWriter;
+
+impl AsyncWrite for OverreportWriter {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, input: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(input.len() + 1))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_futures_output_unchecked_rejects_overreported_count_and_zero_count() {
+    let mut output = FuturesOutput::new(OverreportWriter);
+    let mut cx = context();
+    // SAFETY: The requested range covers the one-element source.
+    let result = unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) };
+    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
+    // SAFETY: The zero-count range is valid in the source.
+    assert!(matches!(
+        unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[], 0, 0) },
+        Poll::Ready(Ok(0))
+    ));
+}
