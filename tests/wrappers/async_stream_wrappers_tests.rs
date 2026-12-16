@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::future::Future;
 use std::hash::Hasher;
-use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::marker::PhantomPinned;
@@ -34,6 +33,13 @@ use qubit_io::AsyncInput;
 use qubit_io::AsyncLimitInput;
 use qubit_io::AsyncLimitOutput;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
+
+fn transfer_error(error: Error) -> TransferError {
+    TransferError::from_io(error, TransferProgress::Exact(0))
+}
 
 enum ReadStep {
     Data(Vec<u8>),
@@ -71,7 +77,7 @@ impl AsyncInput for ScriptedInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -84,7 +90,7 @@ impl AsyncInput for ScriptedInput {
                 }
                 Poll::Ready(Ok(read))
             }
-            ReadStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "scripted read failure"))),
+            ReadStep::Error(kind) => Poll::Ready(Err(transfer_error(Error::new(kind, "scripted read failure")))),
             ReadStep::Pending => Poll::Pending,
             ReadStep::Eof => Poll::Ready(Ok(0)),
         }
@@ -137,9 +143,9 @@ impl ScriptedOutput {
 }
 
 impl AsyncClose for ScriptedOutput {
-    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if let Some(kind) = self.close_error.take() {
-            return Poll::Ready(Err(Error::new(kind, "scripted close failure")));
+            return Poll::Ready(Err(transfer_error(Error::new(kind, "scripted close failure"))));
         }
         self.closed = true;
         Poll::Ready(Ok(()))
@@ -159,22 +165,22 @@ impl AsyncOutput for ScriptedOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         match self.write_steps.pop_front().unwrap_or(WriteStep::Accept(count)) {
             WriteStep::Accept(maximum) => {
                 let written = count.min(maximum);
                 self.bytes.extend_from_slice(&input[index..index + written]);
                 Poll::Ready(Ok(written))
             }
-            WriteStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "scripted write failure"))),
+            WriteStep::Error(kind) => Poll::Ready(Err(transfer_error(Error::new(kind, "scripted write failure")))),
             WriteStep::Pending => Poll::Pending,
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         match self.flush_steps.pop_front().unwrap_or(FlushStep::Ready) {
             FlushStep::Ready => Poll::Ready(Ok(())),
-            FlushStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "scripted flush failure"))),
+            FlushStep::Error(kind) => Poll::Ready(Err(transfer_error(Error::new(kind, "scripted flush failure")))),
             FlushStep::Pending => Poll::Pending,
         }
     }
@@ -270,7 +276,7 @@ impl AsyncInput for ByteInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if self.pending {
             self.pending = false;
             cx.waker().wake_by_ref();
@@ -299,7 +305,7 @@ impl AsyncOutput for ByteOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if self.pending {
             self.pending = false;
             cx.waker().wake_by_ref();
@@ -314,7 +320,7 @@ impl AsyncOutput for ByteOutput {
         Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -334,7 +340,7 @@ where
 }
 
 #[test]
-fn test_async_input_wrappers_limit_count_and_hash_successful_reads() -> io::Result<()> {
+fn test_async_input_wrappers_limit_count_and_hash_successful_reads() {
     let input = ByteInput {
         bytes: b"abcdef".to_vec(),
         position: 0,
@@ -345,7 +351,10 @@ fn test_async_input_wrappers_limit_count_and_hash_successful_reads() -> io::Resu
     let mut input = AsyncCountingInput::new(input);
     let mut output = [0_u8; 8];
 
-    assert_eq!(4, complete(input.read_fully_async(&mut output))?);
+    assert_eq!(
+        4,
+        complete(input.read_fully_async(&mut output)).expect("read all bytes")
+    );
     assert_eq!(b"abcd", &output[..4]);
     assert_eq!(4, input.items_read());
     assert_eq!(0, input.inner().inner().remaining());
@@ -353,11 +362,10 @@ fn test_async_input_wrappers_limit_count_and_hash_successful_reads() -> io::Resu
     let mut expected = DefaultHasher::new();
     expected.write(b"abcd");
     assert_eq!(expected.finish(), input.inner().checksum());
-    Ok(())
 }
 
 #[test]
-fn test_async_output_wrappers_limit_count_and_hash_successful_writes() -> io::Result<()> {
+fn test_async_output_wrappers_limit_count_and_hash_successful_writes() {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let output = ByteOutput {
         bytes: bytes.clone(),
@@ -367,9 +375,9 @@ fn test_async_output_wrappers_limit_count_and_hash_successful_writes() -> io::Re
     let output = AsyncChecksumOutput::new(output, DefaultHasher::new());
     let mut output = AsyncCountingOutput::new(output);
 
-    complete(output.write_fully_async(b"abcd"))?;
-    assert_eq!(0, complete(output.write_async(b"ef"))?);
-    complete(output.flush_async())?;
+    complete(output.write_fully_async(b"abcd")).expect("write all bytes");
+    assert_eq!(0, complete(output.write_async(b"ef")).expect("write beyond limit"));
+    complete(output.flush_async()).expect("flush output");
     assert_eq!(b"abcd", bytes.lock().expect("lock should succeed").as_slice());
     assert_eq!(4, output.items_written());
     assert_eq!(0, output.inner().inner().remaining());
@@ -377,7 +385,6 @@ fn test_async_output_wrappers_limit_count_and_hash_successful_writes() -> io::Re
     let mut expected = DefaultHasher::new();
     expected.write(b"abcd");
     assert_eq!(expected.finish(), output.inner().checksum());
-    Ok(())
 }
 
 #[test]
@@ -829,7 +836,7 @@ impl AsyncInput for AddressCheckedStream {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -858,7 +865,7 @@ impl AsyncOutput for AddressCheckedStream {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -872,7 +879,7 @@ impl AsyncOutput for AddressCheckedStream {
         Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.as_ref().poll_stage(cx, ProbeStage::Flush) {
             Poll::Ready(Ok(()))
         } else {
@@ -882,7 +889,7 @@ impl AsyncOutput for AddressCheckedStream {
 }
 
 impl AsyncClose for AddressCheckedStream {
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.as_ref().poll_stage(cx, ProbeStage::Close) {
             self.as_ref().get_ref().state.borrow_mut().closed = true;
             Poll::Ready(Ok(()))

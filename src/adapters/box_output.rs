@@ -6,10 +6,14 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
+use std::result::Result;
 
+use crate::ByteOutput;
 use crate::Output;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferResult;
+use crate::adapters::ExactWriteProgress;
 
 /// Adapts an owned boxed output, including a boxed output trait object.
 ///
@@ -106,22 +110,6 @@ where
         self.inner.is_buffered()
     }
 
-    /// Forwards error progress classification to the boxed output.
-    ///
-    /// # Parameters
-    ///
-    /// - `error`: Error from the immediately preceding write.
-    /// - `requested`: Number of items offered by that write.
-    ///
-    /// # Returns
-    ///
-    /// Returns the exact accepted prefix when the wrapped output can establish
-    /// it, or `None` when its effects are unknown.
-    #[inline(always)]
-    fn write_error_progress(&self, error: &io::Error, requested: usize) -> Option<usize> {
-        self.inner.write_error_progress(error, requested)
-    }
-
     /// Forwards an unchecked write to the boxed output.
     ///
     /// # Parameters
@@ -142,7 +130,7 @@ where
     ///
     /// The range `index..index + count` must be valid for `input`.
     #[inline(always)]
-    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<usize> {
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.inner.write_unchecked(input, index, count) }
     }
@@ -161,7 +149,7 @@ where
     ///
     /// Returns an error reported by the wrapped output.
     #[inline(always)]
-    fn write(&mut self, input: &[Self::Item]) -> io::Result<usize> {
+    fn write(&mut self, input: &[Self::Item]) -> TransferResult<usize> {
         self.inner.write(input)
     }
 
@@ -181,7 +169,7 @@ where
     /// Returns an error reported by the boxed output. This adapter does not
     /// guarantee that the underlying output uses scatter/gather I/O.
     #[inline(always)]
-    fn write_vectored(&mut self, buffers: &[&[Self::Item]]) -> io::Result<usize> {
+    fn write_vectored(&mut self, buffers: &[&[Self::Item]]) -> TransferResult<usize> {
         self.inner.as_mut().write_vectored(buffers)
     }
 
@@ -206,7 +194,7 @@ where
     ///
     /// The range `index..index + count` must be valid for `input`.
     #[inline(always)]
-    unsafe fn write_fully_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> io::Result<()> {
+    unsafe fn write_fully_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<()> {
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.inner.write_fully_unchecked(input, index, count) }
     }
@@ -226,7 +214,7 @@ where
     /// Returns an error reported by the wrapped output, including premature
     /// write-zero failures.
     #[inline(always)]
-    fn write_fully(&mut self, input: &[Self::Item]) -> io::Result<()> {
+    fn write_fully(&mut self, input: &[Self::Item]) -> TransferResult<()> {
         self.inner.write_fully(input)
     }
 
@@ -240,7 +228,7 @@ where
     ///
     /// Returns an error reported while flushing the wrapped output.
     #[inline(always)]
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.inner.flush()
     }
 }
@@ -266,7 +254,10 @@ where
     ///
     /// Returns the seek error reported by the wrapped output.
     #[inline(always)]
-    fn seek_to(&mut self, position: std::io::SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: std::io::SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
     }
 }
+
+// SAFETY: This transparent adapter forwards every operation unchanged.
+unsafe impl<O> ExactWriteProgress for BoxOutput<O> where O: ByteOutput + ExactWriteProgress + ?Sized {}

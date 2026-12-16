@@ -6,16 +6,19 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
-use std::io::ErrorKind;
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use digest::Digest;
 
 use crate::ByteInput;
 use crate::DEFAULT_COPY_BUFFER_SIZE;
 use crate::Input;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_read_count;
 
 /// Byte input wrapper that computes a digest of successfully returned bytes.
@@ -53,6 +56,8 @@ pub struct DigestInput<I, D> {
     inner: I,
     /// Digest state updated after successful reads.
     hasher: D,
+    /// Original uncertainty that must be reconciled before another read.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<I, D> DigestInput<I, D>
@@ -71,7 +76,11 @@ where
     /// Returns a wrapper preserving the supplied initial digest state.
     #[inline(always)]
     pub const fn new(inner: I, hasher: D) -> Self {
-        Self { inner, hasher }
+        Self {
+            inner,
+            hasher,
+            recovery_error: None,
+        }
     }
 
     /// Reads an input to EOF and computes a fresh digest of its remaining
@@ -92,10 +101,10 @@ where
     ///
     /// # Errors
     ///
-    /// Retries [`ErrorKind::Interrupted`]. Returns any other input error, or
-    /// [`ErrorKind::InvalidData`] if the input reports more bytes than the
-    /// buffer can hold. Bytes already consumed are not rewound; no partial
-    /// digest is returned.
+    /// Retries [`std::io::ErrorKind::Interrupted`]. Returns any other input
+    /// error, or [`std::io::ErrorKind::InvalidData`] if the input reports more
+    /// bytes than the buffer can hold. Bytes already consumed are not rewound;
+    /// no partial digest is returned.
     ///
     /// This associated helper requires a sized input type. For a byte-input
     /// trait object, wrap its mutable reference in [`crate::InputRef`] and pass
@@ -110,25 +119,39 @@ where
     /// let mut input = std::io::Cursor::new(b"abc");
     /// let digest = DigestInput::<_, Sha256>::digest_all(&mut input)?;
     /// assert_eq!(digest, Sha256::digest(b"abc"));
-    /// # Ok::<(), std::io::Error>(())
+    /// # Ok::<(), qubit_io::TransferError>(())
     /// ```
-    pub fn digest_all(input: &mut I) -> io::Result<digest::Output<D>>
+    pub fn digest_all(input: &mut I) -> TransferResult<digest::Output<D>>
     where
         I: ByteInput,
     {
         let mut hasher = D::new();
         let mut buffer = [0; DEFAULT_COPY_BUFFER_SIZE];
+        let mut total_read = 0_usize;
         loop {
             let read = match input.read(&mut buffer) {
                 Ok(read) => read,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let error = error.with_accumulated_progress(0, buffer.len());
+                    let confirmed = match error.progress() {
+                        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                    };
+                    if confirmed != 0 {
+                        hasher.update(&buffer[..confirmed]);
+                    }
+                    if error.is_retryable_interrupted() {
+                        continue;
+                    }
+                    return Err(error.with_accumulated_progress(total_read, buffer.len()));
+                }
             };
-            validate_read_count(read, buffer.len())?;
+            validate_read_count(read, buffer.len())
+                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
             if read == 0 {
                 return Ok(hasher.finalize());
             }
             hasher.update(&buffer[..read]);
+            total_read = total_read.saturating_add(read);
         }
     }
 
@@ -147,6 +170,25 @@ where
         D: Clone,
     {
         self.hasher.clone().finalize()
+    }
+
+    /// Returns the original error that currently prevents reads, if any.
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&TransferError> {
+        self.recovery_error.as_deref()
+    }
+
+    /// Replaces the digest state after the input stream has been reconciled.
+    ///
+    /// The replacement must represent every byte that should contribute to
+    /// the digest at the reconciled input position.
+    ///
+    /// # Parameters
+    ///
+    /// - `hasher`: Replacement digest state for the reconciled input position.
+    pub fn recover_with_hasher(&mut self, hasher: D) {
+        self.hasher = hasher;
+        self.recovery_error = None;
     }
 
     /// Consumes this wrapper and finalizes the digest without performing I/O.
@@ -222,6 +264,16 @@ where
     pub fn into_parts(self) -> (I, D) {
         (self.inner, self.hasher)
     }
+
+    /// Consumes the wrapper and preserves any unresolved transfer cause.
+    ///
+    /// # Returns
+    ///
+    /// The input, digest state and optional uncertainty that must be
+    /// reconciled.
+    pub fn into_parts_with_recovery(self) -> (I, D, Option<Arc<TransferError>>) {
+        (self.inner, self.hasher, self.recovery_error)
+    }
 }
 
 impl<I, D> Input for DigestInput<I, D>
@@ -257,20 +309,47 @@ where
     /// # Errors
     ///
     /// Returns an error from the wrapped input, including
-    /// [`io::ErrorKind::InvalidData`] when it reports an impossible count. No
-    /// bytes are added to the hasher when an error is returned.
+    /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
+    /// Any confirmed prefix is added to the hasher. An uncertain prefix also
+    /// locks subsequent reads until the input is reconciled.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without updating
-    /// the hasher.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
+    /// updating the hasher.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be valid in `output`, and adding `index` and
     /// `count` must not overflow.
     #[inline]
-    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> io::Result<usize> {
-        let read = self.inner.read(&mut output[index..index + count])?;
-        validate_read_count(read, count)?;
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        if let Some(cause) = &self.recovery_error {
+            return Err(TransferError::recovery_required(Arc::clone(cause)));
+        }
+        let read = match self
+            .inner
+            .read(&mut output[index..index + count])
+            .map_err(|error| error.with_accumulated_progress(0, count))
+        {
+            Ok(read) => read,
+            Err(error) => {
+                let progress = error.progress();
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                if confirmed != 0 {
+                    self.hasher.update(&output[index..index + confirmed]);
+                }
+                if matches!(progress, TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. })
+                {
+                    let cause = Arc::new(error);
+                    self.recovery_error = Some(Arc::clone(&cause));
+                    return Err(TransferError::RecoveryRequired { cause, progress });
+                }
+                return Err(error);
+            }
+        };
+        validate_read_count(read, count).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if read != 0 {
             self.hasher.update(&output[index..index + read]);
         }
@@ -300,7 +379,7 @@ where
     ///
     /// Returns an error reported by the wrapped input.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
     }
 }

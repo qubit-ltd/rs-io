@@ -21,12 +21,11 @@ use crate::Output;
 /// # Examples
 ///
 /// ```
-/// use std::io;
-///
 /// use qubit_io::CharOutput;
 /// use qubit_io::Output;
+/// use qubit_io::TransferResult;
 ///
-/// fn write_char(output: &mut impl CharOutput, value: char) -> io::Result<()> {
+/// fn write_char(output: &mut impl CharOutput, value: char) -> TransferResult<()> {
 ///     output.write_fully(&[value])
 /// }
 ///
@@ -41,12 +40,12 @@ use crate::Output;
 ///         input: &[char],
 ///         index: usize,
 ///         count: usize,
-///     ) -> io::Result<usize> {
+///     ) -> TransferResult<usize> {
 ///         self.0.extend_from_slice(&input[index..index + count]);
 ///         Ok(count)
 ///     }
 ///
-///     fn flush(&mut self) -> io::Result<()> {
+///     fn flush(&mut self) -> TransferResult<()> {
 ///         Ok(())
 ///     }
 /// }
@@ -54,7 +53,7 @@ use crate::Output;
 /// let mut output = CharBuffer::default();
 /// write_char(&mut output, '🦀')?;
 /// assert_eq!(output.0, ['🦀']);
-/// # Ok::<(), io::Error>(())
+/// # Ok::<(), qubit_io::TransferError>(())
 /// ```
 ///
 /// Streams with a different item type do not satisfy this bound:

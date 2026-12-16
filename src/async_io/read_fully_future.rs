@@ -7,13 +7,13 @@
 // =============================================================================
 
 use std::future::Future;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncInput;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Maximum successful inner operations performed by one outer poll.
@@ -34,7 +34,7 @@ pub(crate) const MAX_READY_OPERATIONS_PER_POLL: usize = 64;
 /// use qubit_io::AsyncInput;
 /// use qubit_io::ReadFullyFuture;
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -51,7 +51,7 @@ pub(crate) const MAX_READY_OPERATIONS_PER_POLL: usize = 64;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         if count == 0 || self.0 {
 ///             return Poll::Ready(Ok(0));
 ///         }
@@ -147,7 +147,7 @@ where
     I: AsyncInput + ?Sized,
 {
     /// Total item count produced when the operation becomes ready.
-    type Output = Result<usize>;
+    type Output = TransferResult<usize>;
 
     /// Polls the read-fully operation.
     ///
@@ -187,7 +187,10 @@ where
                 Poll::Ready(Ok(read)) => {
                     if let Err(error) = validate_read_count(read, requested) {
                         this.completed = true;
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(crate::TransferError::from_io(
+                            error,
+                            crate::TransferProgress::AtLeast(this.read),
+                        )));
                     }
                     this.read += read;
                     ready_operations += 1;
@@ -198,7 +201,9 @@ where
                 }
                 Poll::Ready(Err(error)) => {
                     this.completed = true;
-                    return Poll::Ready(Err(normalize_async_error(error)));
+                    return Poll::Ready(Err(
+                        normalize_async_transfer_error(error).with_accumulated_progress(this.read, requested)
+                    ));
                 }
                 Poll::Pending => return Poll::Pending,
             }

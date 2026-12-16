@@ -13,7 +13,7 @@ use std::task::Poll;
 use futures_io::AsyncRead;
 
 use crate::AsyncByteInput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
 use crate::traits::validate_read_count;
 
 /// Exposes a Qubit [`AsyncByteInput`] as a futures-io [`AsyncRead`].
@@ -28,7 +28,7 @@ use crate::traits::validate_read_count;
 /// use qubit_io::AsyncInput;
 /// use qubit_io::FuturesAsyncRead;
 /// use futures_io::AsyncRead;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::Context;
@@ -47,7 +47,7 @@ use crate::traits::validate_read_count;
 ///         _output: &mut [u8],
 ///         _index: usize,
 ///         _count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         Poll::Ready(Ok(0))
 ///     }
 /// }
@@ -169,9 +169,23 @@ where
         }
         let requested = output.len();
         self.get_pin_mut().poll_read(cx, output).map(|result| {
-            let read = result.map_err(normalize_async_error)?;
+            let read =
+                result.map_err(|error| transfer_error_to_io(crate::async_io::normalize_async_poll_error(error)))?;
             validate_read_count(read, requested)?;
             Ok(read)
         })
     }
+}
+
+/// Converts a transfer error for the futures I/O interface.
+///
+/// # Parameters
+///
+/// - `error`: Structured error to preserve as the standard I/O error cause.
+fn transfer_error_to_io(error: TransferError) -> std::io::Error {
+    let kind = match error.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => std::io::ErrorKind::InvalidData,
+        kind => kind,
+    };
+    std::io::Error::new(kind, error)
 }

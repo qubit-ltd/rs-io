@@ -11,8 +11,6 @@
 //! The local adapters implement the low-level [`Input`] and [`Output`] safety
 //! contracts, while the mapper uses only their checked methods.
 
-use std::io;
-
 use qubit_io::BufferedInput;
 use qubit_io::CountingInput;
 use qubit_io::CountingOutput;
@@ -20,6 +18,7 @@ use qubit_io::Input;
 use qubit_io::LimitInput;
 use qubit_io::Output;
 use qubit_io::TeeOutput;
+use qubit_io::TransferResult;
 
 /// A typed sales record consumed by the mapper.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -75,7 +74,7 @@ where
     /// # Safety
     ///
     /// `index..index + count` must be valid for `output`.
-    unsafe fn read_unchecked(&mut self, output: &mut [T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [T], index: usize, count: usize) -> TransferResult<usize> {
         let read = count.min(self.items.len() - self.position);
         output[index..index + read].copy_from_slice(&self.items[self.position..self.position + read]);
         self.position += read;
@@ -116,13 +115,13 @@ where
     /// # Safety
     ///
     /// `index..index + count` must be valid for `input`.
-    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> TransferResult<usize> {
         self.items.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
     /// Completes the in-memory output without external I/O.
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -137,7 +136,7 @@ where
 /// # Errors
 ///
 /// Returns any error reported while reading sales or writing mapped revenue.
-fn map_partition<I, O>(input: &mut I, output: &mut O) -> io::Result<()>
+fn map_partition<I, O>(input: &mut I, output: &mut O) -> TransferResult<()>
 where
     I: Input<Item = Sale>,
     O: Output<Item = CategoryRevenue>,
@@ -165,7 +164,7 @@ where
 /// # Errors
 ///
 /// Returns an error when the mapper or either output reports an I/O failure.
-fn main() -> io::Result<()> {
+fn main() -> TransferResult<()> {
     let source = SliceRecordInput {
         items: &[
             Sale {

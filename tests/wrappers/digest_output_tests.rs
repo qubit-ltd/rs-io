@@ -13,6 +13,9 @@ use std::io::SeekFrom;
 use qubit_io::DigestOutput;
 use qubit_io::Output;
 use qubit_io::Seekable;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 use sha2::Digest;
 use sha2::Sha256;
 use sha2::Sha512;
@@ -20,6 +23,32 @@ use sha2::Sha512;
 use super::digest_support_tests::NonCloneDigest;
 use super::support_tests::SafeOverreportOutput;
 use super::support_tests::ScriptedOutput;
+
+struct PartialErrorOutput {
+    progress: TransferProgress,
+    requested: Vec<usize>,
+    accepted: Vec<u8>,
+}
+
+impl Output for PartialErrorOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.requested.push(count);
+        let confirmed = match self.progress {
+            TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+        };
+        self.accepted.extend_from_slice(&input[index..index + confirmed]);
+        Err(TransferError::from_io(
+            std::io::Error::new(ErrorKind::BrokenPipe, "partial digest output"),
+            self.progress,
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
 
 #[test]
 fn test_digest_output_short_writes_snapshots_and_finalization() {
@@ -132,4 +161,40 @@ fn test_digest_output_non_clone_algorithm_can_transfer_and_finalize() {
     assert_eq!(3, wrapper.write(b"abc").expect("transfer bytes"));
     let (_, fingerprint) = wrapper.finalize();
     assert_eq!(Sha256::digest(b"abc"), fingerprint);
+}
+
+#[test]
+fn test_digest_output_hashes_confirmed_prefix_from_failed_write() {
+    let inner = PartialErrorOutput {
+        progress: TransferProgress::Exact(3),
+        requested: Vec::new(),
+        accepted: Vec::new(),
+    };
+    let mut output = DigestOutput::new(inner, Sha256::new());
+
+    let error = output.write(b"0123456789abcdef").unwrap_err();
+
+    assert_eq!(vec![16], output.inner().requested);
+    assert_eq!(b"012", output.inner().accepted.as_slice());
+    assert_eq!(Sha256::digest(b"012"), output.digest());
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+}
+
+#[test]
+fn test_digest_output_locks_after_at_least_progress() {
+    let inner = PartialErrorOutput {
+        progress: TransferProgress::AtLeast(3),
+        requested: Vec::new(),
+        accepted: Vec::new(),
+    };
+    let mut output = DigestOutput::new(inner, Sha256::new());
+
+    let error = output.write(b"0123456789abcdef").unwrap_err();
+
+    assert_eq!(TransferProgress::AtLeast(3), error.progress());
+    assert_eq!(Sha256::digest(b"012"), output.digest());
+    assert_eq!(TransferProgress::AtLeast(3), error.recovery_cause().unwrap().progress());
+    let retry = output.write(b"retry").unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), retry.progress());
+    assert_eq!(vec![16], output.inner().requested);
 }

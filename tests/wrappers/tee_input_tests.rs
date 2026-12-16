@@ -14,29 +14,46 @@ use std::fmt::Result as FmtResult;
 use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result as IoResult;
 use std::io::SeekFrom;
 
 use qubit_io::Input;
 use qubit_io::Output;
 use qubit_io::Seekable;
 use qubit_io::TeeInput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
 
 use super::support_tests::ErrorBranch;
 use super::support_tests::InputAction;
 use super::support_tests::ScriptedInput;
 use super::support_tests::ScriptedOutput;
-use super::support_tests::assert_original_os_error;
+
+fn assert_original_os_error(error: &TransferError) {
+    fn find_os_error(error: &(dyn StdError + 'static)) -> Option<i32> {
+        if let Some(error) = error.downcast_ref::<Error>()
+            && let Some(code) = error.raw_os_error()
+        {
+            return Some(code);
+        }
+        StdError::source(error).and_then(find_os_error)
+    }
+    assert_eq!(Some(2), find_os_error(error));
+}
 
 #[test]
 fn test_tee_input_repeated_error_retains_original_source() {
     let mut input = TeeInput::new(Cursor::new(b"abc"), ErrorBranch::os_error());
     let mut byte = [0];
-    assert_eq!(1, input.read(&mut byte).unwrap());
-    assert_eq!(b'a', byte[0]);
     let error = input.read(&mut byte).unwrap_err();
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b'a', byte[0]);
     assert_original_os_error(&error);
-    assert_original_os_error(&input.seek_to(SeekFrom::Start(0)).unwrap_err());
+    let rejected = input.read(&mut byte).unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), rejected.progress());
+    assert_original_os_error(&rejected);
+    assert_eq!(Some(TransferProgress::Exact(0)), error.mirrored_progress());
+    let seek_error = input.seek_to(SeekFrom::Start(0)).unwrap_err();
+    assert_original_os_error(seek_error.transfer_error().unwrap());
     assert_eq!(1, input.inner().position());
     assert_eq!(1, input.branch().write_calls);
     assert_eq!(0, input.branch().seek_calls);
@@ -46,21 +63,56 @@ fn test_tee_input_repeated_error_retains_original_source() {
 fn test_tee_input_mirrors_generic_items_and_exposes_parts() {
     let mut source = ScriptedInput::items(vec![4_u16, 6, 8]);
     source.buffered = true;
-    let branch = ScriptedOutput::short(1);
+    let branch = PrefixThenErrorU16::new(1);
     let mut input = TeeInput::new(source, branch);
     let mut output = [0_u16; 2];
 
     assert!(input.is_buffered());
     assert_eq!(3, input.inner().remaining_len());
     assert!(input.branch().items.is_empty());
-    assert_eq!(2, input.read(&mut output).expect("read should succeed"));
+    let error = input
+        .read(&mut output)
+        .expect_err("short branch write is immediately reported");
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    assert_eq!(Some(TransferProgress::Exact(1)), error.mirrored_progress());
     assert_eq!([4, 6], output);
-    assert_eq!(vec![4, 6], input.branch().items);
+    assert_eq!(vec![4], input.branch().items);
 
     let (source, branch, error) = input.into_parts();
-    assert!(error.is_none());
+    assert!(error.is_some());
     assert_eq!(1, source.remaining_len());
-    assert_eq!(vec![4, 6], branch.items);
+    assert_eq!(vec![4], branch.items);
+}
+
+struct PrefixThenErrorU16 {
+    items: Vec<u16>,
+    accepted: usize,
+}
+
+impl PrefixThenErrorU16 {
+    fn new(accepted: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            accepted,
+        }
+    }
+}
+
+impl Output for PrefixThenErrorU16 {
+    type Item = u16;
+
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
+        let accepted = self.accepted.min(count);
+        self.items.extend_from_slice(&input[index..index + accepted]);
+        Err(TransferError::from_io(
+            Error::other("branch stopped"),
+            TransferProgress::Exact(accepted),
+        ))
+    }
+
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -108,9 +160,11 @@ fn test_tee_input_reports_branch_error_after_source_progress() {
         ScriptedOutput::failing_write("branch failed"),
     );
     let mut output = [0_u16; 2];
-    assert_eq!(2, input.read(&mut output).expect("primary progress should be returned"));
-
-    assert_eq!(ErrorKind::Other, input.branch_error().unwrap().kind());
+    let error = input
+        .read(&mut output)
+        .expect_err("branch failure is returned with read progress");
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    assert_eq!(Some(TransferProgress::Exact(0)), error.mirrored_progress());
     assert_eq!([1, 2], output);
     assert_eq!(0, input.inner().remaining_len());
     let source_position = input.inner().position;
@@ -125,7 +179,9 @@ fn test_tee_input_reports_branch_error_after_source_progress() {
             .kind()
     );
     assert_eq!(source_position, input.inner().position);
-    assert_eq!(ErrorKind::Other, input.read(&mut output).unwrap_err().kind());
+    let rejected = input.read(&mut output).unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), rejected.progress());
+    assert!(rejected.recovery_cause().is_some());
     assert_eq!(0, input.inner().remaining_len());
     let (_, _, error) = input.into_parts();
     assert!(error.is_some());
@@ -148,16 +204,17 @@ fn test_tee_input_read_exactly_keeps_primary_success_and_error_cause() {
     let branch = FailingCauseOutput;
     let mut input = TeeInput::new(Cursor::new(*b"abc"), branch);
     let mut bytes = [0; 3];
-    input
+    let error = input
         .read_exactly(&mut bytes)
-        .expect("exact primary read should succeed");
+        .expect_err("branch failure must surface with source prefix");
     assert_eq!(&bytes, b"abc");
-    assert_eq!(Some(ErrorKind::Other), input.branch_error().map(|error| error.kind()));
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+    assert_eq!(Some(ErrorKind::Other), error.branch_error().map(TransferError::kind));
     assert_eq!(3, input.inner().position());
     let (_, _, error) = input.into_parts();
     let error = error.expect("latched branch error should be returned");
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("underlying cause", error.get_ref().unwrap().to_string());
+    assert!(StdError::source(&error).is_some());
 }
 
 struct FailingCauseOutput;
@@ -165,15 +222,19 @@ struct FailingCauseOutput;
 impl Output for FailingCauseOutput {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, count: usize) -> IoResult<usize> {
-        Ok(count)
+    unsafe fn write_unchecked(
+        &mut self,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> qubit_io::TransferResult<usize> {
+        Err(TransferError::from_io(
+            Error::other(UnderlyingCause),
+            TransferProgress::Exact(0),
+        ))
     }
 
-    fn write_fully(&mut self, _input: &[u8]) -> IoResult<()> {
-        Err(Error::other(UnderlyingCause))
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }

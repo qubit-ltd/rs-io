@@ -12,7 +12,7 @@ use std::io::SeekFrom;
 use qubit_io::SeekableInput;
 use qubit_io::std_io::ReadSeek;
 
-fn read_and_seek<I>(input: &mut I) -> std::io::Result<u8>
+fn read_and_seek<I>(input: &mut I) -> std::result::Result<u8, Box<dyn std::error::Error>>
 where
     I: SeekableInput<Item = u8, Unit = u8> + ?Sized,
 {

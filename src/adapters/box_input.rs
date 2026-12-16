@@ -6,10 +6,14 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
+use std::result::Result;
 
+use crate::ByteInput;
 use crate::Input;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferResult;
+use crate::adapters::ExactReadProgress;
 
 /// Adapts an owned boxed input, including a boxed input trait object.
 ///
@@ -129,7 +133,12 @@ where
     /// The range `index..index + count` must be valid for `output`, and the
     /// addition must not overflow.
     #[inline(always)]
-    unsafe fn read_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [Self::Item],
+        index: usize,
+        count: usize,
+    ) -> TransferResult<usize> {
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.inner.read_unchecked(output, index, count) }
     }
@@ -148,7 +157,7 @@ where
     ///
     /// Returns an error reported by the wrapped input.
     #[inline(always)]
-    fn read(&mut self, output: &mut [Self::Item]) -> io::Result<usize> {
+    fn read(&mut self, output: &mut [Self::Item]) -> TransferResult<usize> {
         self.inner.read(output)
     }
 
@@ -168,7 +177,7 @@ where
     /// Returns an error reported by the boxed input. This adapter does not
     /// guarantee that the underlying input uses scatter/gather I/O.
     #[inline(always)]
-    fn read_vectored(&mut self, buffers: &mut [&mut [Self::Item]]) -> io::Result<usize> {
+    fn read_vectored(&mut self, buffers: &mut [&mut [Self::Item]]) -> TransferResult<usize> {
         self.inner.as_mut().read_vectored(buffers)
     }
 
@@ -199,7 +208,7 @@ where
         output: &mut [Self::Item],
         index: usize,
         count: usize,
-    ) -> io::Result<usize> {
+    ) -> TransferResult<usize> {
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.inner.read_fully_unchecked(output, index, count) }
     }
@@ -219,7 +228,7 @@ where
     ///
     /// Returns an error reported by the wrapped input.
     #[inline(always)]
-    fn read_fully(&mut self, output: &mut [Self::Item]) -> io::Result<usize> {
+    fn read_fully(&mut self, output: &mut [Self::Item]) -> TransferResult<usize> {
         self.inner.read_fully(output)
     }
 }
@@ -245,7 +254,10 @@ where
     ///
     /// Returns the seek error reported by the wrapped input.
     #[inline(always)]
-    fn seek_to(&mut self, position: std::io::SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: std::io::SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
     }
 }
+
+// SAFETY: This transparent adapter forwards every operation unchanged.
+unsafe impl<I> ExactReadProgress for BoxInput<I> where I: ByteInput + ExactReadProgress + ?Sized {}

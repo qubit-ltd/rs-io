@@ -11,9 +11,33 @@ use std::io::ErrorKind;
 
 use qubit_io::LimitOutput;
 use qubit_io::Output;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 use super::support_tests::SafeOverreportOutput;
 use super::support_tests::ScriptedOutput;
+
+struct PartialFailureOutput {
+    requested: Vec<usize>,
+    progress: TransferProgress,
+}
+
+impl Output for PartialFailureOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, count: usize) -> TransferResult<usize> {
+        self.requested.push(count);
+        Err(TransferError::from_io(
+            std::io::Error::new(ErrorKind::BrokenPipe, "partial write"),
+            self.progress,
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
 
 #[test]
 fn test_limit_output_writes_at_most_the_remaining_generic_items() {
@@ -66,4 +90,40 @@ fn test_limit_output_rejects_safe_overreported_count() {
     let error = unsafe { Output::write_unchecked(&mut wrapper, b"abcd", 0, 4) }.unwrap_err();
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(1, wrapper.remaining());
+}
+
+#[test]
+fn test_limit_output_applies_confirmed_error_progress_to_remaining_limit() {
+    let inner = PartialFailureOutput {
+        requested: Vec::new(),
+        progress: TransferProgress::Exact(3),
+    };
+    let mut output = LimitOutput::new(inner, 10);
+
+    let error = output.write(b"0123456789abcdef").unwrap_err();
+
+    assert_eq!(vec![10], output.inner().requested);
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+    assert_eq!(7, output.remaining());
+}
+
+#[test]
+fn test_limit_output_locks_after_at_least_progress_and_preserves_cause() {
+    let inner = PartialFailureOutput {
+        requested: Vec::new(),
+        progress: TransferProgress::AtLeast(3),
+    };
+    let mut output = LimitOutput::new(inner, 10);
+
+    let error = output.write(b"0123456789abcdef").unwrap_err();
+
+    assert_eq!(TransferProgress::AtLeast(3), error.progress());
+    assert_eq!(7, output.remaining());
+    assert_eq!(vec![10], output.inner().requested);
+    let cause = error.recovery_cause().expect("uncertain write cause");
+    assert_eq!(TransferProgress::AtLeast(3), cause.progress());
+
+    let retry = output.write(b"retry").unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), retry.progress());
+    assert_eq!(vec![10], output.inner().requested);
 }

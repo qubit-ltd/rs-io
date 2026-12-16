@@ -6,13 +6,13 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncOutput;
 use crate::CloseFuture;
+use crate::TransferResult;
 
 /// Optional asynchronous capability for gracefully closing an output.
 ///
@@ -27,7 +27,6 @@ use crate::CloseFuture;
 ///
 /// ```
 /// use std::future::Future;
-/// use std::io::Result;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -35,6 +34,7 @@ use crate::CloseFuture;
 ///
 /// use qubit_io::AsyncClose;
 /// use qubit_io::AsyncOutput;
+/// use qubit_io::TransferResult;
 ///
 /// struct Output { closed: bool }
 ///
@@ -44,17 +44,17 @@ use crate::CloseFuture;
 ///     unsafe fn poll_write_unchecked(
 ///         self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8],
 ///         _index: usize, _count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         unreachable!("this example only closes the output")
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
 ///
 /// impl AsyncClose for Output {
-///     fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         self.closed = true;
 ///         Poll::Ready(Ok(()))
 ///     }
@@ -72,8 +72,9 @@ pub trait AsyncClose: AsyncOutput {
     /// Polls the closing of this output.
     ///
     /// Before returning [`Poll::Pending`], the implementation must arrange for
-    /// `cx`'s waker to be notified when closing may progress. `WouldBlock` and
-    /// `Interrupted` must not cross this asynchronous boundary. A successful
+    /// `cx`'s waker to be notified when closing may progress. A ready error
+    /// reports zero progress for this poll. `WouldBlock` and `Interrupted` must
+    /// not cross this asynchronous boundary. A successful
     /// result means callers must no longer assume that writing remains valid.
     ///
     /// # Parameters
@@ -86,8 +87,8 @@ pub trait AsyncClose: AsyncOutput {
     ///
     /// # Errors
     ///
-    /// Returns the close error reported by the implementation.
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>>;
+    /// Returns the structured close error reported by the implementation.
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>>;
 
     /// Creates a future that closes this output.
     ///

@@ -6,14 +6,16 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncClose;
 use crate::AsyncOutput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
 /// Adapts an owned pinned boxed asynchronous output, including a trait object.
@@ -28,7 +30,7 @@ use crate::traits::validate_write_count;
 /// ```
 /// use qubit_io::AsyncOutput;
 /// use qubit_io::BoxAsyncOutput;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -44,11 +46,11 @@ use crate::traits::validate_write_count;
 ///         _input: &[u8],
 ///         _index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         Poll::Ready(Ok(count))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -103,7 +105,7 @@ where
     ///
     /// ```
     /// use qubit_io::{AsyncOutput, BoxAsyncOutput};
-    /// use std::io::Result;
+    /// use qubit_io::TransferResult;
     /// use std::pin::Pin;
     /// use std::task::{Context, Poll};
     ///
@@ -118,11 +120,11 @@ where
     ///         _input: &[u8],
     ///         _index: usize,
     ///         count: usize,
-    ///     ) -> Poll<Result<usize>> {
+    ///     ) -> Poll<TransferResult<usize>> {
     ///         Poll::Ready(Ok(count))
     ///     }
     ///
-    ///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    ///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
     ///         Poll::Ready(Ok(()))
     ///     }
     /// }
@@ -208,14 +210,19 @@ where
     /// Returns an error reported by the wrapped output, normalized to
     /// [`std::io::ErrorKind::InvalidData`] for forbidden async error kinds.
     #[inline(always)]
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, input: &[Self::Item]) -> Poll<Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, input: &[Self::Item]) -> Poll<TransferResult<usize>> {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        self.get_pin_mut()
-            .poll_write(cx, input)
-            .map(|result| result.and_then(|written| validate_write_count(written, input.len()).map(|()| written)))
-            .map(|result| result.map_err(normalize_async_error))
+        self.get_pin_mut().poll_write(cx, input).map(|result| {
+            result
+                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
+                .and_then(|written| {
+                    validate_write_count(written, input.len())
+                        .map(|()| written)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                })
+        })
     }
 
     /// Forwards an unchecked asynchronous write to the pinned boxed output.
@@ -245,14 +252,20 @@ where
         input: &[Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
-        unsafe { self.get_pin_mut().poll_write_unchecked(cx, input, index, count) }
-            .map(|result| result.and_then(|written| validate_write_count(written, count).map(|()| written)))
-            .map(|result| result.map_err(normalize_async_error))
+        unsafe { self.get_pin_mut().poll_write_unchecked(cx, input, index, count) }.map(|result| {
+            result
+                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
+                .and_then(|written| {
+                    validate_write_count(written, count)
+                        .map(|()| written)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                })
+        })
     }
 
     /// Forwards an asynchronous flush to the pinned boxed output.
@@ -269,10 +282,10 @@ where
     ///
     /// Returns an error reported while flushing the wrapped output.
     #[inline(always)]
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.get_pin_mut()
             .poll_flush(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(normalize_async_transfer_error))
     }
 }
 
@@ -294,9 +307,9 @@ where
     ///
     /// Returns an error reported while closing the wrapped output.
     #[inline(always)]
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.get_pin_mut()
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(normalize_async_transfer_error))
     }
 }

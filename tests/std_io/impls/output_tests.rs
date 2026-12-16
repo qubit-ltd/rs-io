@@ -15,6 +15,7 @@ use std::io::IoSlice;
 use std::io::Write;
 
 use qubit_io::Output;
+use qubit_io::TransferProgress;
 
 #[derive(Default)]
 struct VectorStdWriter(Vec<u8>);
@@ -255,7 +256,14 @@ fn test_write_blanket_impl_write_unchecked_propagates_std_write_error_for_subsli
         .expect_err("write_unchecked should propagate std write errors");
 
     assert_eq!(ErrorKind::BrokenPipe, result.kind());
-    assert_eq!("write failed", result.to_string());
+    assert_eq!(
+        "write failed",
+        result
+            .raw_io_error()
+            .expect("std write error should remain accessible")
+            .to_string()
+    );
+    assert_eq!(TransferProgress::Exact(0), result.progress());
     assert_eq!(b"b", writer.0.as_slice());
 }
 

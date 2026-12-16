@@ -9,12 +9,16 @@
 use std::hash::Hasher;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncByteInput;
 use crate::AsyncInput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous byte input that hashes successfully returned bytes.
@@ -38,6 +42,7 @@ use crate::traits::validate_read_count;
 /// use std::task::Poll;
 ///
 /// use qubit_io::AsyncChecksumInput;
+/// use qubit_io::TransferResult;
 /// use qubit_io::AsyncInput;
 ///
 /// struct SliceInput { bytes: &'static [u8], position: usize }
@@ -51,7 +56,7 @@ use crate::traits::validate_read_count;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         // SAFETY: This type has no address-sensitive fields.
 ///         let this = unsafe { self.get_unchecked_mut() };
 ///         let count = count.min(this.bytes.len() - this.position);
@@ -83,6 +88,8 @@ pub struct AsyncChecksumInput<I, H> {
     inner: I,
     /// Hasher tracking returned bytes.
     hasher: H,
+    /// Cause that requires reconciliation before another checksum read.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<I, H> AsyncChecksumInput<I, H>
@@ -101,7 +108,30 @@ where
     /// Returns an input with the supplied initial hasher state.
     #[inline(always)]
     pub const fn new(inner: I, hasher: H) -> Self {
-        Self { inner, hasher }
+        Self {
+            inner,
+            hasher,
+            recovery_error: None,
+        }
+    }
+
+    /// Returns the unresolved error that prevents reliable checksum state.
+    #[inline(always)]
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&Arc<TransferError>> {
+        self.recovery_error.as_ref()
+    }
+
+    /// Reconciles the wrapped input externally and resumes with a new hasher.
+    ///
+    /// # Parameters
+    ///
+    /// - `hasher`: Replacement checksum state corresponding to the reconciled
+    ///   input position.
+    #[inline(always)]
+    pub fn recover_with_hasher(&mut self, hasher: H) {
+        self.hasher = hasher;
+        self.recovery_error = None;
     }
 
     /// Returns the current checksum value.
@@ -175,6 +205,13 @@ where
     pub fn into_parts(self) -> (I, H) {
         (self.inner, self.hasher)
     }
+
+    /// Consumes this wrapper while preserving any unresolved poll failure.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_parts_with_recovery(self) -> (I, H, Option<Arc<TransferError>>) {
+        (self.inner, self.hasher, self.recovery_error)
+    }
 }
 
 impl<I, H> AsyncInput for AsyncChecksumInput<I, H>
@@ -226,13 +263,16 @@ where
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
 
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
+        if let Some(cause) = &this.recovery_error {
+            return Poll::Ready(Err(TransferError::recovery_required(Arc::clone(cause))));
+        }
         let destination = &mut output[index..index + count];
         let requested = destination.len();
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
@@ -240,14 +280,41 @@ where
         match inner.poll_read(cx, destination) {
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
                 }
                 if read != 0 {
                     this.hasher.write(&output[index..index + read]);
                 }
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let error = normalize_async_transfer_error(error);
+                let progress = error.progress();
+                let uncertain = !matches!(progress, TransferProgress::Exact(0))
+                    || matches!(&error, TransferError::RecoveryRequired { .. });
+                if uncertain {
+                    let error = if matches!(progress, TransferProgress::Exact(0)) {
+                        error
+                    } else {
+                        TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, error),
+                            TransferProgress::Exact(0),
+                        )
+                    };
+                    let cause = Arc::new(error);
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    if matches!(progress, TransferProgress::Exact(0)) {
+                        Poll::Ready(Err(TransferError::recovery_required(cause)))
+                    } else {
+                        Poll::Ready(Err(TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, cause),
+                            TransferProgress::Exact(0),
+                        )))
+                    }
+                } else {
+                    Poll::Ready(Err(error))
+                }
+            }
             Poll::Pending => Poll::Pending,
         }
     }

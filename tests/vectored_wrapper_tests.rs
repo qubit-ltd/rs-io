@@ -25,6 +25,8 @@ use qubit_io::CountingOutput;
 use qubit_io::DigestInput;
 #[cfg(feature = "digest")]
 use qubit_io::DigestOutput;
+use qubit_io::ExactReadProgress;
+use qubit_io::ExactWriteProgress;
 use qubit_io::Input;
 use qubit_io::LimitInput;
 use qubit_io::LimitOutput;
@@ -33,6 +35,9 @@ use qubit_io::StdRead;
 use qubit_io::StdWrite;
 use qubit_io::TeeInput;
 use qubit_io::TeeOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 #[cfg(feature = "digest")]
 use sha2::Digest;
 #[cfg(feature = "digest")]
@@ -101,11 +106,11 @@ struct BridgeInput {
 impl Input for BridgeInput {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, _count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, _count: usize) -> TransferResult<usize> {
         panic!("scalar read must not be called")
     }
 
-    fn read_vectored(&mut self, buffers: &mut [&mut [u8]]) -> std::io::Result<usize> {
+    fn read_vectored(&mut self, buffers: &mut [&mut [u8]]) -> TransferResult<usize> {
         self.calls += 1;
         match self.reply {
             BridgeReply::Count(count) => {
@@ -116,10 +121,17 @@ impl Input for BridgeInput {
                 buffer[..filled].fill(b'x');
                 Ok(count)
             }
-            BridgeReply::Error(kind) => Err(std::io::Error::new(kind, "adapter read payload")),
+            BridgeReply::Error(kind) => Err(TransferError::from_io(
+                std::io::Error::new(kind, "adapter read payload"),
+                TransferProgress::Exact(0),
+            )),
         }
     }
 }
+
+// SAFETY: BridgeInput reports Exact(0) on every failed read and consumes no
+// bytes on its scripted error path.
+unsafe impl ExactReadProgress for BridgeInput {}
 
 struct BridgeOutput {
     reply: BridgeReply,
@@ -129,22 +141,28 @@ struct BridgeOutput {
 impl Output for BridgeOutput {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
         panic!("scalar write must not be called")
     }
 
-    fn write_vectored(&mut self, _buffers: &[&[u8]]) -> std::io::Result<usize> {
+    fn write_vectored(&mut self, _buffers: &[&[u8]]) -> TransferResult<usize> {
         self.calls += 1;
         match self.reply {
             BridgeReply::Count(count) => Ok(count),
-            BridgeReply::Error(kind) => Err(std::io::Error::new(kind, "adapter write payload")),
+            BridgeReply::Error(kind) => Err(TransferError::from_io(
+                std::io::Error::new(kind, "adapter write payload"),
+                TransferProgress::Exact(0),
+            )),
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
+
+// SAFETY: BridgeOutput reports Exact(0) on every failed output operation.
+unsafe impl ExactWriteProgress for BridgeOutput {}
 
 fn read_two<I: Input<Item = u8>>(input: &mut I) {
     let mut first = [0; 2];
@@ -189,7 +207,8 @@ fn test_single_descriptor_std_reader_bridge_keeps_vectored_dispatch_and_validate
     let mut output = [0_u8; 2];
     let error = Input::read_vectored(&mut reader, &mut [&mut output]).unwrap_err();
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("bridge read payload", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("bridge read payload", error.raw_io_error().unwrap().to_string());
     assert_eq!(reader.calls, 1);
 }
 
@@ -218,7 +237,8 @@ fn test_single_descriptor_std_writer_bridge_keeps_vectored_dispatch_and_validate
     };
     let error = Output::write_vectored(&mut writer, &[b"ab"]).unwrap_err();
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("bridge write payload", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("bridge write payload", error.raw_io_error().unwrap().to_string());
     assert_eq!(writer.calls, 1);
 }
 
@@ -256,7 +276,12 @@ fn test_single_descriptor_std_read_adapter_keeps_vectored_dispatch_and_validates
     let mut output = [0_u8; 2];
     let error = Read::read_vectored(&mut reader, &mut [IoSliceMut::new(&mut output)]).unwrap_err();
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("adapter read payload", error.to_string());
+    let structured = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<qubit_io::TransferError>())
+        .expect("standard adapter should preserve the structured transfer error");
+    assert_eq!(qubit_io::TransferProgress::Exact(0), structured.progress());
+    assert_eq!("adapter read payload", structured.raw_io_error().unwrap().to_string());
     assert_eq!(reader.get_ref().calls, 1);
 }
 
@@ -287,7 +312,12 @@ fn test_single_descriptor_std_write_adapter_keeps_vectored_dispatch_and_validate
     });
     let error = Write::write_vectored(&mut writer, &[IoSlice::new(b"ab")]).unwrap_err();
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("adapter write payload", error.to_string());
+    let structured = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<qubit_io::TransferError>())
+        .expect("standard adapter should preserve the structured transfer error");
+    assert_eq!(qubit_io::TransferProgress::Exact(0), structured.progress());
+    assert_eq!("adapter write payload", structured.raw_io_error().unwrap().to_string());
     assert_eq!(writer.get_ref().calls, 1);
 }
 

@@ -8,6 +8,87 @@
 
 //! Future implementations backing the asynchronous I/O convenience methods.
 
+use std::io::Error;
+use std::io::ErrorKind;
+
+use crate::TransferError;
+
+/// Normalizes forbidden errors at the asynchronous boundary while retaining
+/// structured transfer details and progress.
+///
+/// # Parameters
+///
+/// - `error`: Structured error returned by an asynchronous operation.
+///
+/// # Returns
+///
+/// The same failure with forbidden error kinds normalized to `InvalidData`.
+pub(crate) fn normalize_async_transfer_error(error: TransferError) -> TransferError {
+    /// Replaces error kinds forbidden by the async single-poll contract.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: I/O failure returned by the asynchronous operation.
+    fn normalize_io(cause: Error) -> Error {
+        match cause.kind() {
+            ErrorKind::WouldBlock | ErrorKind::Interrupted => Error::new(ErrorKind::InvalidData, cause),
+            _ => cause,
+        }
+    }
+
+    match error {
+        TransferError::Io { cause, progress } => TransferError::from_io(normalize_io(cause), progress),
+        TransferError::Flush { cause, progress } => TransferError::flush(normalize_io(cause), progress),
+        TransferError::Drain { cause, progress } => {
+            TransferError::drain(normalize_async_transfer_error(*cause), progress)
+        }
+        TransferError::Mirror {
+            primary,
+            branch,
+            progress,
+            mirrored,
+        } => TransferError::Mirror {
+            primary: primary.map(|cause| Box::new(normalize_async_transfer_error(*cause))),
+            branch: branch.map(|cause| Box::new(normalize_async_transfer_error(*cause))),
+            progress,
+            mirrored,
+        },
+        TransferError::RecoveryRequired { cause, progress } => TransferError::RecoveryRequired { cause, progress },
+    }
+}
+
+/// Enforces the zero-progress contract for a single asynchronous poll error.
+///
+/// Batch futures add progress from earlier successful polls separately. A
+/// failed poll itself may therefore report only `Exact(0)`; even
+/// `AtLeast(0)` means that the poll's side effects are uncertain.
+///
+/// # Parameters
+///
+/// - `error`: Failure returned by one asynchronous poll.
+///
+/// # Returns
+///
+/// The error if its single-poll progress is exactly zero; otherwise an
+/// `InvalidData` failure that marks the effects as uncertain.
+pub(crate) fn normalize_async_poll_error(error: TransferError) -> TransferError {
+    let error = normalize_async_transfer_error(error);
+    let has_exact_zero_progress = match &error {
+        TransferError::Mirror { progress, mirrored, .. } => {
+            *progress == crate::TransferProgress::Exact(0) && *mirrored == crate::TransferProgress::Exact(0)
+        }
+        _ => error.progress() == crate::TransferProgress::Exact(0),
+    };
+    if has_exact_zero_progress {
+        error
+    } else {
+        TransferError::from_io(
+            Error::new(ErrorKind::InvalidData, error),
+            crate::TransferProgress::AtLeast(0),
+        )
+    }
+}
+
 mod close_future;
 #[cfg(feature = "digest")]
 mod digest_all_future;

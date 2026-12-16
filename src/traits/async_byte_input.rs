@@ -22,7 +22,6 @@ use crate::AsyncInput;
 /// `ByteSlice` is always ready and reads from an in-memory byte slice:
 ///
 /// ```
-/// use std::io;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -30,6 +29,7 @@ use crate::AsyncInput;
 ///
 /// use qubit_io::AsyncByteInput;
 /// use qubit_io::AsyncInput;
+/// use qubit_io::TransferResult;
 ///
 /// struct ByteSlice<'a> {
 ///     items: &'a [u8],
@@ -45,7 +45,7 @@ use crate::AsyncInput;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let n = count.min(this.items.len() - this.position);
 ///         output[index..index + n]
@@ -59,7 +59,7 @@ use crate::AsyncInput;
 ///     stream: Pin<&mut S>,
 ///     cx: &mut Context<'_>,
 ///     output: &mut [u8],
-/// ) -> Poll<io::Result<usize>> {
+/// ) -> Poll<TransferResult<usize>> {
 ///     stream.poll_read(cx, output)
 /// }
 ///

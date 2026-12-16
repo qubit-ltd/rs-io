@@ -12,7 +12,6 @@
 //! wake the task, allowing tests to cover both pending and ready behavior.
 
 use std::collections::VecDeque;
-use std::io;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::task::Context;
@@ -43,7 +42,12 @@ impl<T: Copy> ItemInput<T> {
 impl<T: Copy> Input for ItemInput<T> {
     type Item = T;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [T],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         let read = count.min(self.items.len());
         for target in &mut output[index..index + read] {
             *target = self.items.pop_front().expect("read count must fit the input");
@@ -61,7 +65,7 @@ impl<T: Copy> AsyncInput for ItemInput<T> {
         output: &mut [T],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         // SAFETY: No field is structurally pinned or moved out of this value.
         let this = unsafe { self.get_unchecked_mut() };
         if count == 0 {
@@ -97,12 +101,12 @@ impl<'a, T> ItemOutput<'a, T> {
 impl<T: Copy> Output for ItemOutput<'_, T> {
     type Item = T;
 
-    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
         self.items.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -116,7 +120,7 @@ impl<T: Copy> AsyncOutput for ItemOutput<'_, T> {
         input: &[T],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         // SAFETY: No field is structurally pinned or moved out of this value.
         let this = unsafe { self.get_unchecked_mut() };
         if count == 0 {
@@ -131,7 +135,7 @@ impl<T: Copy> AsyncOutput for ItemOutput<'_, T> {
         Poll::Ready(unsafe { Output::write_unchecked(this, input, index, count) })
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }

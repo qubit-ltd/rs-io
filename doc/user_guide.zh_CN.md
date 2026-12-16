@@ -57,7 +57,6 @@ qubit-io = "0.21.0"
 `Records` 和 `Collected` 是本例自行实现的内存适配器，不是库内置类型。阅读时可以先看 `map_sales` 与 `main`；第 11 章解释底层实现契约。
 
 ```rust
-use std::io;
 use qubit_io::{BufferedInput, BufferedOutput, CountingInput, CountingOutput,
                Input, LimitInput, Output};
 
@@ -73,7 +72,7 @@ struct CategoryRevenue {
     amount_cents: u64,
 }
 
-// Application-owned adapters; not types provided by qubit-io.
+// 应用自行实现的适配器，并非 qubit-io 提供的类型。
 struct Records<T> {
     items: Vec<T>,
     position: usize,
@@ -84,7 +83,7 @@ impl<T: Clone> Input for Records<T> {
 
     unsafe fn read_unchecked(
         &mut self, output: &mut [T], index: usize, count: usize,
-    ) -> io::Result<usize> {
+    ) -> qubit_io::TransferResult<usize> {
         let n = count.min(self.items.len() - self.position);
         output[index..index + n]
             .clone_from_slice(&self.items[self.position..self.position + n]);
@@ -100,15 +99,15 @@ impl<T: Clone> Output for Collected<T> {
 
     unsafe fn write_unchecked(
         &mut self, input: &[T], index: usize, count: usize,
-    ) -> io::Result<usize> {
+    ) -> qubit_io::TransferResult<usize> {
         self.0.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> qubit_io::TransferResult<()> { Ok(()) }
 }
 
-fn map_sales<I, O>(input: &mut I, output: &mut O) -> io::Result<()>
+fn map_sales<I, O>(input: &mut I, output: &mut O) -> qubit_io::TransferResult<()>
 where
     I: Input<Item = Sale> + ?Sized,
     O: Output<Item = CategoryRevenue> + ?Sized,
@@ -127,7 +126,7 @@ where
     }
 }
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source = Records {
         items: vec![
             Sale { category: "books".into(), amount_cents: 300 },
@@ -189,36 +188,13 @@ fn main() -> io::Result<()> {
 
 空切片的零数量结果不代表 EOF。读取后只处理 `buffer[..n]`，不要把未填充的尾部当作有效元素。聚合方法返回错误时，前面的读取或写入可能已发生；错误不会自动恢复流位置，也不会提供事务回滚。
 
-下例是独立的 `src/main.rs`：先接受短输入，再演示精确读取失败后的输入位置。
+### 重试前先检查失败进度
 
-```rust
-use std::io::{self, Cursor, ErrorKind};
-use qubit_io::{Input, Output};
+Qubit 的传输失败会返回 `TransferError`。重试前先读取 `progress()`：`Exact(n)` 表示本次操作已确认前 `n` 个元素，`AtLeast(n)` 则表示至少确认了这个前缀，后续效果仍不确定。数量按流元素计数；字节流按字节，字符流按字符，对象流按对象。`read_fully` 和 `write_fully` 还会把本次调用此前成功轮次的前缀累计到错误中。
 
-fn main() -> io::Result<()> {
-    let mut source = Cursor::new(b"abc");
-    let mut batch = [0; 5];
-    let n = source.read_fully(&mut batch)?;
-    assert_eq!(n, 3);
-    let mut destination = Vec::new();
-    destination.write_fully(&batch[..n])?;
-    assert_eq!(destination, b"abc");
+缓冲写入若报告 `Exact(2)`，只需考虑尚未送达的后缀；若报告 `AtLeast(2)`，先核对目标端，直接重放可能造成重复输出。`BufferedOutput::into_parts` 会同时交还底层流和 `BufferedOutputRecovery`：`Pending` 表示剩余数据状态明确，`Indeterminate` 则必须先核对外部副作用，即使缓冲区为空也一样。镜像两路失配后，再次传输会得到带原始故障的零进度 `RecoveryRequired`；应先核对两路状态，或通过 `into_parts` 接管它们。定位失败使用 `SeekError`，其中会标明排空、主路或分支阶段，并保留仍可确认的位置。
 
-    let mut truncated = Cursor::new(b"abc");
-    assert_eq!(truncated.read_exactly(&mut [0; 5]).unwrap_err().kind(),
-               ErrorKind::UnexpectedEof);
-    assert_eq!(truncated.position(), 3);
-    Ok(())
-}
-```
-
-对第 2 章的对象管道，这些数量都是记录数。如果业务要求必须读满一批，可以使用 `read_exactly`；若尾批不足仍应处理，使用 `read` 或 `read_fully` 并检查返回数量。
-
-[有上限的 frame 示例](../examples/bounded_frame.rs) 展示字节协议的另一种用法。运行 `cargo run --example bounded_frame` 会检查正常、空、超大和截断的消息。它使用四字节大端长度头，在分配前拒绝超过 64 KiB 的负载；输入限额不能代替协议长度校验。
-
-## 4. 连接标准库字节流
-
-每个 `std::io::Read` 实现自动实现 `Input<Item = u8>`；每个 `Write` 实现自动实现 `Output<Item = u8>`。因此 `File`、`Cursor` 等可以直接传入字节型 Qubit 算法，无须写适配器。
+从 `std::io`、Tokio 或 futures-io 接入时，如果源接口不报告已完成数量，适配器会把错误标成零进度。反向转换到标准 `Read`/`Write` 时，必须显式声明实现能精确报告进度：已确认的正数先作为成功数量返回，关联错误留到下一次非空操作或完成操作再交付。将自定义流暴露为标准 reader/writer 前，请先阅读适配器章节。
 
 ### 简化字节流 API 的约束
 
@@ -228,39 +204,33 @@ fn main() -> io::Result<()> {
 因此，标准库读写类型和已有的 Qubit 字节包装器都可以直接使用；自定义流仍只需实现
 `Input` 或 `Output`，并将 `Item` 定义为 `u8`。
 
-下面的独立程序同时展示参数约束和返回值写法。输出借用目标向量，通过 trait 对象传入
-泛型函数，最后借助 `OutputRef` 转成标准库写接口，追加一个字节：
+下面的独立程序同时展示参数约束和返回值写法。输入以 trait 对象传入泛型函数；目标向量保留
+具体类型，再由标准 `Write` 能力支持 `OutputRef` 桥接并追加一个字节：
 
 ```rust
-use std::io::{self, Cursor, Write};
-use qubit_io::{ByteInput, ByteOutput, CountingOutput, Output, OutputRef};
+use std::io::{Cursor, Write};
+use qubit_io::{ByteInput, ByteOutput, Input, Output, OutputRef};
 
 fn input() -> impl ByteInput {
     Cursor::new(b"QBIT")
 }
 
-fn output(bytes: &mut Vec<u8>) -> impl ByteOutput + '_ {
-    CountingOutput::new(bytes)
-}
-
 fn copy_magic<I: ByteInput + ?Sized, O: ByteOutput + ?Sized>(
     input: &mut I, output: &mut O,
-) -> io::Result<()> {
+) -> qubit_io::TransferResult<()> {
     let mut magic = [0; 4];
     input.read_exactly(&mut magic)?;
     output.write_fully(&magic)
 }
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = input();
     let mut bytes = Vec::new();
     {
-        let mut sink = output(&mut bytes);
         let input: &mut dyn ByteInput = &mut source;
-        let output: &mut dyn ByteOutput = &mut sink;
-        copy_magic(input, output)?;
+        copy_magic(input, &mut bytes)?;
 
-        let mut writer = OutputRef::new(output).into_std_write();
+        let mut writer = OutputRef::new(&mut bytes).into_std_write();
         Write::write_all(&mut writer, b"!")?;
         Write::flush(&mut writer)?;
     }
@@ -301,30 +271,29 @@ fn main() -> io::Result<()> {
 具体流由调用方提供；异步调用还需要已固定的借用和任务上下文：
 
 ```rust
-use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use qubit_io::{AsyncByteOutput, AsyncCharInput, CharInput, CharOutput};
 
-fn read_char<I: CharInput + ?Sized>(input: &mut I) -> io::Result<char> {
+fn read_char<I: CharInput + ?Sized>(input: &mut I) -> qubit_io::TransferResult<char> {
     let mut chars = ['\0'];
     input.read_exactly(&mut chars)?;
     Ok(chars[0])
 }
 
-fn write_chars<O: CharOutput + ?Sized>(output: &mut O, chars: &[char]) -> io::Result<()> {
+fn write_chars<O: CharOutput + ?Sized>(output: &mut O, chars: &[char]) -> qubit_io::TransferResult<()> {
     output.write_fully(chars)
 }
 
 fn poll_chars<I: AsyncCharInput + ?Sized>(
     input: Pin<&mut I>, cx: &mut Context<'_>, chars: &mut [char],
-) -> Poll<io::Result<usize>> {
+) -> Poll<qubit_io::TransferResult<usize>> {
     input.poll_read(cx, chars)
 }
 
 fn poll_bytes<O: AsyncByteOutput + ?Sized>(
     output: Pin<&mut O>, cx: &mut Context<'_>, bytes: &[u8],
-) -> Poll<io::Result<usize>> {
+) -> Poll<qubit_io::TransferResult<usize>> {
     output.poll_write(cx, bytes)
 }
 ```
@@ -348,7 +317,7 @@ fn poll_bytes<O: AsyncByteOutput + ?Sized>(
 use std::io::{self, Cursor, Read, Write};
 use qubit_io::{Input, InputRef, Output};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = Cursor::new(b"QBIT");
     let mut magic = [0; 4];
     Input::read_exactly(&mut source, &mut magic)?;
@@ -358,12 +327,16 @@ fn main() -> io::Result<()> {
     let mut rest = Vec::new();
     Read::read_to_end(&mut reader, &mut rest)?;
     assert!(rest.is_empty());
-    let _borrow = reader.into_inner();
+    let (borrow, reader_error) = reader.into_inner();
+    assert!(reader_error.is_none());
+    let _borrow = borrow;
 
     let mut writer = Vec::<u8>::new().into_std_write();
     Write::write_all(&mut writer, b"QBIT")?;
     Write::flush(&mut writer)?;
-    assert_eq!(writer.into_inner(), b"QBIT");
+    let (output, writer_error) = writer.into_inner();
+    assert!(writer_error.is_none());
+    assert_eq!(output, b"QBIT");
     Ok(())
 }
 ```
@@ -397,7 +370,7 @@ use std::io::ErrorKind;
 
 use qubit_io::BufferedInput;
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut retained = BufferedInput::with_capacity(Cursor::new(b"ab"), 3);
     assert!(!retained.fill_until(3)?);
     assert_eq!(b"ab", retained.unread());
@@ -417,7 +390,7 @@ fn main() -> io::Result<()> {
 use std::io::{self, Cursor};
 use qubit_io::{BufferedInput, BufferedOutput, Input, Output};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = BufferedInput::with_capacity(Cursor::new(b"abcdef"), 4);
     assert!(input.fill_until(4)?);
     let mut first = [0; 1];
@@ -470,7 +443,7 @@ use std::io::{self, Cursor, ErrorKind};
 use qubit_io::{BufferedInput, CountingInput, Input, LimitInput,
                LimitOutput, Output};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut consumed = CountingInput::new(
         BufferedInput::with_capacity(Cursor::new(b"abcdef"), 4));
     consumed.read_exactly(&mut [0; 1])?;
@@ -478,6 +451,7 @@ fn main() -> io::Result<()> {
 
     let mut fetched = BufferedInput::with_capacity(
         CountingInput::new(Cursor::new(b"abcdef")), 4);
+    assert!(fetched.fill_until(4)?);
     fetched.read_exactly(&mut [0; 1])?;
     assert_eq!(fetched.inner().items_read(), 4);
 
@@ -518,7 +492,7 @@ use std::hash::Hasher;
 use std::io::{self, Cursor};
 use qubit_io::{ChecksumInput, Input};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = ChecksumInput::new(Cursor::new(b"abc"), DefaultHasher::new());
     let mut bytes = [0; 3];
     input.read_exactly(&mut bytes)?;
@@ -549,7 +523,7 @@ use std::io::{self, Cursor};
 use qubit_io::{DigestInput, DigestOutput, Output};
 use sha2::{Digest, Sha256};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Cursor::new(b"hello world");
     let fingerprint = DigestInput::<_, Sha256>::digest_all(&mut input)?;
     assert_eq!(fingerprint, Sha256::digest(b"hello world"));
@@ -600,13 +574,13 @@ fn main() -> io::Result<()> {
 
 `TeeInput` 先读取来源，再把成功读取的前缀写入分支；`TeeOutput` 先写主路，再将主路接纳的前缀完整写入分支。它们支持非字节元素，但有序执行，不提供原子性。
 
-下面的独立字节示例展示正常镜像和分支额度不足。即使分支写入失败，tee 仍返回主路已报告的进度；后续非空传输、输出刷新、`branch_error()` 或 `into_parts()` 可以观察到锁存的分支错误。有限输入的最后一次精确读取可能不会再发起下一次读取来报告错误，因此处理结束前要主动查询错误。
+下面的独立字节示例展示正常镜像和分支额度不足。镜像失败会由触发它的操作立即返回，错误分别记录主路和分支的进度。此后包装器会拒绝普通操作，直到两路完成对账；`into_parts()` 会交还尚未解决的故障。
 
 ```rust
 use std::io::{self, ErrorKind};
 use qubit_io::{LimitOutput, Output, TeeOutput};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut success = TeeOutput::new(Vec::<u8>::new(), Vec::<u8>::new());
     success.write_fully(b"abc")?;
     success.flush()?;
@@ -616,29 +590,28 @@ fn main() -> io::Result<()> {
 
     let mut failed = TeeOutput::new(Vec::<u8>::new(),
                                    LimitOutput::new(Vec::<u8>::new(), 2));
-    failed.write_fully(b"abc")?;
-    assert_eq!(failed.branch_error().unwrap().kind(), ErrorKind::WriteZero);
-    assert_eq!(failed.flush().unwrap_err().kind(), ErrorKind::WriteZero);
-    let (primary, branch, error) = failed.into_parts();
+    let error = failed.write_fully(b"abc").expect_err("branch quota is too small");
+    assert_eq!(qubit_io::TransferProgress::Exact(3), error.progress());
+    assert_eq!(Some(qubit_io::TransferProgress::Exact(2)), error.mirrored_progress());
+    assert_eq!(ErrorKind::WriteZero, error.kind());
+    let rejected = failed.flush().expect_err("mirror must be reconciled first");
+    assert_eq!(qubit_io::TransferProgress::Exact(0), rejected.progress());
+    let (primary, branch, stored_error) = failed.into_parts();
     assert_eq!(primary, b"abc");
     assert_eq!(branch.into_inner(), b"ab");
-    assert_eq!(error.unwrap().kind(), ErrorKind::WriteZero);
+    assert_eq!(stored_error.unwrap().kind(), ErrorKind::WriteZero);
     // The primary has already accepted abc. Do not replay its prefix blindly.
     Ok(())
 }
 ```
 
-分支失败时，这次操作仍返回主路已报告的数量；`TeeInput` 的来源和调用方目标切片可能已经推进或改变，`TeeOutput` 的主路也可能已接收整批，而分支只收到一部分。应用应停止常规处理，检查两路状态，并依据自身的幂等或补偿机制处理，不能盲目重放主路前缀。外侧计数器也未必反映分支副作用。请求数量恰好完成时，`read_exactly` 或 `write_fully` 可能返回成功，但这不代表两路都完成；处理有限输入时，即使最后一次精确读取成功，也要查询 `branch_error()`。
+镜像失败发生时，当前操作直接返回包含两路进度和原因的 `TransferError::Mirror`；来源、目标切片或主路输出都可能已经推进。应用应停止常规处理，检查两路状态，并按自身的幂等或补偿机制处理，不能盲目重放已接收的前缀。外层计数器也未必反映分支副作用。首次镜像错误会锁存；后续传输或刷新得到零进度 `RecoveryRequired`，直到成功的绝对 seek 完成对账。
 
-`TeeOutput::flush` 会先报告已锁存的分支错误；状态正常时才依次刷新主路和分支。结束输出时要检查刷新结果。`into_parts()` 不刷新，返回 `(primary, branch, error)`，三个值都要检查。`TeeInput` 的分支是输出端，需要调用方自行刷新，例如经 `branch_mut()`；有限输入结束时也要检查 `branch_error()`。经 `inner_mut()` 或 `branch_mut()` 直接传输会使两路分离。
+`TeeOutput::flush` 在已有镜像故障时返回零进度的恢复拒绝；状态正常时才依次刷新主路和分支。结束输出时仍要检查刷新结果。`into_parts()` 不刷新，返回 `(primary, branch, error)`，三个值都要检查。`TeeInput` 的分支是输出端，需要调用方自行刷新，例如经 `branch_mut()`；两路失配后可通过 `into_parts()` 接管。经 `inner_mut()` 或 `branch_mut()` 直接传输会使两路分离。
 
 seek 也要选对语义：普通 `TeeInput` 仅定位来源；`TeeInput::with_sync_branch_seek` 返回 `SyncSeekTeeInput`，定位来源后再对齐分支。`TeeOutput` 同样先定位主路，再对齐分支。第二路定位失败不回滚第一路。这些类型目前没有对应的异步 tee 包装器。
 
-分支定位错误会直接返回，不会锁存到 `branch_error()`。因此，即使
-`branch_error()` 返回 `None`，第二路定位失败后两路仍可能错位，后续读写也可能成功。此时先停止普通
-传输；处理底层定位失败后，通过同一个 tee 显式定位到选定的绝对位置，检查
-成功后再继续。这只适用于此前没有锁存镜像传输错误的对象。重新定位只对齐
-后续传输，不会修复已经写到错误位置的内容，也不会回滚先前副作用。
+分支定位错误会立即返回结构化错误，并包含主路和分支的位置结果；主路定位不会回滚。发生错误后应先停止普通传输；处理底层定位失败后，通过同一个 tee 显式定位到选定的绝对位置，确认成功后再继续。重新定位只对齐后续传输，不会修复已经写到错误位置的内容，也不会回滚先前副作用。
 
 ## 9. 定位、复制与比较
 
@@ -662,7 +635,7 @@ seek 也要选对语义：普通 `TeeInput` 仅定位来源；`TeeInput::with_sy
 use std::io::{self, Cursor, ErrorKind, SeekFrom};
 use qubit_io::{Input, PositionGuard, Seekable, Streams};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = Cursor::new(b"abcdef");
     source.seek_to(SeekFrom::Start(2))?;
     {
@@ -723,7 +696,7 @@ fn main() -> io::Result<()> {
 use std::io::{self, Cursor, ErrorKind};
 use qubit_io::std_io::ext::ReadExt;
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = Cursor::new(b"abc");
     assert_eq!(source.read_to_end_limited(2).unwrap_err().kind(),
                ErrorKind::InvalidData);
@@ -766,11 +739,11 @@ tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 # mod doc_example {
 # #![cfg(feature = "tokio")]
 use std::io;
-use qubit_io::{AsyncBufferedOutput, AsyncClose, AsyncCountingInput,
+use qubit_io::{AsyncBufferedOutput, AsyncClose, AsyncCountingInput, BufferedOutputRecovery,
                AsyncInput, AsyncLimitInput, AsyncOutput,
                TokioAsyncRead, TokioInput, TokioOutput};
 
-async fn transfer<I, O>(input: &mut I, output: &mut O) -> io::Result<()>
+async fn transfer<I, O>(input: &mut I, output: &mut O) -> qubit_io::TransferResult<()>
 where
     I: AsyncInput<Item = u8> + Unpin,
     O: AsyncOutput<Item = u8> + Unpin,
@@ -785,7 +758,7 @@ where
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source = TokioInput::new(&b"abc"[..]);
     let mut input = AsyncCountingInput::new(AsyncLimitInput::new(source, 3));
     let mut output = AsyncBufferedOutput::with_capacity(
@@ -793,8 +766,11 @@ async fn main() -> io::Result<()> {
     transfer(&mut input, &mut output).await?;
     assert_eq!(input.items_read(), 3);
     output.close_async().await?;
-    let (sink, pending) = output.into_parts();
-    assert!(pending.is_empty());
+    let (sink, recovery) = output.into_parts();
+    match recovery {
+        BufferedOutputRecovery::Pending(buffer) => assert!(buffer.readable().is_empty()),
+        BufferedOutputRecovery::Indeterminate(_) => panic!("successful close is determinate"),
+    }
     assert_eq!(sink.into_inner(), b"abc");
 
     let mut reader = TokioAsyncRead::new(TokioInput::new(&b"xyz"[..]));
@@ -837,7 +813,7 @@ use std::io;
 use qubit_io::{AsyncInput, AsyncOutput, FuturesAsyncRead,
                FuturesInput, FuturesOutput};
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     futures::executor::block_on(async {
         let mut input = FuturesInput::new(futures::io::Cursor::new(b"abc"));
         let mut output = FuturesOutput::new(futures::io::Cursor::new(Vec::new()));
@@ -890,7 +866,7 @@ use std::pin::Pin;
 use qubit_io::{AsyncCountingInput, AsyncInput, BoxAsyncInput, TokioInput};
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input: Pin<Box<dyn AsyncInput<Item = u8>>> =
         Box::pin(TokioInput::new(&b"abc"[..]));
     let mut input = AsyncCountingInput::new(BoxAsyncInput::from_pin(input));
@@ -933,7 +909,7 @@ use std::task::{Context, Poll, Waker};
 struct MemoryInput { bytes: &'static [u8], position: Cell<usize>, _pinned: PhantomPinned }
 impl AsyncInput for MemoryInput {
     type Item = u8;
-    unsafe fn poll_read_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, out: &mut [u8], index: usize, count: usize) -> Poll<io::Result<usize>> {
+    unsafe fn poll_read_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, out: &mut [u8], index: usize, count: usize) -> Poll<qubit_io::TransferResult<usize>> {
         let this = self.as_ref().get_ref();
         let read = count.min(this.bytes.len() - this.position.get());
         out[index..index + read].copy_from_slice(&this.bytes[self.position.get()..self.position.get() + read]);
@@ -944,13 +920,13 @@ impl AsyncInput for MemoryInput {
 struct MemoryOutput { bytes: Vec<u8>, _pinned: PhantomPinned }
 impl AsyncOutput for MemoryOutput {
     type Item = u8;
-    unsafe fn poll_write_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8], index: usize, count: usize) -> Poll<io::Result<usize>> {
+    unsafe fn poll_write_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8], index: usize, count: usize) -> Poll<qubit_io::TransferResult<usize>> {
         // SAFETY: Only the ordinary bytes field is mutated; the pinned marker is untouched.
         let this = unsafe { self.get_unchecked_mut() };
         this.bytes.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> { Poll::Ready(Ok(())) }
 }
 fn main() {
     let mut cx = Context::from_waker(Waker::noop());

@@ -23,9 +23,13 @@ use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 use super::support_tests::PrefixThenForbiddenOutput;
 use super::support_tests::TestOutput;
+use super::support_tests::error_chain_contains;
 
 #[test]
 fn test_async_buffered_output_uses_requested_capacity() {
@@ -44,18 +48,18 @@ impl AsyncOutput for ForbiddenOutput {
         _input: &[u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_write override must be used")
     }
 
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "buffered output marker",
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(io::ErrorKind::Interrupted, "buffered output marker"),
+            TransferProgress::Exact(0),
         )))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -71,18 +75,18 @@ impl AsyncOutput for OrdinaryErrorOutput {
         _input: &[u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_write override must be used")
     }
 
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "buffered output permission marker",
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(io::ErrorKind::PermissionDenied, "buffered output permission marker"),
+            TransferProgress::Exact(0),
         )))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -98,7 +102,13 @@ fn test_buffered_output_preserves_ordinary_permission_denied_from_flush() {
     match wrapper.as_mut().poll_flush(&mut cx) {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::PermissionDenied, error.kind());
-            assert_eq!("buffered output permission marker", error.to_string());
+            assert_eq!(
+                "buffered output permission marker",
+                error
+                    .raw_io_error()
+                    .expect("structured error retains its I/O cause")
+                    .to_string()
+            );
         }
         _ => panic!("expected original PermissionDenied error"),
     }
@@ -106,7 +116,7 @@ fn test_buffered_output_preserves_ordinary_permission_denied_from_flush() {
 }
 
 impl AsyncClose for ForbiddenOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -245,11 +255,11 @@ impl AsyncOutput for OverreportOutput {
         _input: &[u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_write override must be used")
     }
 
-    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<TransferResult<usize>> {
         self.calls += 1;
         if self.overreport && (!self.overreport_after_first || self.calls > 1) {
             Poll::Ready(Ok(input.len() + 1))
@@ -264,13 +274,13 @@ impl AsyncOutput for OverreportOutput {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncClose for OverreportOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -279,7 +289,7 @@ fn context() -> Context<'static> {
     Context::from_waker(Waker::noop())
 }
 
-fn assert_invalid_data(result: Poll<io::Result<impl Sized>>) {
+fn assert_invalid_data(result: Poll<TransferResult<impl Sized>>) {
     match result {
         Poll::Ready(Err(error)) => assert_eq!(io::ErrorKind::InvalidData, error.kind()),
         other => panic!(
@@ -293,31 +303,21 @@ fn assert_invalid_data(result: Poll<io::Result<impl Sized>>) {
     }
 }
 
-fn assert_invalid_data_source(result: Poll<io::Result<impl Sized>>) {
+fn assert_invalid_data_source(result: Poll<TransferResult<impl Sized>>) {
     match result {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
-            assert!(
-                error
-                    .get_ref()
-                    .and_then(std::error::Error::source)
-                    .is_some_and(|source| source.to_string().contains("buffered output marker"))
-            );
+            assert!(error_chain_contains(&error, "buffered output marker"));
         }
         _ => panic!("expected normalized error with original cause"),
     }
 }
 
-fn assert_invalid_data_cause(result: Poll<io::Result<impl Sized>>, marker: &str) {
+fn assert_invalid_data_cause(result: Poll<TransferResult<impl Sized>>, marker: &str) {
     match result {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
-            assert!(
-                error
-                    .get_ref()
-                    .and_then(std::error::Error::source)
-                    .is_some_and(|source| source.to_string().contains(marker))
-            );
+            assert!(error_chain_contains(&error, marker));
         }
         _ => panic!("expected normalized error with original cause"),
     }
@@ -364,10 +364,18 @@ fn test_async_buffered_output_async_buffered_overreport_recovery() {
     assert!(matches!(accepted, Poll::Ready(Ok(2))));
     assert_invalid_data(wrapper.as_mut().poll_flush(&mut cx));
     assert_eq!(b"b", wrapper.pending());
+    let calls_after_uncertain_error = wrapper.as_ref().get_ref().inner().calls;
+    assert_eq!(b"a", wrapper.as_ref().get_ref().inner().written.as_slice());
     wrapper.as_mut().get_mut().inner_mut().overreport = false;
-    assert!(matches!(wrapper.as_mut().poll_flush(&mut cx), Poll::Ready(Ok(()))));
-    assert_eq!(b"ab".as_slice(), wrapper.as_ref().get_ref().inner().written.as_slice());
-    assert!(wrapper.pending().is_empty());
+    let error = match wrapper.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("uncertain suffix should be rejected, got {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert!(matches!(error, TransferError::RecoveryRequired { .. }));
+    assert_eq!(calls_after_uncertain_error, wrapper.as_ref().get_ref().inner().calls);
+    assert_eq!(b"a", wrapper.as_ref().get_ref().inner().written.as_slice());
+    assert_eq!(b"b", wrapper.pending());
 }
 
 struct PinnedOutputState {
@@ -408,7 +416,7 @@ impl AsyncOutput for PinnedOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         self.as_ref().observe();
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         if state.pending_write > 0 {
@@ -421,7 +429,7 @@ impl AsyncOutput for PinnedOutput {
         Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.as_ref().observe();
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         state.flushes += 1;
@@ -436,7 +444,7 @@ impl AsyncOutput for PinnedOutput {
 }
 
 impl AsyncClose for PinnedOutput {
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.as_ref().observe();
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         state.closes += 1;
@@ -476,7 +484,7 @@ impl Wake for FlagWake {
     }
 }
 
-fn drive_output<T>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>) -> T {
+fn drive_output<T>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<TransferResult<T>>) -> T {
     let woke = Arc::new(AtomicBool::new(false));
     let waker = Waker::from(Arc::new(FlagWake(woke.clone())));
     let mut cx = Context::from_waker(&waker);
@@ -511,7 +519,7 @@ impl AsyncOutput for NonUnpinItemOutput {
         input: &[Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let this = self.get_mut();
         let written = count.min(1);
         this.values
@@ -519,7 +527,7 @@ impl AsyncOutput for NonUnpinItemOutput {
         Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.get_mut().flushes += 1;
         Poll::Ready(Ok(()))
     }

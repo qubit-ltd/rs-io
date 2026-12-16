@@ -22,7 +22,12 @@ struct Source<T> {
 impl<T: Copy> Input for Source<T> {
     type Item = T;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [T],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         self.calls += 1;
         if count == 0 {
             return Ok(0);
@@ -40,7 +45,7 @@ struct Sink<T> {
 impl<T: Copy> Output for Sink<T> {
     type Item = T;
 
-    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
         self.calls += 1;
         if count == 0 {
             return Ok(0);
@@ -49,7 +54,7 @@ impl<T: Copy> Output for Sink<T> {
         Ok(1)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -114,10 +119,10 @@ struct Report {
 impl Input for Report {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         self.calls += 1;
         match self.error {
-            Some(kind) => Err(io::Error::from(kind)),
+            Some(kind) => Err(super::support_tests::transfer_error(io::Error::from(kind))),
             None => Ok(self.count),
         }
     }
@@ -126,15 +131,15 @@ impl Input for Report {
 impl Output for Report {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         self.calls += 1;
         match self.error {
-            Some(kind) => Err(io::Error::from(kind)),
+            Some(kind) => Err(super::support_tests::transfer_error(io::Error::from(kind))),
             None => Ok(self.count),
         }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -184,7 +189,7 @@ struct Token;
 impl Input for Token {
     type Item = Token;
 
-    unsafe fn read_unchecked(&mut self, _: &mut [Token], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [Token], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         Ok(0)
     }
 }
@@ -192,11 +197,11 @@ impl Input for Token {
 impl Output for Token {
     type Item = Token;
 
-    unsafe fn write_unchecked(&mut self, _: &[Token], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[Token], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         Ok(0)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -232,11 +237,11 @@ struct SafeOverride;
 impl Input for SafeOverride {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         Ok(0)
     }
 
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, _: &mut [u8]) -> qubit_io::TransferResult<usize> {
         Ok(3)
     }
 }
@@ -244,15 +249,15 @@ impl Input for SafeOverride {
 impl Output for SafeOverride {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         Ok(0)
     }
 
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, _: &[u8]) -> qubit_io::TransferResult<usize> {
         Ok(3)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }

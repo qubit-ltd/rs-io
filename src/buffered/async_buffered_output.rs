@@ -12,15 +12,20 @@ use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncClose;
 use crate::AsyncOutput;
 use crate::Buffer;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
+use crate::async_io::normalize_async_transfer_error;
+use crate::buffered::BufferedOutputRecovery;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
-use crate::traits::normalize_async_error;
 use crate::traits::validate_write_count;
 
 /// Buffered asynchronous item output.
@@ -42,8 +47,7 @@ use crate::traits::validate_write_count;
 /// ```
 /// use std::future::Future;
 /// use qubit_io::AsyncBufferedOutput;
-/// use qubit_io::AsyncOutput;
-/// use std::io;
+/// use qubit_io::{AsyncOutput, TransferError, TransferResult};
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::{Context, Poll, Wake, Waker};
@@ -62,12 +66,12 @@ use crate::traits::validate_write_count;
 ///         input: &[u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         self.get_mut().bytes.extend_from_slice(&input[index..index + count]);
 ///         Poll::Ready(Ok(count))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         self.get_mut().flushed = true;
 ///         Poll::Ready(Ok(()))
 ///     }
@@ -92,7 +96,7 @@ use crate::traits::validate_write_count;
 ///     assert!(output.pending().is_empty());
 ///     assert_eq!(output.inner().bytes, b"abc");
 ///     assert!(output.inner().flushed);
-///     io::Result::Ok(())
+///     Ok::<(), TransferError>(())
 /// };
 /// let mut operation = std::pin::pin!(operation);
 /// match operation.as_mut().poll(&mut cx) {
@@ -116,6 +120,16 @@ where
     inner: O,
     /// Storage retaining accepted but undelivered items.
     buffer: Buffer<O::Item>,
+    /// Confirmed buffered items written during a drain spanning `Pending`
+    /// polls.
+    drain_progress: usize,
+    /// Confirmed buffered items written before the active flush reaches inner
+    /// flush.
+    flush_progress: usize,
+    /// Whether uncertain write effects require explicit reconciliation.
+    recovery_indeterminate: bool,
+    /// Failure explaining the indeterminate output state.
+    recovery_cause: Option<Arc<TransferError>>,
 }
 
 // The buffer is not structurally pinned.
@@ -170,6 +184,10 @@ where
         Self {
             inner,
             buffer: Buffer::with_capacity(capacity),
+            drain_progress: 0,
+            flush_progress: 0,
+            recovery_indeterminate: false,
+            recovery_cause: None,
         }
     }
 
@@ -198,6 +216,10 @@ where
         Ok(Self {
             inner,
             buffer: Buffer::try_with_capacity(capacity)?,
+            drain_progress: 0,
+            flush_progress: 0,
+            recovery_indeterminate: false,
+            recovery_cause: None,
         })
     }
 
@@ -241,8 +263,13 @@ where
     /// Returns the wrapped output and pending item buffer.
     #[inline(always)]
     #[must_use = "the returned inner output and pending buffer must be handled"]
-    pub fn into_parts(self) -> (O, Buffer<O::Item>) {
-        (self.inner, self.buffer)
+    pub fn into_parts(self) -> (O, BufferedOutputRecovery<O::Item>) {
+        let recovery = if self.recovery_indeterminate {
+            BufferedOutputRecovery::Indeterminate(self.buffer)
+        } else {
+            BufferedOutputRecovery::Pending(self.buffer)
+        };
+        (self.inner, recovery)
     }
 
     /// Returns the internal item capacity.
@@ -445,15 +472,21 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         count: usize,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<TransferResult<()>> {
+        if let Some(error) = self.as_ref().get_ref().recovery_error() {
+            return Poll::Ready(Err(error));
+        }
         if count > self.as_ref().get_ref().buffer.capacity() {
-            return Poll::Ready(Err(Error::new(
-                ErrorKind::InvalidInput,
-                "requested spare capacity exceeds buffered output capacity",
+            return Poll::Ready(Err(TransferError::from_io(
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "requested spare capacity exceeds buffered output capacity",
+                ),
+                TransferProgress::Exact(0),
             )));
         }
         if self.as_ref().get_ref().buffer.spare_capacity() < count {
-            return self.as_mut().poll_drain_buffer(cx);
+            return self.as_mut().poll_drain_buffer(cx).map(|result| result.map(|_| ()));
         }
         Poll::Ready(Ok(()))
     }
@@ -475,7 +508,10 @@ where
     /// pending item. `WouldBlock` and `Interrupted` from the inner output are
     /// normalized to [`io::ErrorKind::InvalidData`] with the original error in
     /// the cause chain. Other errors are returned unchanged.
-    fn poll_drain_buffer(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_drain_buffer(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<usize>> {
+        if let Some(error) = self.as_ref().get_ref().recovery_error() {
+            return Poll::Ready(Err(error));
+        }
         // SAFETY: `inner` is never moved after projecting from this pinned
         // wrapper. `buffer` does not structurally pin any value.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
@@ -489,29 +525,93 @@ where
             };
             match result {
                 Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    let delivered = this.drain_progress;
+                    this.drain_progress = 0;
+                    return Poll::Ready(Err(TransferError::from_io(
+                        io::ErrorKind::WriteZero.into(),
+                        TransferProgress::Exact(delivered),
+                    )));
                 }
                 Poll::Ready(Ok(written)) => {
                     if let Err(error) = validate_write_count(written, this.buffer.available()) {
-                        return Poll::Ready(Err(error));
+                        let cause = TransferError::from_io(error, TransferProgress::AtLeast(this.drain_progress));
+                        this.mark_recovery_indeterminate(&cause);
+                        return Poll::Ready(Err(cause));
                     }
                     // SAFETY: The local check validated `written` against the
                     // pending slice.
                     unsafe {
                         this.buffer.consume(written);
                     }
+                    this.drain_progress += written;
                     ready_operations += 1;
                     if !this.buffer.is_empty() && ready_operations >= MAX_READY_OPERATIONS_PER_POLL {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
                 }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(normalize_async_error(error))),
+                Poll::Ready(Err(error)) => {
+                    let error = normalize_async_transfer_error(error);
+                    let requested = this.buffer.available();
+                    let progress = match error.progress() {
+                        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => {
+                            count
+                        }
+                        _ => {
+                            let cause = TransferError::from_io(
+                                Error::new(ErrorKind::InvalidData, error),
+                                TransferProgress::AtLeast(this.drain_progress),
+                            );
+                            this.mark_recovery_indeterminate(&cause);
+                            return Poll::Ready(Err(cause));
+                        }
+                    };
+                    if progress != 0 {
+                        // SAFETY: The error confirms this buffered prefix.
+                        unsafe {
+                            this.buffer.consume(progress);
+                        }
+                    }
+                    let error = error.with_accumulated_progress(this.drain_progress, requested);
+                    this.drain_progress = 0;
+                    if !async_error_is_determinate(&error) {
+                        this.mark_recovery_indeterminate(&error);
+                        return Poll::Ready(Err(error));
+                    }
+                    return Poll::Ready(Err(error));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
         this.buffer.clear();
-        Poll::Ready(Ok(()))
+        let drained = std::mem::take(&mut this.drain_progress);
+        Poll::Ready(Ok(drained))
+    }
+}
+
+impl<O> AsyncBufferedOutput<O>
+where
+    O: AsyncOutput,
+    O::Item: Clone + Default,
+{
+    /// Returns a reconciliation error when earlier writes had uncertain
+    /// effects.
+    fn recovery_error(&self) -> Option<TransferError> {
+        self.recovery_cause
+            .as_ref()
+            .map(|cause| TransferError::recovery_required(Arc::clone(cause)))
+    }
+
+    /// Records an uncertain first error while preserving it for the caller.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: The original error whose progress or nested causes are not
+    ///   safe to discard.
+    fn mark_recovery_indeterminate(&mut self, cause: &TransferError) {
+        let cause = Arc::new(clone_async_transfer_error(cause));
+        self.recovery_cause = Some(Arc::clone(&cause));
+        self.recovery_indeterminate = true;
     }
 }
 
@@ -539,8 +639,77 @@ where
     /// Returns [`ErrorKind::InvalidInput`] when `count` exceeds the buffer
     /// capacity, [`ErrorKind::WriteZero`] when the wrapped output makes no
     /// progress, or an error from the wrapped output.
-    pub async fn ensure_spare_capacity_async(&mut self, count: usize) -> io::Result<()> {
+    pub async fn ensure_spare_capacity_async(&mut self, count: usize) -> TransferResult<()> {
         poll_fn(|cx| Pin::new(&mut *self).poll_ensure_spare_capacity(cx, count)).await
+    }
+}
+
+/// Copies the structured error needed by a later recovery-required result.
+///
+/// # Parameters
+///
+/// - `error`: The transfer error to preserve for later recovery reports.
+///
+/// # Returns
+///
+/// A structured copy of the supplied error.
+fn clone_async_transfer_error(error: &TransferError) -> TransferError {
+    match error {
+        TransferError::Io { cause, progress } => {
+            TransferError::from_io(Error::new(cause.kind(), cause.to_string()), *progress)
+        }
+        TransferError::Drain { cause, progress } => TransferError::drain(clone_async_transfer_error(cause), *progress),
+        TransferError::Flush { cause, progress } => {
+            TransferError::flush(Error::new(cause.kind(), cause.to_string()), *progress)
+        }
+        TransferError::Mirror {
+            primary,
+            branch,
+            progress,
+            mirrored,
+        } => TransferError::Mirror {
+            primary: primary.as_deref().map(clone_async_transfer_error).map(Box::new),
+            branch: branch.as_deref().map(clone_async_transfer_error).map(Box::new),
+            progress: *progress,
+            mirrored: *mirrored,
+        },
+        TransferError::RecoveryRequired { cause, progress } => TransferError::RecoveryRequired {
+            cause: Arc::clone(cause),
+            progress: *progress,
+        },
+    }
+}
+
+/// Checks that every stream effect represented by an asynchronous error is
+/// exact.
+///
+/// # Parameters
+///
+/// - `error`: The error whose reported transfer effects are checked.
+///
+/// # Returns
+///
+/// `true` when the error and all nested causes report exact progress.
+fn async_error_is_determinate(error: &TransferError) -> bool {
+    match error {
+        TransferError::Io { progress, .. } | TransferError::Flush { progress, .. } => {
+            matches!(progress, TransferProgress::Exact(_))
+        }
+        TransferError::Drain { cause, progress } => {
+            matches!(progress, TransferProgress::Exact(_)) && async_error_is_determinate(cause)
+        }
+        TransferError::Mirror {
+            primary,
+            branch,
+            progress,
+            mirrored,
+        } => {
+            matches!(progress, TransferProgress::Exact(_))
+                && matches!(mirrored, TransferProgress::Exact(_))
+                && primary.as_deref().is_none_or(async_error_is_determinate)
+                && branch.as_deref().is_none_or(async_error_is_determinate)
+        }
+        TransferError::RecoveryRequired { .. } => false,
     }
 }
 
@@ -602,7 +771,10 @@ where
         input: &[Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
+        if let Some(error) = self.as_ref().get_ref().recovery_error() {
+            return Poll::Ready(Err(error));
+        }
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -624,8 +796,10 @@ where
         }
 
         match self.as_mut().poll_drain_buffer(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Ok(_)) => {}
+            Poll::Ready(Err(error)) => {
+                return Poll::Ready(Err(TransferError::drain(error, TransferProgress::Exact(0))));
+            }
             Poll::Pending => return Poll::Pending,
         }
 
@@ -637,8 +811,23 @@ where
             // SAFETY: The pinned wrapper never moves `inner`.
             let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
             return match inner.poll_write(cx, source) {
-                Poll::Ready(Ok(written)) => Poll::Ready(validate_write_count(written, count).map(|()| written)),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+                Poll::Ready(Ok(written)) => match validate_write_count(written, count) {
+                    Ok(()) => Poll::Ready(Ok(written)),
+                    Err(error) => {
+                        let cause = TransferError::from_io(error, TransferProgress::AtLeast(0));
+                        unsafe { self.as_mut().get_unchecked_mut() }.mark_recovery_indeterminate(&cause);
+                        Poll::Ready(Err(cause))
+                    }
+                },
+                Poll::Ready(Err(error)) => {
+                    let error = normalize_async_transfer_error(error);
+                    if matches!(error.progress(), TransferProgress::AtLeast(_)) || !async_error_is_determinate(&error) {
+                        unsafe { self.get_unchecked_mut() }.mark_recovery_indeterminate(&error);
+                        Poll::Ready(Err(error))
+                    } else {
+                        Poll::Ready(Err(error))
+                    }
+                }
                 Poll::Pending => Poll::Pending,
             };
         }
@@ -669,18 +858,37 @@ where
     /// excessive count, or another error from the wrapped output. Invalid
     /// asynchronous error kinds from the flush operation are normalized to
     /// [`io::ErrorKind::InvalidData`].
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        if let Some(error) = self.as_ref().get_ref().recovery_error() {
+            return Poll::Ready(Err(error));
+        }
         match self.as_mut().poll_drain_buffer(cx) {
-            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Ok(delivered)) => {
+                // SAFETY: Only the non-pinned progress counter is modified.
+                let this = unsafe { self.as_mut().get_unchecked_mut() };
+                this.flush_progress = this.flush_progress.saturating_add(delivered);
+            }
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         }
         // SAFETY: The pinned wrapper never moves `inner`.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: `inner` remains pinned in place for this call.
-        unsafe { Pin::new_unchecked(&mut this.inner) }
-            .poll_flush(cx)
-            .map(|result| result.map_err(normalize_async_error))
+        match unsafe { Pin::new_unchecked(&mut this.inner) }.poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                this.flush_progress = 0;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                let delivered = std::mem::take(&mut this.flush_progress);
+                let error = normalize_async_transfer_error(error);
+                Poll::Ready(Err(TransferError::flush(
+                    Error::new(error.kind(), error),
+                    TransferProgress::Exact(delivered),
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -707,17 +915,36 @@ where
     /// excessive count, or another error from the wrapped output. Invalid
     /// asynchronous error kinds from the close operation are normalized to
     /// [`io::ErrorKind::InvalidData`].
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        if let Some(error) = self.as_ref().get_ref().recovery_error() {
+            return Poll::Ready(Err(error));
+        }
         match self.as_mut().poll_drain_buffer(cx) {
-            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Ok(delivered)) => {
+                // SAFETY: Only the non-pinned progress counter is modified.
+                let this = unsafe { self.as_mut().get_unchecked_mut() };
+                this.flush_progress = this.flush_progress.saturating_add(delivered);
+            }
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         }
         // SAFETY: The pinned wrapper never moves `inner`.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: `inner` remains pinned in place for this call.
-        unsafe { Pin::new_unchecked(&mut this.inner) }
-            .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_error))
+        match unsafe { Pin::new_unchecked(&mut this.inner) }.poll_close(cx) {
+            Poll::Ready(Ok(())) => {
+                this.flush_progress = 0;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                let delivered = std::mem::take(&mut this.flush_progress);
+                let error = normalize_async_transfer_error(error);
+                Poll::Ready(Err(TransferError::from_io(
+                    Error::new(error.kind(), error),
+                    TransferProgress::Exact(delivered),
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }

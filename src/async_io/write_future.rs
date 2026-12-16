@@ -7,13 +7,13 @@
 // =============================================================================
 
 use std::future::Future;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncOutput;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
 /// Future for one [`AsyncOutput`] write operation.
@@ -34,7 +34,7 @@ use crate::traits::validate_write_count;
 /// use qubit_io::AsyncOutput;
 /// use qubit_io::WriteFuture;
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::Context;
@@ -53,14 +53,14 @@ use crate::traits::validate_write_count;
 ///         input: &[u8],
 ///         _index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         Poll::Ready(Ok(input.len().min(count)))
 ///     }
 ///
 ///     fn poll_flush(
 ///         self: Pin<&mut Self>,
 ///         _cx: &mut Context<'_>,
-///     ) -> Poll<Result<()>> {
+///     ) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -122,7 +122,7 @@ where
     O: AsyncOutput + ?Sized,
 {
     /// Item count produced when the write becomes ready.
-    type Output = Result<usize>;
+    type Output = TransferResult<usize>;
 
     /// Polls the write operation.
     ///
@@ -153,8 +153,9 @@ where
         let requested = this.input.len();
         let result = this.output.as_mut().poll_write(cx, this.input);
         let result = result.map(|result| {
-            result.map_err(normalize_async_error).and_then(|written| {
-                validate_write_count(written, requested)?;
+            result.map_err(normalize_async_transfer_error).and_then(|written| {
+                validate_write_count(written, requested)
+                    .map_err(|error| crate::TransferError::from_io(error, crate::TransferProgress::AtLeast(0)))?;
                 Ok(written)
             })
         });

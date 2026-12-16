@@ -6,8 +6,9 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Result;
 use std::io::SeekFrom;
+
+use crate::SeekError;
 
 /// Minimal seek interface measured in stream items.
 ///
@@ -28,21 +29,20 @@ use std::io::SeekFrom;
 ///
 /// ```
 /// use std::io::{
-///     Result,
 ///     Seek,
 ///     SeekFrom,
 /// };
 ///
-/// use qubit_io::Seekable;
+/// use qubit_io::{SeekError, Seekable};
 ///
-/// fn seek_items<T>(stream: &mut T, position: SeekFrom) -> Result<u64>
+/// fn seek_items<T>(stream: &mut T, position: SeekFrom) -> Result<u64, SeekError>
 /// where
 ///     T: Seekable + Seek,
 /// {
 ///     <T as Seekable>::seek_to(stream, position)
 /// }
 ///
-/// fn seek_bytes<T>(stream: &mut T, position: SeekFrom) -> Result<u64>
+/// fn seek_bytes<T>(stream: &mut T, position: SeekFrom) -> std::io::Result<u64>
 /// where
 ///     T: Seekable + Seek,
 /// {
@@ -80,14 +80,14 @@ use std::io::SeekFrom;
 /// struct LegacyStream;
 ///
 /// impl Seek for LegacyStream {
-///     fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+///     fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
 ///         Ok(0)
 ///     }
 /// }
 ///
 /// impl Seekable for LegacyStream {
 ///     type Unit = char;
-///     fn seek_to(&mut self, _pos: SeekFrom) -> Result<u64> {
+///     fn seek_to(&mut self, _pos: SeekFrom) -> Result<u64, qubit_io::SeekError> {
 ///         Ok(0)
 ///     }
 /// }
@@ -119,6 +119,11 @@ pub trait Seekable {
     ///
     /// # Errors
     ///
-    /// Returns the seek error reported by the implementation.
-    fn seek_to(&mut self, position: SeekFrom) -> Result<u64>;
+    /// Returns a [`SeekError`] identifying whether draining pending output, the
+    /// primary seek, or the branch seek failed. It retains the structured
+    /// transfer cause for a drain failure and the original I/O cause for a
+    /// primary or branch failure. [`SeekError::primary_position`] and
+    /// [`SeekError::branch_position`] report positions confirmed after the
+    /// failure; `None` means that position could not be confirmed.
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError>;
 }

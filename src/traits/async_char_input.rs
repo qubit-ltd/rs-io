@@ -25,7 +25,6 @@ use crate::AsyncInput;
 ///
 /// `CharSlice` is always ready, so it does not need to register a waker:
 /// ```
-/// use std::io;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -33,6 +32,7 @@ use crate::AsyncInput;
 ///
 /// use qubit_io::AsyncCharInput;
 /// use qubit_io::AsyncInput;
+/// use qubit_io::TransferResult;
 ///
 /// struct CharSlice<'a> {
 ///     items: &'a [char],
@@ -48,7 +48,7 @@ use crate::AsyncInput;
 ///         output: &mut [char],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let read = count.min(this.items.len() - this.position);
 ///         output[index..index + read]
@@ -62,7 +62,7 @@ use crate::AsyncInput;
 ///     stream: Pin<&mut S>,
 ///     cx: &mut Context<'_>,
 ///     output: &mut [char],
-/// ) -> Poll<io::Result<usize>> {
+/// ) -> Poll<TransferResult<usize>> {
 ///     stream.poll_read(cx, output)
 /// }
 ///

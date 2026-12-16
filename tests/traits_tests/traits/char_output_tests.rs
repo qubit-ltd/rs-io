@@ -6,8 +6,6 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
-
 use qubit_io::CharOutput;
 use qubit_io::Output;
 
@@ -24,12 +22,12 @@ impl<'a, T> ItemOutput<'a, T> {
 impl<T: Copy> Output for ItemOutput<'_, T> {
     type Item = T;
 
-    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[T], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
         self.items.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }

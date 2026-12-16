@@ -9,26 +9,24 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::io;
-use std::io::Seek;
 use std::io::SeekFrom;
-use std::io::Write;
 use std::rc::Rc;
 
 use qubit_io::BoxOutput;
 use qubit_io::Output;
 use qubit_io::OutputRef;
+use qubit_io::Seekable;
 use qubit_io::SeekableByteOutput;
-use qubit_io::StdWrite;
 
 struct VectorCharOutput(Rc<RefCell<Vec<char>>>);
 
 // Rejects scalar writes so the test verifies vectored-write forwarding.
 impl Output for VectorCharOutput {
     type Item = char;
-    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar write called")
     }
-    fn write_vectored(&mut self, buffers: &[&[char]]) -> io::Result<usize> {
+    fn write_vectored(&mut self, buffers: &[&[char]]) -> qubit_io::TransferResult<usize> {
         let mut total = 0;
         for buffer in buffers {
             self.0.borrow_mut().extend_from_slice(buffer);
@@ -36,7 +34,7 @@ impl Output for VectorCharOutput {
         }
         Ok(total)
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -58,16 +56,19 @@ struct EmptyErrorOutput(Rc<Cell<usize>>);
 impl Output for EmptyErrorOutput {
     type Item = char;
 
-    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar write called")
     }
 
-    fn write_vectored(&mut self, _: &[&[char]]) -> io::Result<usize> {
+    fn write_vectored(&mut self, _: &[&[char]]) -> qubit_io::TransferResult<usize> {
         self.0.set(self.0.get() + 1);
-        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        Err(qubit_io::TransferError::from_io(
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            qubit_io::TransferProgress::Exact(0),
+        ))
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -98,12 +99,17 @@ impl Output for CharOutput {
         true
     }
 
-    unsafe fn write_unchecked(&mut self, input: &[char], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(
+        &mut self,
+        input: &[char],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         self.items.borrow_mut().extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         self.flushed.set(true);
         Ok(())
     }
@@ -160,10 +166,9 @@ fn test_box_output_forwards_trait_object_output() {
 }
 
 #[test]
-fn test_box_output_seekable_trait_object_and_std_write_seek() {
+fn test_box_output_seekable_trait_object_and_qubit_seek() {
     let inner: Box<dyn SeekableByteOutput> = Box::new(std::io::Cursor::new(Vec::new()));
-    let output = BoxOutput::new(inner);
-    let mut writer = StdWrite::new(output);
-    assert_eq!(2, writer.seek(SeekFrom::Start(2)).unwrap());
-    writer.write_all(b"x").unwrap();
+    let mut output = BoxOutput::new(inner);
+    assert_eq!(2, output.seek_to(SeekFrom::Start(2)).unwrap());
+    assert_eq!(1, output.write(b"x").unwrap());
 }

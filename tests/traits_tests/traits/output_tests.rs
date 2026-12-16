@@ -36,20 +36,23 @@ impl ScriptedOutput {
 impl Output for ScriptedOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
         match self.steps.pop_front().unwrap_or(WriteStep::Accept(count)) {
             WriteStep::Accept(max_count) => {
                 let written = count.min(max_count);
                 self.values.extend_from_slice(&input[index..index + written]);
                 Ok(written)
             }
-            WriteStep::Interrupted => Err(Error::new(ErrorKind::Interrupted, "interrupted")),
-            WriteStep::Error(kind, message) => Err(Error::new(kind, message)),
+            WriteStep::Interrupted => Err(super::support_tests::transfer_error(Error::new(
+                ErrorKind::Interrupted,
+                "interrupted",
+            ))),
+            WriteStep::Error(kind, message) => Err(super::support_tests::transfer_error(Error::new(kind, message))),
             WriteStep::Zero => Ok(0),
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -59,11 +62,16 @@ struct OverreportingOutput;
 impl Output for OverreportingOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, _input: &[u16], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(
+        &mut self,
+        _input: &[u16],
+        _index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         Ok(count + 1)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -96,6 +104,8 @@ fn test_output_write_propagates_implementation_error() {
         .expect_err("default write should propagate implementation errors");
 
     assert_eq!(ErrorKind::BrokenPipe, error.kind());
+    assert_eq!("write failed", error.raw_io_error().unwrap().to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
 }
 
 #[test]
@@ -150,6 +160,7 @@ fn test_output_write_fully_returns_write_zero() {
     };
 
     assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
 }
 
 #[test]
@@ -164,7 +175,8 @@ fn test_output_write_fully_returns_non_interrupted_error() {
     };
 
     assert_eq!(ErrorKind::BrokenPipe, error.kind());
-    assert_eq!("write failed", error.to_string());
+    assert_eq!("write failed", error.raw_io_error().unwrap().to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
 }
 
 #[test]

@@ -7,7 +7,6 @@
 // =============================================================================
 
 use std::future::Future;
-use std::io;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -18,7 +17,7 @@ use digest::Output;
 use crate::AsyncByteInput;
 use crate::DEFAULT_COPY_BUFFER_SIZE;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
-use crate::traits::normalize_async_error;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Future that reads the remaining bytes of an input and returns their digest.
@@ -29,7 +28,7 @@ use crate::traits::validate_read_count;
 ///
 /// ```
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::{Context, Poll, Waker};
 ///
@@ -44,7 +43,7 @@ use crate::traits::validate_read_count;
 ///     unsafe fn poll_read_unchecked(
 ///         mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8],
 ///         index: usize, count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let read = (self.bytes.len() - self.position).min(count);
 ///         output[index..index + read]
 ///             .copy_from_slice(&self.bytes[self.position..self.position + read]);
@@ -91,6 +90,8 @@ where
     hasher: Option<D>,
     /// Reused bulk-read storage, independent of input length.
     buffer: [u8; DEFAULT_COPY_BUFFER_SIZE],
+    /// Number of bytes confirmed and incorporated into the digest.
+    bytes_read: usize,
 }
 
 // No field is structurally pinned: the input itself stays behind Pin<&mut I>,
@@ -123,6 +124,7 @@ where
             input,
             hasher: Some(D::new()),
             buffer: [0; DEFAULT_COPY_BUFFER_SIZE],
+            bytes_read: 0,
         }
     }
 }
@@ -133,7 +135,7 @@ where
     D: Digest,
 {
     /// Full digest of bytes read from the initial position to EOF.
-    type Output = io::Result<Output<D>>;
+    type Output = crate::TransferResult<Output<D>>;
 
     /// Polls bulk reads, retaining digest state across pending operations.
     ///
@@ -147,10 +149,11 @@ where
     /// # Errors
     ///
     /// Returns the input's read error, normalizing `WouldBlock` and
-    /// `Interrupted` to [`io::ErrorKind::InvalidData`] while retaining the
-    /// original error in the cause chain, or [`io::ErrorKind::InvalidData`] if
-    /// the input reports more bytes than requested. Errors do not rewind
-    /// consumed bytes or return a partial digest.
+    /// `Interrupted` to [`std::io::ErrorKind::InvalidData`] while retaining the
+    /// original error in the cause chain, or
+    /// [`std::io::ErrorKind::InvalidData`] if the input reports more bytes than
+    /// requested. Errors do not rewind consumed bytes or return a partial
+    /// digest.
     ///
     /// # Panics
     ///
@@ -167,16 +170,21 @@ where
                 Poll::Ready(Ok(read)) => {
                     if let Err(error) = validate_read_count(read, this.buffer.len()) {
                         this.hasher = None;
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(crate::TransferError::from_io(
+                            error,
+                            crate::TransferProgress::AtLeast(this.bytes_read),
+                        )));
                     }
                     this.hasher
                         .as_mut()
                         .expect("digest state is present until completion")
                         .update(&this.buffer[..read]);
+                    this.bytes_read += read;
                 }
                 Poll::Ready(Err(error)) => {
                     this.hasher = None;
-                    return Poll::Ready(Err(normalize_async_error(error)));
+                    return Poll::Ready(Err(normalize_async_transfer_error(error)
+                        .with_accumulated_progress(this.bytes_read, this.buffer.len())));
                 }
                 Poll::Pending => return Poll::Pending,
             }

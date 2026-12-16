@@ -9,19 +9,78 @@
 use std::collections::TryReserveError;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 use std::io::SeekFrom;
 use std::mem::ManuallyDrop;
 use std::ptr;
+use std::sync::Arc;
 
 use crate::Buffer;
 use crate::Output;
+use crate::SeekError;
 use crate::Seekable;
 use crate::SeekableOutput;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult as Result;
 use crate::buffered::BufferedOutputRecovery;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
 use crate::buffered::EnsuredBufferedOutput;
 use crate::traits::validate_write_count;
+
+/// Returns the primary accepted prefix and whether every reported stream count
+/// fits the request.
+///
+/// # Parameters
+///
+/// - `error`: The structured failure returned by the wrapped output.
+/// - `requested`: The number of items offered in the failed write operation.
+///
+/// # Returns
+///
+/// The primary confirmed prefix and whether all reported route counts are
+/// within the request.
+fn progress_within_request(error: &TransferError, requested: usize) -> (usize, bool) {
+    let (primary, primary_valid) = match error.progress() {
+        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => (count, count <= requested),
+    };
+    let mirrored_valid = error.mirrored_progress().is_none_or(|progress| match progress {
+        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count <= requested,
+    });
+    (primary, primary_valid && mirrored_valid)
+}
+
+/// Checks whether all stream effects represented by an error are precisely
+/// known.
+///
+/// # Parameters
+///
+/// - `error`: The structured failure to inspect, including nested causes.
+///
+/// # Returns
+///
+/// `true` when every reported transfer effect is exact.
+fn is_fully_determinate(error: &TransferError) -> bool {
+    match error {
+        TransferError::Io { progress, .. } | TransferError::Flush { progress, .. } => {
+            matches!(progress, TransferProgress::Exact(_))
+        }
+        TransferError::Drain { cause, progress } => {
+            matches!(progress, TransferProgress::Exact(_)) && is_fully_determinate(cause)
+        }
+        TransferError::Mirror {
+            primary,
+            branch,
+            progress,
+            mirrored,
+        } => {
+            matches!(progress, TransferProgress::Exact(_))
+                && matches!(mirrored, TransferProgress::Exact(_))
+                && primary.as_deref().is_none_or(is_fully_determinate)
+                && branch.as_deref().is_none_or(is_fully_determinate)
+        }
+        TransferError::RecoveryRequired { .. } => false,
+    }
+}
 
 /// Buffered item output over a wrapped output sink.
 ///
@@ -61,7 +120,7 @@ use crate::traits::validate_write_count;
 /// let (inner, recovery) = output.into_parts();
 /// assert!(matches!(recovery, qubit_io::BufferedOutputRecovery::Pending(buffer) if buffer.is_empty()));
 /// assert_eq!(inner.into_inner(), vec![1, 2, 3]);
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), qubit_io::TransferError>(())
 /// ```
 #[must_use]
 #[derive(Debug)]
@@ -76,6 +135,8 @@ where
     buffer: Buffer<O::Item>,
     /// Whether an inner I/O operation is active or recovery is indeterminate.
     recovery_indeterminate: bool,
+    /// Failure that explains why the retained window needs reconciliation.
+    recovery_cause: Option<Arc<TransferError>>,
 }
 
 impl<O> BufferedOutput<O>
@@ -126,6 +187,7 @@ where
             inner,
             buffer: Buffer::with_capacity(capacity),
             recovery_indeterminate: false,
+            recovery_cause: None,
         }
     }
 
@@ -156,6 +218,7 @@ where
             inner,
             buffer: Buffer::try_with_capacity(capacity)?,
             recovery_indeterminate: false,
+            recovery_cause: None,
         })
     }
 
@@ -330,12 +393,14 @@ where
     #[must_use = "the returned inner output and pending buffer must be handled"]
     pub fn into_parts(self) -> (O, BufferedOutputRecovery<O::Item>) {
         let this = ManuallyDrop::new(self);
-        // SAFETY: `this` will not be dropped, so reading both fields moves them
-        // out exactly once. Read the Copy flag before moving either field.
+        // SAFETY: `this` will not be dropped, so reading the fields moves them
+        // out exactly once. Read the recovery flag before moving either field.
         unsafe {
             let recovery_indeterminate = this.recovery_indeterminate;
+            let recovery_cause = ptr::read(&this.recovery_cause);
             let inner = ptr::read(&this.inner);
             let buffer = ptr::read(&this.buffer);
+            drop(recovery_cause);
             let recovery = if recovery_indeterminate {
                 BufferedOutputRecovery::Indeterminate(buffer)
             } else {
@@ -423,9 +488,12 @@ where
     pub fn ensure_spare_capacity(&mut self, count: usize) -> Result<()> {
         self.ensure_recovery_is_determinate()?;
         if count > self.buffer.capacity() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "requested spare capacity exceeds buffered output capacity",
+            return Err(TransferError::from_io(
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "requested spare capacity exceeds buffered output capacity",
+                ),
+                TransferProgress::Exact(0),
             ));
         }
         if self.spare_capacity() < count {
@@ -522,7 +590,8 @@ where
     pub fn write(&mut self, input: &[O::Item]) -> Result<usize> {
         // SAFETY: The full input slice is a valid source range.
         let written = unsafe { self.write_unchecked(input, 0, input.len()) }?;
-        validate_write_count(written, input.len())?;
+        validate_write_count(written, input.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(written)
     }
 
@@ -638,11 +707,13 @@ where
     #[inline]
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_recovery_is_determinate()?;
-        self.flush_buffer()?;
+        let delivered = self.flush_buffer()?;
         self.recovery_indeterminate = true;
         let result = Output::flush(&mut self.inner);
         self.recovery_indeterminate = false;
+        self.recovery_cause = None;
         result
+            .map_err(|error| TransferError::flush(Error::new(error.kind(), error), TransferProgress::Exact(delivered)))
     }
 
     /// Returns the logical output position without flushing pending items.
@@ -666,19 +737,24 @@ where
     ///
     /// If the underlying position query unwinds, recovery is indeterminate.
     #[inline]
-    pub fn stream_position(&mut self) -> Result<u64>
+    pub fn stream_position(&mut self) -> std::result::Result<u64, SeekError>
     where
         O: SeekableOutput,
     {
-        self.ensure_recovery_is_determinate()?;
+        self.ensure_recovery_is_determinate()
+            .map_err(|error| SeekError::drain(error, None, None))?;
         self.recovery_indeterminate = true;
         let result = Seekable::seek_to(&mut self.inner, SeekFrom::Current(0));
         self.recovery_indeterminate = false;
         let position = result?;
         position.checked_add(self.buffer.available() as u64).ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidData,
-                "buffered pending items overflow wrapped output position",
+            SeekError::primary(
+                Error::new(
+                    ErrorKind::InvalidData,
+                    "buffered pending items overflow wrapped output position",
+                ),
+                Some(position),
+                None,
             )
         })
     }
@@ -717,15 +793,17 @@ where
     ///
     /// If an underlying write or seek call unwinds, recovery is indeterminate.
     #[inline]
-    pub fn seek_to(&mut self, position: SeekFrom) -> Result<u64>
+    pub fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError>
     where
         O: SeekableOutput,
     {
-        self.ensure_recovery_is_determinate()?;
+        self.ensure_recovery_is_determinate()
+            .map_err(|error| SeekError::drain(error, None, None))?;
         match position {
             SeekFrom::Current(0) => self.stream_position(),
             other => {
-                self.flush_buffer()?;
+                self.flush_buffer()
+                    .map_err(|error| SeekError::drain(error, None, None))?;
                 self.recovery_indeterminate = true;
                 let result = Seekable::seek_to(&mut self.inner, other);
                 self.recovery_indeterminate = false;
@@ -738,9 +816,26 @@ where
     /// indeterminate.
     fn ensure_recovery_is_determinate(&self) -> Result<()> {
         if self.recovery_indeterminate {
-            return Err(Error::other("buffered output recovery is indeterminate"));
+            let cause = self.recovery_cause.clone().unwrap_or_else(|| {
+                Arc::new(TransferError::from_io(
+                    Error::other("an output operation did not return"),
+                    TransferProgress::AtLeast(0),
+                ))
+            });
+            return Err(TransferError::recovery_required(cause));
         }
         Ok(())
+    }
+
+    /// Records an uncertain output failure while preserving its first error.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: The first failure whose side effects are not fully known.
+    fn mark_recovery_indeterminate(&mut self, cause: &TransferError) {
+        let cause = Arc::new(clone_transfer_error(cause));
+        self.recovery_cause = Some(Arc::clone(&cause));
+        self.recovery_indeterminate = true;
     }
 
     /// Flushes buffered items to the wrapped writer.
@@ -769,7 +864,8 @@ where
     /// # Panics
     ///
     /// If an underlying write call unwinds, recovery is indeterminate.
-    fn flush_buffer(&mut self) -> Result<()> {
+    fn flush_buffer(&mut self) -> Result<usize> {
+        let mut drained = 0;
         while !self.buffer.is_empty() {
             let position = self.buffer.position();
             let available = self.buffer.available();
@@ -781,36 +877,52 @@ where
                 Ok(0) => {
                     self.recovery_indeterminate = false;
                     self.buffer.compact();
-                    return Err(Error::new(ErrorKind::WriteZero, "failed to write buffered data"));
+                    return Err(TransferError::from_io(
+                        Error::new(ErrorKind::WriteZero, "failed to write buffered data"),
+                        TransferProgress::Exact(drained),
+                    ));
                 }
                 Ok(written) => {
-                    validate_write_count(written, available)?;
+                    if let Err(error) = validate_write_count(written, available) {
+                        let cause = TransferError::from_io(error, TransferProgress::AtLeast(drained));
+                        self.mark_recovery_indeterminate(&cause);
+                        return Err(cause);
+                    }
                     self.recovery_indeterminate = false;
                     // SAFETY: The validated count is in `0..=available`.
                     unsafe {
                         self.buffer.consume(written);
                     }
+                    drained += written;
                 }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                Err(error) if error.is_retryable_interrupted() => {
                     self.recovery_indeterminate = false;
                 }
                 Err(error) => {
-                    let accepted = self.inner.write_error_progress(&error, available);
-                    if let Some(written) = accepted.filter(|written| *written <= available) {
+                    let delivered_before_error = drained;
+                    let (written, progress_is_valid) = progress_within_request(&error, available);
+                    if progress_is_valid && written != 0 {
                         // SAFETY: The implementation confirmed this accepted
                         // prefix and the count is within the offered range.
                         unsafe {
                             self.buffer.consume(written);
                         }
-                        self.recovery_indeterminate = false;
                     }
                     self.buffer.compact();
+                    let error = error.with_accumulated_progress(delivered_before_error, available);
+                    if !progress_is_valid || !is_fully_determinate(&error) {
+                        self.mark_recovery_indeterminate(&error);
+                        return Err(error);
+                    }
+                    self.recovery_indeterminate = false;
+                    self.recovery_cause = None;
                     return Err(error);
                 }
             }
         }
         self.buffer.clear();
-        Ok(())
+        self.recovery_cause = None;
+        Ok(drained)
     }
 
     /// Writes items into the internal buffer without checking spare capacity.
@@ -892,21 +1004,33 @@ where
     fn finish_inner_write(&mut self, result: Result<usize>, count: usize) -> Result<usize> {
         match result {
             Ok(written) => {
-                validate_write_count(written, count)?;
+                if let Err(error) = validate_write_count(written, count) {
+                    let cause = TransferError::from_io(error, TransferProgress::AtLeast(0));
+                    self.mark_recovery_indeterminate(&cause);
+                    return Err(cause);
+                }
                 self.recovery_indeterminate = false;
+                self.recovery_cause = None;
                 Ok(written)
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {
+            Err(error) if error.is_retryable_interrupted() => {
                 self.recovery_indeterminate = false;
                 Err(error)
             }
             Err(error) => {
-                if self
-                    .inner
-                    .write_error_progress(&error, count)
-                    .is_some_and(|written| written <= count)
-                {
+                let (_, progress_is_valid) = progress_within_request(&error, count);
+                if !progress_is_valid {
+                    let cause =
+                        TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(0));
+                    self.mark_recovery_indeterminate(&cause);
+                    return Err(cause);
+                }
+                if is_fully_determinate(&error) {
                     self.recovery_indeterminate = false;
+                    self.recovery_cause = None;
+                } else {
+                    self.mark_recovery_indeterminate(&error);
+                    return Err(error);
                 }
                 Err(error)
             }
@@ -943,11 +1067,14 @@ where
             // caller-validated source range.
             match unsafe { self.write_inner(input, input_index + written, remaining) } {
                 Ok(0) => {
-                    return Err(Error::new(ErrorKind::WriteZero, "failed to write whole buffer"));
+                    return Err(TransferError::from_io(
+                        Error::new(ErrorKind::WriteZero, "failed to write whole buffer"),
+                        TransferProgress::Exact(written),
+                    ));
                 }
                 Ok(count) => written += count,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                Err(error) if error.is_retryable_interrupted() => {}
+                Err(error) => return Err(error.with_accumulated_progress(written, remaining)),
             }
         }
         Ok(())
@@ -982,7 +1109,8 @@ where
     #[inline(never)]
     unsafe fn write_fully_cold(&mut self, input: &[O::Item], input_index: usize, count: usize) -> Result<()> {
         if count > self.spare_capacity() {
-            self.flush_buffer()?;
+            self.flush_buffer()
+                .map_err(|error| TransferError::drain(error, TransferProgress::Exact(0)))?;
         }
         if count >= self.buffer.capacity() {
             // SAFETY: The range covers the full source slice.
@@ -1030,7 +1158,8 @@ where
     #[inline(never)]
     unsafe fn write_cold(&mut self, input: &[O::Item], input_index: usize, count: usize) -> Result<usize> {
         if count > self.spare_capacity() {
-            self.flush_buffer()?;
+            self.flush_buffer()
+                .map_err(|error| TransferError::drain(error, TransferProgress::Exact(0)))?;
         }
         if count >= self.buffer.capacity() {
             // SAFETY: The range covers the full source slice.
@@ -1043,6 +1172,42 @@ where
             }
             Ok(count)
         }
+    }
+}
+
+/// Copies the structured error needed by a later recovery-required result.
+///
+/// # Parameters
+///
+/// - `error`: The transfer error to preserve for later recovery reports.
+///
+/// # Returns
+///
+/// A structured copy of the supplied error.
+fn clone_transfer_error(error: &TransferError) -> TransferError {
+    match error {
+        TransferError::Io { cause, progress } => {
+            TransferError::from_io(Error::new(cause.kind(), cause.to_string()), *progress)
+        }
+        TransferError::Drain { cause, progress } => TransferError::drain(clone_transfer_error(cause), *progress),
+        TransferError::Flush { cause, progress } => {
+            TransferError::flush(Error::new(cause.kind(), cause.to_string()), *progress)
+        }
+        TransferError::Mirror {
+            primary,
+            branch,
+            progress,
+            mirrored,
+        } => TransferError::Mirror {
+            primary: primary.as_deref().map(clone_transfer_error).map(Box::new),
+            branch: branch.as_deref().map(clone_transfer_error).map(Box::new),
+            progress: *progress,
+            mirrored: *mirrored,
+        },
+        TransferError::RecoveryRequired { cause, progress } => TransferError::RecoveryRequired {
+            cause: Arc::clone(cause),
+            progress: *progress,
+        },
     }
 }
 
@@ -1225,7 +1390,7 @@ where
     /// wrapped output, or [`ErrorKind::Other`] if an inner I/O operation
     /// has indeterminate recovery.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         BufferedOutput::seek_to(self, position)
     }
 }

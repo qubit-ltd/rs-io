@@ -18,7 +18,6 @@
 //! Output recording is used only for untimed validation, not measured writes.
 
 use std::hint::black_box;
-use std::io;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -35,6 +34,7 @@ use qubit_io::AsyncBufferedInput;
 use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferResult;
 
 const BUFFER_CAPACITY: usize = 8 * 1024;
 const DATA_LEN: usize = 256 * 1024;
@@ -141,7 +141,7 @@ impl AsyncInput for ScriptedInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let this = self.as_mut().get_mut();
         if this.poll_is_pending() {
             cx.waker().wake_by_ref();
@@ -170,7 +170,7 @@ impl AsyncOutput for RecordingOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write(cx, &input[index..index + count]);
         if let Poll::Ready(Ok(written)) = &result {
@@ -179,7 +179,7 @@ impl AsyncOutput for RecordingOutput {
         result
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 }
@@ -235,7 +235,7 @@ impl AsyncOutput for ScriptedOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let this = self.as_mut().get_mut();
         if this.poll_is_pending() {
             cx.waker().wake_by_ref();
@@ -248,7 +248,7 @@ impl AsyncOutput for ScriptedOutput {
     }
 
     /// Completes immediately unless this poll is scheduled to be pending.
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.as_mut().get_mut().poll_is_pending() {
             cx.waker().wake_by_ref();
             Poll::Pending
@@ -409,7 +409,14 @@ fn verify_output_case(fixture: &[u8], mode: ProgressMode, width: usize) {
     assert_eq!(fixture.len(), stats.bytes, "buffered output transfer length");
     assert_eq!(fixture.len(), sink.inner.written(), "buffered sink accepted length");
     assert_eq!(fixture, sink.bytes.as_slice(), "buffered output contents");
-    assert_eq!(0, pending.available(), "successful flush must drain the output buffer");
+    match pending {
+        qubit_io::BufferedOutputRecovery::Pending(buffer) => {
+            assert_eq!(0, buffer.available(), "successful flush must drain the output buffer");
+        }
+        qubit_io::BufferedOutputRecovery::Indeterminate(_) => {
+            panic!("successful flush cannot leave indeterminate recovery")
+        }
+    }
 
     let mut sink = RecordingOutput {
         inner: ScriptedOutput::new(mode),
@@ -505,7 +512,10 @@ fn benchmark_async_output(criterion: &mut Criterion) {
                             stats.pending_polls,
                             inner.poll_count(),
                             inner.written(),
-                            pending.available(),
+                            match pending {
+                                qubit_io::BufferedOutputRecovery::Pending(buffer) => buffer.available(),
+                                qubit_io::BufferedOutputRecovery::Indeterminate(_) => usize::MAX,
+                            },
                         ));
                     },
                     BatchSize::SmallInput,

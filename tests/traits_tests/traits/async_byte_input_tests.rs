@@ -7,7 +7,6 @@
 // =============================================================================
 
 use std::collections::VecDeque;
-use std::io;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::task::Context;
@@ -37,7 +36,12 @@ impl<T: Copy> ItemInput<T> {
 impl<T: Copy> Input for ItemInput<T> {
     type Item = T;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [T],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         let read = count.min(self.items.len());
         for target in &mut output[index..index + read] {
             *target = self.items.pop_front().expect("read count must fit the input");
@@ -55,7 +59,7 @@ impl<T: Copy> AsyncInput for ItemInput<T> {
         output: &mut [T],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         // SAFETY: No field is structurally pinned or moved out of this value.
         let this = unsafe { self.get_unchecked_mut() };
         if count == 0 {
@@ -75,7 +79,7 @@ fn read<I: AsyncByteInput + ?Sized>(
     input: Pin<&mut I>,
     cx: &mut Context<'_>,
     output: &mut [u8],
-) -> Poll<io::Result<usize>> {
+) -> Poll<qubit_io::TransferResult<usize>> {
     input.poll_read(cx, output)
 }
 

@@ -25,6 +25,9 @@ use digest::Update;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 use sha2::Sha256;
 
 #[derive(Default)]
@@ -88,7 +91,7 @@ impl AsyncInput for PinnedStream {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         match state.steps.pop_front().unwrap_or(Step::Transfer(count)) {
             Step::Transfer(maximum) => {
@@ -101,7 +104,10 @@ impl AsyncInput for PinnedStream {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Step::Error(kind) => Poll::Ready(Err(io::Error::new(kind, "scripted read failure"))),
+            Step::Error(kind) => Poll::Ready(Err(TransferError::from_io(
+                io::Error::new(kind, "scripted read failure"),
+                TransferProgress::Exact(0),
+            ))),
             Step::InvalidCount => Poll::Ready(Ok(count + 1)),
         }
     }
@@ -120,7 +126,7 @@ impl AsyncOutput for PinnedStream {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         match state.steps.pop_front().unwrap_or(Step::Transfer(count)) {
             Step::Transfer(maximum) => {
@@ -132,12 +138,15 @@ impl AsyncOutput for PinnedStream {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Step::Error(kind) => Poll::Ready(Err(io::Error::new(kind, "scripted write failure"))),
+            Step::Error(kind) => Poll::Ready(Err(TransferError::from_io(
+                io::Error::new(kind, "scripted write failure"),
+                TransferProgress::Exact(0),
+            ))),
             Step::InvalidCount => Poll::Ready(Ok(count + 1)),
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         state.flush_calls += 1;
         poll_control(state.flush_steps.pop_front(), cx)
@@ -145,32 +154,35 @@ impl AsyncOutput for PinnedStream {
 }
 
 impl AsyncClose for PinnedStream {
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         state.close_calls += 1;
         poll_control(state.close_steps.pop_front(), cx)
     }
 }
 
-fn poll_control(step: Option<Step>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+fn poll_control(step: Option<Step>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
     match step {
         Some(Step::Pending) => {
             cx.waker().wake_by_ref();
             Poll::Pending
         }
-        Some(Step::Error(kind)) => Poll::Ready(Err(io::Error::new(kind, "scripted control failure"))),
+        Some(Step::Error(kind)) => Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(kind, "scripted control failure"),
+            TransferProgress::Exact(0),
+        ))),
         _ => Poll::Ready(Ok(())),
     }
 }
 
-pub(crate) fn ready<T>(result: Poll<io::Result<T>>) -> T {
+pub(crate) fn ready<T>(result: Poll<TransferResult<T>>) -> T {
     match result {
         Poll::Ready(result) => result.expect("successful ready result"),
         Poll::Pending => panic!("expected a ready result"),
     }
 }
 
-pub(crate) fn error_kind<T>(result: Poll<io::Result<T>>) -> ErrorKind {
+pub(crate) fn error_kind<T>(result: Poll<TransferResult<T>>) -> ErrorKind {
     match result {
         Poll::Ready(Err(error)) => error.kind(),
         _ => panic!("expected a ready error"),

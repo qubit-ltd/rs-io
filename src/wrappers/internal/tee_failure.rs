@@ -1,5 +1,5 @@
 // =============================================================================
-//    Copyright (c) 2026 Haixing Hu.
+//    Copyright (c) 2025 - 2026 Haixing Hu.
 //
 //    SPDX-License-Identifier: Apache-2.0
 //
@@ -9,115 +9,166 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::wrappers::internal::shared_tee_error::SharedTeeError;
+use crate::Output;
+use crate::SeekError;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::traits::validate_write_count;
+use crate::wrappers::internal::shared_tee_error::shared_seek_error;
+use crate::wrappers::internal::shared_tee_error::shared_transfer_error;
 
-/// Stores the first branch failure shared by tee wrapper operations.
-#[derive(Debug)]
-pub(crate) struct TeeFailure {
-    /// The first branch error, retained behind `Arc` so it can be reported
-    /// repeatedly without discarding the original error or its source chain.
-    error: Option<Arc<io::Error>>,
+/// Writes the already-confirmed primary prefix without retrying `Interrupted`.
+///
+/// # Parameters
+///
+/// - `branch`: Output that receives the bytes already accepted by the primary.
+/// - `input`: Confirmed primary prefix to mirror.
+///
+/// # Type Parameters
+///
+/// - `O`: Output used by the mirrored route.
+pub(crate) fn mirror_write<O: Output>(branch: &mut O, input: &[O::Item]) -> Result<usize, TransferError> {
+    let mut confirmed = 0;
+    while confirmed < input.len() {
+        match branch.write(&input[confirmed..]) {
+            Ok(0) => {
+                return Err(TransferError::from_io(
+                    io::Error::from(io::ErrorKind::WriteZero),
+                    TransferProgress::Exact(confirmed),
+                ));
+            }
+            Ok(written) => {
+                validate_write_count(written, input.len() - confirmed)
+                    .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(confirmed)))?;
+                confirmed += written;
+            }
+            Err(error) => {
+                return Err(error.with_accumulated_progress(confirmed, input.len() - confirmed));
+            }
+        }
+    }
+    Ok(confirmed)
 }
 
+/// Stores the first unresolved tee failure as a structured transfer error.
+#[derive(Debug, Default)]
+pub(crate) struct TeeFailure {
+    /// First unresolved mirror or seek failure.
+    error: Option<Arc<TransferError>>,
+}
+
+/// Operations for retaining and reporting unresolved tee failures.
 impl TeeFailure {
-    /// Creates a failure state with no recorded branch error.
-    ///
-    /// # Returns
-    ///
-    /// A failure state that has not recorded a branch error.
+    /// Creates a state that has not recorded a failure.
     #[must_use]
     #[inline]
     pub(crate) const fn new() -> Self {
         Self { error: None }
     }
 
-    /// Borrows the original recorded branch error, if any.
-    ///
-    /// # Returns
-    ///
-    /// The original branch error when one has been recorded, or `None`
-    /// otherwise.
-    #[inline]
-    pub(crate) fn error(&self) -> Option<&io::Error> {
-        self.error.as_deref()
-    }
-
-    /// Returns the recorded error, if any, recovering the original when unique.
-    ///
-    /// If the `Arc` is uniquely owned, this returns the original error and its
-    /// original kind. Otherwise, it returns a shared representation that keeps
-    /// the original in its source chain; an `Interrupted` kind is normalized to
-    /// `Other` to prevent retrying the already-latched failure. This does not
-    /// roll back progress already made on the primary path.
-    ///
-    /// # Returns
-    ///
-    /// The original error when uniquely owned, a shared report otherwise, or
-    /// `None` if no error was recorded.
-    pub(crate) fn into_error(self) -> Option<io::Error> {
-        self.error
-            .map(|error| Arc::try_unwrap(error).unwrap_or_else(Self::shared_error))
-    }
-
-    /// Records `error` only if no branch error has been recorded yet.
-    ///
-    /// Later failures do not replace or clear the first error. Recording a
-    /// branch failure also does not roll back progress already made on the
-    /// primary path; recovery or compensation is the caller's responsibility.
+    /// Reports a previously latched failure with zero progress.
     ///
     /// # Parameters
     ///
-    /// * `error` - The branch error to retain if this state has no prior error.
-    pub(crate) fn record(&mut self, error: io::Error) {
-        if self.error.is_none() {
-            self.error = Some(Arc::new(error));
-        }
-    }
-
-    /// Returns an error representing the recorded branch failure, if present.
-    ///
-    /// The shared error retains the original error in its source chain. An
-    /// original `Interrupted` error is presented as `Other` so aggregate
-    /// operations do not retry a branch failure that has already been latched.
-    /// This does not roll back progress already made on the primary path.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` when no branch error was recorded, or an error representing
-    /// the recorded failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns the recorded branch failure, preserving the original as its
-    /// source and normalizing `Interrupted` to `Other`.
-    pub(crate) fn check(&self) -> io::Result<()> {
+    /// This method has no parameters.
+    #[inline]
+    pub(crate) fn check(&self) -> Result<(), TransferError> {
         match &self.error {
-            Some(error) => Err(Self::shared_error(Arc::clone(error))),
+            Some(error) => Err(TransferError::recovery_required(Arc::clone(error))),
             None => Ok(()),
         }
     }
 
-    /// Builds a reportable error that retains the original error as its cause.
-    ///
-    /// `Interrupted` is normalized to `Other` so an aggregate operation does
-    /// not retry a branch failure that has already been latched. The primary
-    /// path's progress is not rolled back. OS-specific codes on shared reports
-    /// are available through the source chain rather than the outer error.
+    /// Returns whether a previous operation left the routes unreconciled.
     ///
     /// # Parameters
     ///
-    /// * `error` - The original branch error to retain as the source.
+    /// This method has no parameters.
+    #[inline]
+    pub(crate) fn is_latched(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// Builds a recovery rejection for the retained original failure.
     ///
-    /// # Returns
+    /// # Parameters
     ///
-    /// A reportable I/O error with the original error preserved in its source
-    /// chain.
-    fn shared_error(error: Arc<io::Error>) -> io::Error {
-        let kind = if error.kind() == io::ErrorKind::Interrupted {
-            io::ErrorKind::Other
-        } else {
-            error.kind()
+    /// This method has no parameters.
+    #[inline]
+    pub(crate) fn recovery_error(&self) -> Option<TransferError> {
+        self.error
+            .as_ref()
+            .map(|cause| TransferError::recovery_required(Arc::clone(cause)))
+    }
+
+    /// Creates the first Mirror error and retains its structured cause.
+    ///
+    /// The returned error and the stored error each contain route-specific
+    /// reporting nodes. Their source chains point to the same original route
+    /// errors, so neither cause has to be cloned or flattened into a string.
+    ///
+    /// # Parameters
+    ///
+    /// - `primary`: Failure from the primary route, if it failed.
+    /// - `branch`: Failure from the mirrored route, if it failed.
+    /// - `progress`: Confirmed prefix transferred by the primary route.
+    /// - `mirrored`: Confirmed prefix transferred by the mirrored route.
+    pub(crate) fn mirror(
+        &mut self,
+        primary: Option<TransferError>,
+        branch: Option<TransferError>,
+        progress: TransferProgress,
+        mirrored: TransferProgress,
+    ) -> TransferError {
+        let primary = primary.map(Arc::new);
+        let branch = branch.map(Arc::new);
+        let make = || {
+            TransferError::mirror(
+                primary.as_ref().map(|cause| shared_transfer_error(Arc::clone(cause))),
+                branch.as_ref().map(|cause| shared_transfer_error(Arc::clone(cause))),
+                progress,
+                mirrored,
+            )
+            .expect("a mirror failure must have at least one cause")
         };
-        io::Error::new(kind, SharedTeeError::new(error))
+        let first = make();
+        self.error = Some(Arc::new(make()));
+        first
+    }
+
+    /// Latches a seek failure without losing its known-position diagnostics.
+    ///
+    /// # Parameters
+    ///
+    /// - `error`: Seek failure and position state to retain.
+    pub(crate) fn record_seek(&mut self, error: SeekError) -> SeekError {
+        if self.error.is_none() {
+            let kind = error.kind();
+            let error = Arc::new(error);
+            self.error = Some(Arc::new(TransferError::from_io(
+                io::Error::new(kind, shared_seek_error(Arc::clone(&error))),
+                TransferProgress::Exact(0),
+            )));
+            return shared_seek_error(error);
+        }
+        error
+    }
+
+    /// Clears the state after an explicit successful reconciliation.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.error = None;
+    }
+
+    /// Returns the unresolved cause for ownership decomposition.
+    ///
+    /// # Parameters
+    ///
+    /// This method has no parameters.
+    pub(crate) fn into_error(self) -> Option<TransferError> {
+        self.error.map(|cause| match Arc::try_unwrap(cause) {
+            Ok(cause) => cause,
+            Err(cause) => shared_transfer_error(cause),
+        })
     }
 }

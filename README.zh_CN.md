@@ -55,9 +55,9 @@ qubit-io = "0.21"
 计数以及检查边界的读写方法由 Qubit IO 提供：
 
 ```rust
-use std::io;
 use qubit_io::{
     BufferedInput, CountingInput, CountingOutput, Input, LimitInput, Output,
+    TransferResult,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -84,7 +84,7 @@ impl<T: Clone> Input for RecordInput<T> {
     // 安全约束：调用方必须保证目标切片范围有效。
     unsafe fn read_unchecked(
         &mut self, output: &mut [T], index: usize, count: usize,
-    ) -> io::Result<usize> {
+    ) -> TransferResult<usize> {
         let n = count.min(self.records.len() - self.position);
         output[index..index + n]
             .clone_from_slice(&self.records[self.position..self.position + n]);
@@ -101,17 +101,17 @@ impl<T: Clone> Output for RecordOutput<T> {
     // 安全约束：调用方必须保证源切片范围有效。
     unsafe fn write_unchecked(
         &mut self, input: &[T], index: usize, count: usize,
-    ) -> io::Result<usize> {
+    ) -> TransferResult<usize> {
         self.0.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
 
-fn map_sales<I, O>(input: &mut I, output: &mut O) -> io::Result<()>
+fn map_sales<I, O>(input: &mut I, output: &mut O) -> TransferResult<()>
 where
     I: Input<Item = Sale>,
     O: Output<Item = Revenue>,
@@ -127,7 +127,7 @@ where
     Ok(())
 }
 
-fn main() -> io::Result<()> {
+fn main() -> TransferResult<()> {
     let source = RecordInput {
         records: vec![
             Sale { category: 7, cents: 300 },
@@ -167,8 +167,8 @@ API 只处理字节时，可以用 `ByteInput`、`ByteOutput` 分别简写
 `Input<Item = u8>`、`Output<Item = u8>` 约束，读写方法仍由原来的接口提供：
 
 ```rust
-use std::io::{self, Cursor};
-use qubit_io::{ByteInput, ByteOutput};
+use std::io::Cursor;
+use qubit_io::{ByteInput, ByteOutput, TransferResult};
 
 fn input() -> impl ByteInput {
     Cursor::new(b"QBIT")
@@ -176,13 +176,13 @@ fn input() -> impl ByteInput {
 
 fn copy_magic<I: ByteInput + ?Sized, O: ByteOutput + ?Sized>(
     input: &mut I, output: &mut O,
-) -> io::Result<()> {
+) -> TransferResult<()> {
     let mut magic = [0; 4];
     input.read_exactly(&mut magic)?;
     output.write_fully(&magic)
 }
 
-fn main() -> io::Result<()> {
+fn main() -> TransferResult<()> {
     let mut bytes = Vec::new();
     copy_magic(&mut input(), &mut bytes)?;
     assert_eq!(bytes, b"QBIT");
@@ -219,28 +219,27 @@ fn main() -> io::Result<()> {
 反过来，`StdRead` 和 `StdWrite` 可以将 Qubit 字节流交给使用标准库接口的代码：
 
 ```rust
-use std::io::{self, Cursor, Read};
-use qubit_io::{CountingInput, Input, Output, StdRead};
+use std::io::{Cursor, Read};
+use qubit_io::{Input, Output, StdRead, TransferResult};
 
-fn read_magic<I: Input<Item = u8>>(input: &mut I) -> io::Result<[u8; 4]> {
+fn read_magic<I: Input<Item = u8>>(input: &mut I) -> TransferResult<[u8; 4]> {
     let mut magic = [0; 4];
     input.read_exactly(&mut magic)?;
     Ok(magic)
 }
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
     bytes.write_fully(b"QBITpayload")?;
-    let mut input = CountingInput::new(Cursor::new(bytes));
+    let mut input = Cursor::new(bytes);
     assert_eq!(read_magic(&mut input)?, *b"QBIT");
-    assert_eq!(input.bytes_read(), 4);
 
     // 将剩余的 Qubit 输入交给使用 std::io::Read 的代码。
     let mut reader = StdRead::new(input);
     let mut rest = String::new();
     reader.read_to_string(&mut rest)?;
     assert_eq!(rest, "payload");
-    assert_eq!(reader.get_ref().bytes_read(), 11);
+    assert_eq!(reader.get_ref().position(), 11);
     Ok(())
 }
 ```
@@ -263,10 +262,10 @@ fn main() -> io::Result<()> {
 | 内容摘要 | `DigestInput`、`DigestOutput` | `AsyncDigestInput`、`AsyncDigestOutput` | `u8`；启用 `digest`，调用方提供算法 |
 | 分流 | `TeeInput`、`TeeOutput`、`SyncSeekTeeInput` | — | 泛型元素；同步定位要求源流和分支流均可定位 |
 
-tee 会保留主路已经报告的进度。`Ok(n)` 只表示主路传输了 n 个元素，不能证明分支也完整接收。
-有限输入处理结束后检查 `branch_error()`；输出则检查 `flush()`。三个类型的
-`into_parts()` 现在都返回 `(primary, branch, error)`。分支失败不会回滚主路，不能盲目重放
-已经推进的前缀。恢复边界见[用户指南](doc/user_guide.zh_CN.md#8-镜像输入与输出)。
+tee 会在发生镜像故障的当前操作中直接返回错误，并分别记录主路和分支进度。分支失败不会回滚主路，
+因此应检查错误和两路状态再恢复，不能盲目重放主路已接收的前缀。三个类型的
+`into_parts()` 都返回 `(primary, branch, error)`，包括可能锁存的故障。恢复边界见
+[用户指南](doc/user_guide.zh_CN.md#8-镜像输入与输出)。
 
 包装顺序决定观察到的数据范围。计数器放在输入缓冲外侧时，统计算法实际消费的元素；
 放在缓冲内侧时，还会计入预取的元素。限量包装器约束自身暴露或接收的元素数量，
@@ -297,11 +296,11 @@ sha2 = "0.11"
 # #[cfg(feature = "digest")]
 # mod doc_example {
 # #![cfg(feature = "digest")]
-use std::io::{self, Cursor};
-use qubit_io::DigestInput;
+use std::io::Cursor;
+use qubit_io::{DigestInput, TransferResult};
 use sha2::{Digest, Sha256};
 
-fn main() -> io::Result<()> {
+fn main() -> TransferResult<()> {
     let mut input = Cursor::new(b"hello world");
     let fingerprint = DigestInput::<_, Sha256>::digest_all(&mut input)?;
     assert_eq!(fingerprint, Sha256::digest(b"hello world"));
@@ -348,10 +347,9 @@ tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 # #[cfg(feature = "tokio")]
 # mod doc_example {
 # #![cfg(feature = "tokio")]
-use std::io;
-use qubit_io::{AsyncCountingInput, AsyncInput, TokioInput};
+use qubit_io::{AsyncCountingInput, AsyncInput, TokioInput, TransferResult};
 
-async fn read_magic<I>(input: &mut I) -> io::Result<[u8; 4]>
+async fn read_magic<I>(input: &mut I) -> TransferResult<[u8; 4]>
 where
     I: AsyncInput<Item = u8> + Unpin,
 {
@@ -361,7 +359,7 @@ where
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
+async fn main() -> TransferResult<()> {
     let source = TokioInput::new(&b"QBIT"[..]);
     let mut input = AsyncCountingInput::new(source);
     assert_eq!(read_magic(&mut input).await?, *b"QBIT");

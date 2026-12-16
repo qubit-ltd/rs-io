@@ -8,5 +8,7 @@
 
 //! Private implementation details shared by wrapper types.
 
+mod shared_seek_cause;
 mod shared_tee_error;
+mod shared_transfer_cause;
 pub(crate) mod tee_failure;

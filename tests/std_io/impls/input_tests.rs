@@ -15,6 +15,7 @@ use std::io::IoSliceMut;
 use std::io::Read;
 
 use qubit_io::Input;
+use qubit_io::TransferProgress;
 
 struct VectorStdReader;
 
@@ -218,6 +219,13 @@ fn test_read_blanket_impl_read_unchecked_propagates_std_read_error_for_subslice(
         .expect_err("read_unchecked should propagate std read errors");
 
     assert_eq!(ErrorKind::PermissionDenied, result.kind());
-    assert_eq!("read failed", result.to_string());
+    assert_eq!(
+        "read failed",
+        result
+            .raw_io_error()
+            .expect("std read error should remain accessible")
+            .to_string()
+    );
+    assert_eq!(TransferProgress::Exact(0), result.progress());
     assert_eq!(b"...", &output);
 }

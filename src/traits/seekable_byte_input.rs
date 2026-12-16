@@ -19,9 +19,9 @@ use crate::SeekableInput;
 /// A byte cursor supports seeking through the trait object interface:
 ///
 /// ```
-/// use std::io::{Cursor, Result, SeekFrom};
+/// use std::io::{Cursor, SeekFrom};
 /// use qubit_io::SeekableByteInput;
-/// fn rewind(stream: &mut dyn SeekableByteInput) -> Result<u64> { stream.seek_to(SeekFrom::Start(0)) }
+/// fn rewind(stream: &mut dyn SeekableByteInput) -> std::result::Result<u64, qubit_io::SeekError> { stream.seek_to(SeekFrom::Start(0)) }
 /// let mut cursor = Cursor::new(b"QBIT");
 /// let stream: &mut dyn SeekableByteInput = &mut cursor;
 /// assert_eq!(stream.seek_to(SeekFrom::Start(3))?, 3);
@@ -32,7 +32,7 @@ use crate::SeekableInput;
 /// assert_eq!(stream.seek_to(SeekFrom::Start(1))?, 1);
 /// assert_eq!(stream.read(&mut byte)?, 1);
 /// assert_eq!(&byte, b"B");
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 /// Streams with a different item type do not satisfy this bound:
 ///

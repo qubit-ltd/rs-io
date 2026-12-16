@@ -17,6 +17,7 @@ use std::task::Waker;
 
 use qubit_io::AsyncOutput;
 use qubit_io::TokioOutput;
+use qubit_io::TransferProgress;
 use tokio::io::AsyncWrite;
 
 struct ErrorWriter(ErrorKind);
@@ -58,12 +59,24 @@ fn test_tokio_output_rejects_forbidden_error_kinds() {
             panic!("forbidden Tokio write error should be ready");
         };
         assert_eq!(ErrorKind::InvalidData, write_error.kind());
+        assert_eq!(TransferProgress::Exact(0), write_error.progress());
+        assert_eq!(
+            Some(ErrorKind::InvalidData),
+            write_error.raw_io_error().map(Error::kind)
+        );
+        assert!(super::support_tests::error_chain_has_io_kind(&write_error, kind));
 
         let flush_result = AsyncOutput::poll_flush(Pin::new(&mut output), &mut cx);
         let Poll::Ready(Err(flush_error)) = flush_result else {
             panic!("forbidden Tokio flush error should be ready");
         };
         assert_eq!(ErrorKind::InvalidData, flush_error.kind());
+        assert_eq!(TransferProgress::Exact(0), flush_error.progress());
+        assert_eq!(
+            Some(ErrorKind::InvalidData),
+            flush_error.raw_io_error().map(Error::kind)
+        );
+        assert!(super::support_tests::error_chain_has_io_kind(&flush_error, kind));
     }
 }
 
@@ -89,7 +102,9 @@ fn test_tokio_output_unchecked_rejects_overreported_count_and_zero_count_skips_i
     let mut cx = context();
     // SAFETY: The requested range covers the one-element source.
     let result = unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) };
-    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
+    assert!(
+        matches!(&result, Poll::Ready(Err(error)) if error.kind() == ErrorKind::InvalidData && error.progress() == TransferProgress::AtLeast(0))
+    );
     // SAFETY: The zero-count range is valid in the source.
     assert!(matches!(
         unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[], 0, 0) },

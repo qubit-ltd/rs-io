@@ -9,16 +9,21 @@
 use std::collections::VecDeque;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 
 use qubit_io::Input;
+use qubit_io::TransferResult as Result;
 
 struct OverreportingInput;
 
 impl Input for OverreportingInput {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        _output: &mut [u8],
+        _index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         Ok(count + 1)
     }
 }
@@ -45,7 +50,10 @@ impl Input for FullyUncheckedOverrideInput {
     unsafe fn read_fully_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> Result<usize> {
         self.calls += 1;
         if let Some(kind) = self.error {
-            return Err(Error::new(kind, "aggregate override error"));
+            return Err(super::support_tests::transfer_error(Error::new(
+                kind,
+                "aggregate override error",
+            )));
         }
         let actual = self.reported.min(count);
         output[index..index + actual].fill(7);
@@ -105,7 +113,8 @@ fn test_read_fully_unchecked_override_preserves_errors() {
                 .read_fully(&mut output)
                 .expect_err("aggregate error must propagate");
             assert_eq!(kind, error.kind(), "requested={requested}");
-            assert_eq!("aggregate override error", error.to_string());
+            assert_eq!("aggregate override error", error.raw_io_error().unwrap().to_string());
+            assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
             assert_eq!(1, input.calls, "the safe wrapper must not add retries");
             assert_eq!(vec![0; requested], output);
         }
@@ -122,7 +131,10 @@ impl Input for FullyOverrideInput {
     fn read_fully(&mut self, output: &mut [u8]) -> Result<usize> {
         self.calls += 1;
         if let Some(kind) = self.error {
-            return Err(Error::new(kind, "safe read_fully error"));
+            return Err(super::support_tests::transfer_error(Error::new(
+                kind,
+                "safe read_fully error",
+            )));
         }
         let actual = self.reported.min(output.len());
         output[..actual].fill(7);
@@ -168,7 +180,8 @@ fn test_read_exactly_override_preserves_valid_results_and_errors() {
         };
         let error = input.read_exactly(&mut [0; 2]).expect_err("inner error must propagate");
         assert_eq!(kind, error.kind());
-        assert_eq!("safe read_fully error", error.to_string());
+        assert_eq!("safe read_fully error", error.raw_io_error().unwrap().to_string());
+        assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
         assert_eq!(1, input.calls, "the wrapper must not add retries");
     }
 }
@@ -197,7 +210,12 @@ impl ScriptedInput {
 impl Input for ScriptedInput {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [u8],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
@@ -211,8 +229,11 @@ impl Input for ScriptedInput {
                 }
                 Ok(read)
             }
-            ReadStep::Interrupted => Err(Error::new(ErrorKind::Interrupted, "interrupted")),
-            ReadStep::Error(kind, message) => Err(Error::new(kind, message)),
+            ReadStep::Interrupted => Err(super::support_tests::transfer_error(Error::new(
+                ErrorKind::Interrupted,
+                "interrupted",
+            ))),
+            ReadStep::Error(kind, message) => Err(super::support_tests::transfer_error(Error::new(kind, message))),
             ReadStep::Eof => Ok(0),
         }
     }
@@ -308,6 +329,8 @@ fn test_input_read_propagates_implementation_error() {
         .expect_err("default read should propagate implementation errors");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("read failed", error.raw_io_error().unwrap().to_string());
 }
 
 #[test]
@@ -338,7 +361,8 @@ fn test_input_read_fully_returns_non_interrupted_error() {
         .expect_err("read_fully should return non-interrupted errors");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("read failed", error.to_string());
+    assert_eq!("read failed", error.raw_io_error().unwrap().to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
 }
 
 #[test]
@@ -380,4 +404,5 @@ fn test_input_read_exactly_reports_unexpected_eof() {
 
     assert_eq!(ErrorKind::UnexpectedEof, error.kind());
     assert_eq!([1, 2, 0], output);
+    assert_eq!(qubit_io::TransferProgress::Exact(2), error.progress());
 }

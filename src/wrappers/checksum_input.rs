@@ -7,12 +7,16 @@
 // =============================================================================
 
 use std::hash::Hasher;
-use std::io;
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use crate::ByteInput;
 use crate::Input;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_read_count;
 
 /// Byte input wrapper that hashes successfully returned bytes.
@@ -52,6 +56,8 @@ pub struct ChecksumInput<I, H> {
     inner: I,
     /// Hasher updated after successful reads.
     hasher: H,
+    /// Original uncertainty that must be reconciled before another read.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<I, H> ChecksumInput<I, H>
@@ -70,7 +76,11 @@ where
     /// Returns a wrapper with the supplied input and hasher.
     #[inline(always)]
     pub const fn new(inner: I, hasher: H) -> Self {
-        Self { inner, hasher }
+        Self {
+            inner,
+            hasher,
+            recovery_error: None,
+        }
     }
 
     /// Returns the current checksum value.
@@ -82,6 +92,26 @@ where
     #[must_use]
     pub fn checksum(&self) -> u64 {
         self.hasher.finish()
+    }
+
+    /// Returns the original error that currently prevents reads, if any.
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&TransferError> {
+        self.recovery_error.as_deref()
+    }
+
+    /// Replaces the hasher after the input stream has been reconciled.
+    ///
+    /// The replacement must represent every byte that should contribute to
+    /// the checksum at the reconciled input position.
+    ///
+    /// # Parameters
+    ///
+    /// - `hasher`: Replacement checksum state for the reconciled input
+    ///   position.
+    pub fn recover_with_hasher(&mut self, hasher: H) {
+        self.hasher = hasher;
+        self.recovery_error = None;
     }
 
     /// Returns a shared reference to the wrapped input.
@@ -143,6 +173,15 @@ where
     pub fn into_parts(self) -> (I, H) {
         (self.inner, self.hasher)
     }
+
+    /// Consumes the wrapper and preserves any unresolved transfer cause.
+    ///
+    /// # Returns
+    ///
+    /// The input, hasher and optional uncertainty that must be reconciled.
+    pub fn into_parts_with_recovery(self) -> (I, H, Option<Arc<TransferError>>) {
+        (self.inner, self.hasher, self.recovery_error)
+    }
 }
 
 impl<I, H> Input for ChecksumInput<I, H>
@@ -178,19 +217,46 @@ where
     /// # Errors
     ///
     /// Returns an error from the wrapped input, including
-    /// [`io::ErrorKind::InvalidData`] when it reports an impossible count. No
-    /// bytes are added to the hasher when an error is returned.
+    /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
+    /// Any confirmed prefix is added to the hasher. An uncertain prefix also
+    /// locks subsequent reads until the input is reconciled.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without updating
-    /// the hasher.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
+    /// updating the hasher.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be valid in `output`.
     #[inline]
-    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> io::Result<usize> {
-        let read = self.inner.read(&mut output[index..index + count])?;
-        validate_read_count(read, count)?;
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        if let Some(cause) = &self.recovery_error {
+            return Err(TransferError::recovery_required(Arc::clone(cause)));
+        }
+        let read = match self
+            .inner
+            .read(&mut output[index..index + count])
+            .map_err(|error| error.with_accumulated_progress(0, count))
+        {
+            Ok(read) => read,
+            Err(error) => {
+                let progress = error.progress();
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                if confirmed != 0 {
+                    self.hasher.write(&output[index..index + confirmed]);
+                }
+                if matches!(progress, TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. })
+                {
+                    let cause = Arc::new(error);
+                    self.recovery_error = Some(Arc::clone(&cause));
+                    return Err(TransferError::RecoveryRequired { cause, progress });
+                }
+                return Err(error);
+            }
+        };
+        validate_read_count(read, count).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if read != 0 {
             self.hasher.write(&output[index..index + read]);
         }
@@ -220,7 +286,7 @@ where
     ///
     /// Returns an error reported by the wrapped input.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
     }
 }

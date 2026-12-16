@@ -9,15 +9,14 @@
 
 use std::io::Cursor;
 use std::io::ErrorKind;
-use std::io::Read;
-use std::io::Result as IoResult;
 use std::io::SeekFrom;
 
 use qubit_io::Input;
 use qubit_io::Output;
 use qubit_io::Seekable;
-use qubit_io::StdRead;
 use qubit_io::SyncSeekTeeInput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
 
 use super::support_tests::ErrorBranch;
 use super::support_tests::InputAction;
@@ -25,25 +24,38 @@ use super::support_tests::SafeOverreportInput;
 use super::support_tests::ScriptedInput;
 use super::support_tests::ScriptedOutput;
 use super::support_tests::SeekFailOnceOutput;
-use super::support_tests::assert_original_os_error;
+
+fn assert_original_os_error(error: &TransferError) {
+    fn find_os_error(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+        if let Some(error) = error.downcast_ref::<std::io::Error>()
+            && let Some(code) = error.raw_os_error()
+        {
+            return Some(code);
+        }
+        std::error::Error::source(error).and_then(find_os_error)
+    }
+    assert_eq!(Some(2), find_os_error(error));
+}
 
 #[test]
 fn test_sync_seek_tee_input_repeated_error_retains_original_source() {
     let mut input = SyncSeekTeeInput::new(Cursor::new(b"abc"), ErrorBranch::os_error());
     let mut byte = [0];
-    assert_eq!(1, input.read(&mut byte).expect("first read should succeed"));
-    let error = input
-        .read(&mut byte)
-        .expect_err("repeated read should return the original error");
+    let error = input.read(&mut byte).expect_err("mirror failure must be immediate");
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b'a', byte[0]);
     assert_original_os_error(&error);
-    assert_original_os_error(
-        &input
-            .seek_to(SeekFrom::Start(0))
-            .expect_err("seek should return the latched error"),
-    );
-    assert_eq!(1, input.inner().position());
+    let rejected = input.read(&mut byte).unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), rejected.progress());
+    assert_original_os_error(&rejected);
+    let seek_error = input.seek_to(SeekFrom::Current(0)).unwrap_err();
+    assert!(seek_error.transfer_error().unwrap().recovery_cause().is_some());
+    input
+        .seek_to(SeekFrom::Start(0))
+        .expect("absolute seek reconciles both routes");
+    assert_eq!(0, input.inner().position());
     assert_eq!(1, input.branch().write_calls);
-    assert_eq!(0, input.branch().seek_calls);
+    assert_eq!(1, input.branch().seek_calls);
 }
 
 #[test]
@@ -106,19 +118,11 @@ fn test_sync_seek_tee_input_propagates_read_path_errors() {
         ScriptedInput::items(vec![1_u16, 2]),
         ScriptedOutput::failing_write("branch failed"),
     );
-    assert_eq!(
-        2,
-        branch_failure
-            .read(&mut output)
-            .expect("primary progress should be returned")
-    );
-    assert_eq!(
-        ErrorKind::Other,
-        branch_failure
-            .branch_error()
-            .expect("branch failure should be retained")
-            .kind()
-    );
+    let error = branch_failure
+        .read(&mut output)
+        .expect_err("branch error is returned immediately");
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    assert_eq!(Some(TransferProgress::Exact(0)), error.mirrored_progress());
     assert_eq!([1, 2], output);
     assert_eq!(0, branch_failure.inner().remaining_len());
     let source_position = branch_failure.inner().position;
@@ -135,56 +139,52 @@ fn test_sync_seek_tee_input_propagates_read_path_errors() {
     assert_eq!(
         ErrorKind::Other,
         branch_failure
-            .seek_to(SeekFrom::Start(42))
+            .seek_to(SeekFrom::Current(0))
             .expect_err("seek after branch failure should be rejected")
             .kind()
     );
     assert_eq!(source_position, branch_failure.inner().position);
     assert_eq!(branch_position, branch_failure.branch().position);
     assert_eq!(
-        ErrorKind::Other,
-        branch_failure
-            .read(&mut output)
-            .expect_err("later read should return the retained branch error")
-            .kind()
+        TransferProgress::Exact(0),
+        branch_failure.read(&mut output).unwrap_err().progress()
     );
     assert_eq!(0, branch_failure.inner().remaining_len());
 }
 
 #[test]
-fn test_sync_seek_tee_input_std_read_preserves_primary_progress() {
-    let tee = SyncSeekTeeInput::new(Cursor::new(&b"abcd"[..]), FailingSeekableOutput);
-    let mut reader = StdRead::new(tee);
+fn test_sync_seek_tee_input_preserves_read_prefix_on_mirror_error() {
+    let mut input = SyncSeekTeeInput::new(Cursor::new(&b"abcd"[..]), FailingSeekableOutput);
     let mut bytes = [0; 3];
-    assert_eq!(
-        3,
-        Read::read(&mut reader, &mut bytes).expect("first standard read should succeed")
-    );
+    let error = Input::read(&mut input, &mut bytes).expect_err("qubit Input exposes the mirror failure immediately");
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+    assert_eq!(Some(TransferProgress::Exact(0)), error.mirrored_progress());
     assert_eq!(&bytes, b"abc");
-    assert_eq!(
-        ErrorKind::WriteZero,
-        Read::read(&mut reader, &mut [0])
-            .expect_err("standard read should expose the branch failure")
-            .kind()
-    );
-    assert_eq!(3, reader.get_ref().inner().position());
+    let recovery = Input::read(&mut input, &mut [0]).unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), recovery.progress());
+    assert!(recovery.recovery_cause().is_some());
+    assert_eq!(3, input.inner().position());
 }
 
-/// Accepts unchecked writes while failing the standard-reader write path.
+/// Fails every branch write with zero confirmed branch progress.
 struct FailingSeekableOutput;
 
 impl Output for FailingSeekableOutput {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, count: usize) -> IoResult<usize> {
-        Ok(count)
+    unsafe fn write_unchecked(
+        &mut self,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> qubit_io::TransferResult<usize> {
+        Err(TransferError::from_io(
+            std::io::Error::from(ErrorKind::WriteZero),
+            TransferProgress::Exact(0),
+        ))
     }
 
-    fn write_fully(&mut self, _input: &[u8]) -> IoResult<()> {
-        Err(ErrorKind::WriteZero.into())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -192,7 +192,7 @@ impl Output for FailingSeekableOutput {
 impl Seekable for FailingSeekableOutput {
     type Unit = u8;
 
-    fn seek_to(&mut self, _position: SeekFrom) -> IoResult<u64> {
+    fn seek_to(&mut self, _position: SeekFrom) -> Result<u64, qubit_io::SeekError> {
         Ok(0)
     }
 }
@@ -228,25 +228,25 @@ fn test_sync_seek_tee_input_seek_failure_recovery_contract() {
         fail_next_seek: true,
     };
     let mut input = SyncSeekTeeInput::new(Cursor::new(b"abcdef".to_vec()), branch);
-    assert_eq!(
-        ErrorKind::Other,
-        input
-            .seek_to(SeekFrom::Start(2))
-            .expect_err("first branch seek should fail")
-            .kind()
-    );
-    assert!(input.branch_error().is_none());
+    let error = input
+        .seek_to(SeekFrom::Start(2))
+        .expect_err("first branch seek should fail");
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(Some(2), error.primary_position());
+    assert_eq!(Some(0), error.branch_position());
+    assert!(error.to_string().contains("branch seek failed"));
+    let retained = std::error::Error::source(error.raw_io_error().expect("seek I/O cause"))
+        .expect("shared seek wrapper should retain the original report");
+    assert!(retained.to_string().contains("branch seek failed"));
+    let original = std::error::Error::source(retained).expect("shared seek wrapper source");
+    assert!(original.to_string().contains("scripted branch seek failure"));
     assert_eq!(2, input.inner().position());
     assert_eq!(0, input.branch().inner.position());
     let mut byte = [0];
-    input
-        .read_exactly(&mut byte)
-        .expect("existing behavior allows continued reads");
-    assert_eq!(b"c", &byte);
-    assert_eq!(3, input.inner().position());
-    assert_eq!(1, input.branch().inner.position());
-    assert_eq!(b"c.....", input.branch().inner.get_ref().as_slice());
-    assert!(input.branch_error().is_none());
+    assert_eq!(
+        TransferProgress::Exact(0),
+        input.read(&mut byte).unwrap_err().progress()
+    );
     assert_eq!(
         4,
         input.seek_to(SeekFrom::Start(4)).expect("resynchronization succeeds")
@@ -257,8 +257,7 @@ fn test_sync_seek_tee_input_seek_failure_recovery_contract() {
     assert_eq!(b"e", &byte);
     assert_eq!(5, input.inner().position());
     assert_eq!(5, input.branch().inner.position());
-    assert_eq!(b"c...e.", input.branch().inner.get_ref().as_slice());
-    assert!(input.branch_error().is_none());
+    assert_eq!(b"....e.", input.branch().inner.get_ref().as_slice());
 }
 
 #[test]

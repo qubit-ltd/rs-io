@@ -1,0 +1,502 @@
+// =============================================================================
+//    Copyright (c) 2026 Haixing Hu.
+//
+//    SPDX-License-Identifier: Apache-2.0
+//
+//    Licensed under the Apache License, Version 2.0.
+// =============================================================================
+
+use std::error::Error;
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::io;
+use std::sync::Arc;
+
+use crate::TransferProgress;
+
+/// An I/O failure together with confirmed transfer and recovery information.
+///
+/// Errors preserve the current operation's confirmed prefix. Nested drain
+/// failures identify work performed before a new operation began, mirror
+/// failures retain both stream causes, and recovery-required failures prevent
+/// callers from assuming that a known prefix alone makes retry safe.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Error;
+/// use std::io::ErrorKind;
+///
+/// use qubit_io::TransferError;
+/// use qubit_io::TransferProgress;
+///
+/// let failure = TransferError::from_io(
+///     Error::new(ErrorKind::PermissionDenied, "device rejected output"),
+///     TransferProgress::Exact(2),
+/// );
+/// assert_eq!(failure.progress(), TransferProgress::Exact(2));
+/// assert_eq!(failure.kind(), ErrorKind::PermissionDenied);
+/// assert_eq!(failure.raw_io_error().unwrap().kind(), ErrorKind::PermissionDenied);
+/// ```
+#[derive(Debug)]
+pub enum TransferError {
+    /// A direct read or write failure.
+    Io {
+        /// The underlying I/O failure.
+        cause: io::Error,
+        /// The confirmed prefix transferred by this operation.
+        progress: TransferProgress,
+    },
+    /// Failure while delivering previously buffered data.
+    Drain {
+        /// The underlying transfer failure.
+        cause: Box<TransferError>,
+        /// The confirmed prefix transferred by this drain operation.
+        progress: TransferProgress,
+    },
+    /// Failure while flushing a stream after the caller's data was accepted.
+    Flush {
+        /// The underlying flush failure.
+        cause: io::Error,
+        /// The confirmed prefix delivered before flushing failed.
+        progress: TransferProgress,
+    },
+    /// Failure in either or both sides of a mirrored transfer.
+    #[non_exhaustive]
+    Mirror {
+        /// The primary stream failure, when that stream failed.
+        primary: Option<Box<TransferError>>,
+        /// The mirrored stream failure, when that stream failed.
+        branch: Option<Box<TransferError>>,
+        /// The confirmed prefix transferred by the primary stream.
+        progress: TransferProgress,
+        /// The confirmed prefix transferred by the mirrored stream.
+        mirrored: TransferProgress,
+    },
+    /// A previous failure requires reconciliation before another transfer.
+    ///
+    /// The rejected transfer itself always has zero progress. Its original
+    /// failure, including any progress made by that earlier operation, remains
+    /// available through `cause`.
+    RecoveryRequired {
+        /// The original failure that explains the unresolved stream state.
+        cause: Arc<TransferError>,
+        /// Progress confirmed by the current operation, usually zero.
+        progress: TransferProgress,
+    },
+}
+
+/// A transfer result that preserves failure progress.
+///
+/// # Type Parameters
+///
+/// - `T`: Value returned when the transfer succeeds.
+///
+/// # Examples
+///
+/// ```
+/// use qubit_io::TransferError;
+/// use qubit_io::TransferProgress;
+/// use qubit_io::TransferResult;
+///
+/// fn send_two() -> TransferResult<usize> {
+///     Err(TransferError::from_io(
+///         std::io::Error::other("device unavailable"),
+///         TransferProgress::Exact(1),
+///     ))
+/// }
+///
+/// let error = send_two().unwrap_err();
+/// assert_eq!(error.progress(), TransferProgress::Exact(1));
+/// ```
+pub type TransferResult<T> = Result<T, TransferError>;
+
+impl TransferError {
+    /// Wraps an I/O error with the confirmed progress of the failed operation.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Underlying I/O failure.
+    /// - `progress`: Confirmed prefix transferred by the failed operation.
+    ///
+    /// # Returns
+    ///
+    /// An error that retains the original I/O cause and operation progress.
+    #[must_use]
+    #[inline]
+    pub const fn from_io(cause: io::Error, progress: TransferProgress) -> Self {
+        Self::Io { cause, progress }
+    }
+
+    /// Wraps a failure that occurred while draining earlier accepted data.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Earlier structured transfer failure.
+    /// - `progress`: Confirmed prefix transferred while draining.
+    ///
+    /// # Returns
+    ///
+    /// A drain-stage error whose nested cause retains the earlier transfer
+    /// failure.
+    #[must_use]
+    #[inline]
+    pub fn drain(cause: Self, progress: TransferProgress) -> Self {
+        Self::Drain {
+            cause: Box::new(cause),
+            progress,
+        }
+    }
+
+    /// Wraps a flush failure with data delivered before the flush was
+    /// attempted.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Underlying flush failure.
+    /// - `progress`: Data delivered before the flush was attempted.
+    ///
+    /// # Returns
+    ///
+    /// A flush-stage error with the delivered prefix and original flush cause.
+    #[must_use]
+    #[inline]
+    pub const fn flush(cause: io::Error, progress: TransferProgress) -> Self {
+        Self::Flush { cause, progress }
+    }
+
+    /// Creates a mirrored failure and rejects a failure without either cause.
+    ///
+    /// Returning an error for an empty cause pair keeps callers from creating
+    /// a mirror failure that has no underlying failure to explain it.
+    ///
+    /// # Parameters
+    ///
+    /// - `primary`: Failure from the primary stream, when present.
+    /// - `branch`: Failure from the mirrored stream, when present.
+    /// - `progress`: Confirmed primary-stream prefix.
+    /// - `mirrored`: Confirmed mirrored-stream prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` when neither stream supplied a failure cause.
+    ///
+    /// # Returns
+    ///
+    /// A mirror error retaining both optional causes and each stream's
+    /// confirmed progress.
+    pub fn mirror(
+        primary: Option<Self>,
+        branch: Option<Self>,
+        progress: TransferProgress,
+        mirrored: TransferProgress,
+    ) -> Result<Self, io::Error> {
+        if primary.is_none() && branch.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a mirrored transfer error requires at least one cause",
+            ));
+        }
+        Ok(Self::Mirror {
+            primary: primary.map(Box::new),
+            branch: branch.map(Box::new),
+            progress,
+            mirrored,
+        })
+    }
+
+    /// Marks a stream as requiring reconciliation before another transfer.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Original failure that left the stream state unresolved.
+    ///
+    /// # Returns
+    ///
+    /// A recovery-required error retaining the shared original failure.
+    #[must_use]
+    #[inline]
+    pub const fn recovery_required(cause: Arc<Self>) -> Self {
+        Self::RecoveryRequired {
+            cause,
+            progress: TransferProgress::Exact(0),
+        }
+    }
+
+    /// Returns the confirmed progress carried by this error.
+    ///
+    /// For a mirror failure, this is the primary stream's progress; use
+    /// [`mirrored_progress`](Self::mirrored_progress) for the branch count.
+    /// A recovery-required error reports zero progress for a rejected single
+    /// operation; an aggregate operation may include its earlier confirmed
+    /// prefix. Inspect [`recovery_cause`](Self::recovery_cause) for the
+    /// original failure's progress.
+    ///
+    /// # Returns
+    ///
+    /// The primary or direct operation's confirmed prefix, in that operation's
+    /// item units.
+    #[must_use]
+    #[inline]
+    pub fn progress(&self) -> TransferProgress {
+        match self {
+            Self::Io { progress, .. }
+            | Self::Drain { progress, .. }
+            | Self::Flush { progress, .. }
+            | Self::Mirror { progress, .. } => *progress,
+            Self::RecoveryRequired { progress, .. } => *progress,
+        }
+    }
+
+    /// Adds confirmed progress from earlier successful steps in a batch
+    /// operation while retaining this failure's structured cause.
+    ///
+    /// If the failed step claims progress beyond the request, only the earlier
+    /// prefix remains confirmed and the result becomes an `InvalidData` error.
+    ///
+    /// # Parameters
+    ///
+    /// - `confirmed_before`: Exact prefix completed before this failed step.
+    /// - `requested`: Maximum number of items offered in the failed step.
+    ///
+    /// # Returns
+    ///
+    /// The failure with batch-relative progress.
+    #[must_use]
+    pub(crate) fn with_accumulated_progress(self, confirmed_before: usize, requested: usize) -> Self {
+        let step = self.progress();
+        let (step_count, step_is_exact) = match step {
+            TransferProgress::Exact(count) => (count, true),
+            TransferProgress::AtLeast(count) => (count, false),
+        };
+        let mirrored_step_count = match &self {
+            Self::Mirror { mirrored, .. } => match mirrored {
+                TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => *count,
+            },
+            _ => 0,
+        };
+        if step_count > requested || mirrored_step_count > requested {
+            return Self::from_io(
+                io::Error::new(io::ErrorKind::InvalidData, self),
+                TransferProgress::AtLeast(confirmed_before),
+            );
+        }
+        let Some(total) = confirmed_before.checked_add(step_count) else {
+            return Self::from_io(
+                io::Error::new(io::ErrorKind::InvalidData, self),
+                TransferProgress::AtLeast(confirmed_before),
+            );
+        };
+        let progress = if step_is_exact {
+            TransferProgress::Exact(total)
+        } else {
+            TransferProgress::AtLeast(total)
+        };
+        match self {
+            Self::Io { cause, .. } => Self::Io { cause, progress },
+            Self::Drain { cause, .. } => Self::Drain { cause, progress },
+            Self::Flush { cause, .. } => Self::Flush { cause, progress },
+            Self::Mirror {
+                primary,
+                branch,
+                mirrored,
+                ..
+            } => {
+                let mirrored_progress = match mirrored {
+                    TransferProgress::Exact(count) => confirmed_before
+                        .checked_add(count)
+                        .map_or(TransferProgress::AtLeast(confirmed_before), TransferProgress::Exact),
+                    TransferProgress::AtLeast(count) => confirmed_before
+                        .checked_add(count)
+                        .map_or(TransferProgress::AtLeast(confirmed_before), TransferProgress::AtLeast),
+                };
+                Self::Mirror {
+                    primary,
+                    branch,
+                    progress,
+                    mirrored: mirrored_progress,
+                }
+            }
+            Self::RecoveryRequired { cause, .. } => Self::RecoveryRequired { cause, progress },
+        }
+    }
+
+    /// Returns whether this is an explicitly zero-progress interrupted I/O
+    /// error that an aggregate operation may retry.
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_retryable_interrupted(&self) -> bool {
+        matches!(
+            self,
+            Self::Io {
+                cause,
+                progress: TransferProgress::Exact(0),
+            } if cause.kind() == io::ErrorKind::Interrupted
+        )
+    }
+
+    /// Returns the I/O error kind of the most relevant underlying cause.
+    ///
+    /// # Returns
+    ///
+    /// The direct cause's kind, the nested drain's kind, or the primary mirror
+    /// cause's kind. A mirror with only a branch cause reports that branch's
+    /// kind.
+    #[must_use]
+    #[inline]
+    pub fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause.kind(),
+            Self::Drain { cause, .. } => cause.kind(),
+            Self::Mirror { primary, branch, .. } => primary
+                .as_deref()
+                .or(branch.as_deref())
+                .map_or(io::ErrorKind::Other, Self::kind),
+            Self::RecoveryRequired { cause, .. } => cause.kind(),
+        }
+    }
+
+    /// Returns the original I/O error, searching nested causes in order.
+    ///
+    /// # Returns
+    ///
+    /// `Some` contains the first underlying I/O error, preferring the primary
+    /// mirror cause; `None` means the error chain contains no raw I/O cause.
+    #[must_use]
+    #[inline]
+    pub fn raw_io_error(&self) -> Option<&io::Error> {
+        match self {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => Some(cause),
+            Self::Drain { cause, .. } => cause.raw_io_error(),
+            Self::Mirror { primary, branch, .. } => primary
+                .as_deref()
+                .and_then(Self::raw_io_error)
+                .or_else(|| branch.as_deref().and_then(Self::raw_io_error)),
+            Self::RecoveryRequired { cause, .. } => cause.raw_io_error(),
+        }
+    }
+
+    /// Returns the mirrored stream's confirmed progress when this is a mirror
+    /// error.
+    ///
+    /// # Returns
+    ///
+    /// `Some` contains the branch's confirmed prefix for mirror errors; other
+    /// variants return `None`.
+    #[must_use]
+    #[inline]
+    pub const fn mirrored_progress(&self) -> Option<TransferProgress> {
+        match self {
+            Self::Mirror { mirrored, .. } => Some(*mirrored),
+            _ => None,
+        }
+    }
+
+    /// Returns the primary stream cause for a mirror error.
+    ///
+    /// # Returns
+    ///
+    /// `Some` contains the primary stream cause for a mirror error; other
+    /// variants and mirror errors without a primary cause return `None`.
+    #[must_use]
+    #[inline]
+    pub fn primary_error(&self) -> Option<&Self> {
+        match self {
+            Self::Mirror { primary, .. } => primary.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Returns the mirrored stream cause for a mirror error.
+    ///
+    /// # Returns
+    ///
+    /// `Some` contains the branch cause for a mirror error; other variants and
+    /// mirror errors without a branch cause return `None`.
+    #[must_use]
+    #[inline]
+    pub fn branch_error(&self) -> Option<&Self> {
+        match self {
+            Self::Mirror { branch, .. } => branch.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Returns the original failure that requires stream reconciliation.
+    ///
+    /// # Returns
+    ///
+    /// `Some` contains the earlier failure for a recovery-required error;
+    /// other variants return `None`.
+    #[must_use]
+    #[inline]
+    pub fn recovery_cause(&self) -> Option<&Self> {
+        match self {
+            Self::RecoveryRequired { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl Display for TransferError {
+    /// Formats the failure stage, confirmed prefix, and underlying cause.
+    ///
+    /// # Parameters
+    ///
+    /// - `formatter`: Destination formatter.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io { cause, progress } => {
+                write!(formatter, "I/O failed after {progress}: {cause}")
+            }
+            Self::Drain { cause, progress } => {
+                write!(formatter, "drain failed after {progress}: {cause}")
+            }
+            Self::Flush { cause, progress } => {
+                write!(formatter, "flush failed after {progress}: {cause}")
+            }
+            Self::Mirror {
+                primary,
+                branch,
+                progress,
+                mirrored,
+            } => {
+                write!(
+                    formatter,
+                    "mirrored transfer failed (primary {progress}, branch {mirrored}; primary cause: "
+                )?;
+                if let Some(error) = primary {
+                    Display::fmt(error, formatter)?;
+                } else {
+                    formatter.write_str("none")?;
+                }
+                formatter.write_str("; branch cause: ")?;
+                if let Some(error) = branch {
+                    Display::fmt(error, formatter)?;
+                } else {
+                    formatter.write_str("none")?;
+                }
+                formatter.write_str(")")
+            }
+            Self::RecoveryRequired { cause, progress } => {
+                write!(formatter, "transfer recovery is required after {progress}: {cause}")
+            }
+        }
+    }
+}
+
+impl Error for TransferError {
+    /// Exposes the primary cause first while retaining the branch via its
+    /// accessor.
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => Some(cause),
+            Self::Drain { cause, .. } => Some(cause.as_ref()),
+            Self::Mirror { primary, branch, .. } => primary
+                .as_deref()
+                .or(branch.as_deref())
+                .map(|error| error as &(dyn Error + 'static)),
+            Self::RecoveryRequired { cause, .. } => Some(cause.as_ref()),
+        }
+    }
+}

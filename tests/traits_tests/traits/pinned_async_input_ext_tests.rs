@@ -29,7 +29,7 @@ impl AsyncInput for PinnedInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         output[index..index + count].fill(1);
         Poll::Ready(Ok(count))
     }

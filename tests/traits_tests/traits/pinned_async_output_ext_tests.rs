@@ -25,7 +25,7 @@ struct PinnedOutput {
 }
 
 impl AsyncClose for PinnedOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         // SAFETY: This method does not move the pinned output.
         unsafe { self.get_unchecked_mut() }.closed = true;
         Poll::Ready(Ok(()))
@@ -41,7 +41,7 @@ impl AsyncOutput for PinnedOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         // SAFETY: This method does not move the pinned output.
         unsafe { self.get_unchecked_mut() }
             .bytes
@@ -49,7 +49,7 @@ impl AsyncOutput for PinnedOutput {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         // SAFETY: This method does not move the pinned output.
         unsafe { self.get_unchecked_mut() }.flushes += 1;
         Poll::Ready(Ok(()))

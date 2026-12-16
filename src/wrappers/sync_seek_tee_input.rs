@@ -11,16 +11,19 @@ use std::io::SeekFrom;
 
 use crate::Input;
 use crate::Output;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_read_count;
 use crate::wrappers::internal::tee_failure::TeeFailure;
+use crate::wrappers::internal::tee_failure::mirror_write;
 
 /// Tee input whose branch position follows every source seek.
 ///
-/// A branch write failure is latched after source progress. The read reports
-/// that progress, and later non-empty reads and seeks return the stored error.
-/// Check [`branch_error`](Self::branch_error) after finite reads or inspect the
-/// error returned by [`into_parts`](Self::into_parts).
+/// A branch write failure is returned immediately with both route progress
+/// values and latched until a successful absolute seek reconciles both routes.
 ///
 /// # Examples
 ///
@@ -39,7 +42,7 @@ use crate::wrappers::internal::tee_failure::TeeFailure;
 /// assert_eq!(1, input.seek_to(SeekFrom::Start(1))?);
 /// assert_eq!(1, input.inner().position());
 /// assert_eq!(1, input.branch().position());
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
 /// Construction does not align the branch with the source. Seek and mirror
@@ -57,7 +60,7 @@ pub struct SyncSeekTeeInput<I, B> {
     inner: I,
     /// Branch output receiving mirrored items.
     branch: B,
-    /// First branch write error, retained so later operations can report it.
+    /// First unresolved mirror or seek failure retained for later reports.
     failure: TeeFailure,
 }
 
@@ -129,29 +132,15 @@ impl<I, B> SyncSeekTeeInput<I, B> {
         &mut self.branch
     }
 
-    /// Returns `Some(error)` after the first branch write failure, or `None`
-    /// while mirroring has not failed.
-    ///
-    /// This state does not cover panics or arbitrary effects of custom streams.
-    ///
-    /// # Returns
-    ///
-    /// `Some(error)` if a branch write failure was recorded, or `None` if
-    /// mirroring has not failed.
-    #[inline]
-    #[must_use]
-    pub fn branch_error(&self) -> Option<&io::Error> {
-        self.failure.error()
-    }
-
     /// Consumes this wrapper and returns its source and branch.
     ///
     /// # Returns
     ///
-    /// Returns the source input, branch output, and first branch error.
+    /// Returns the source input, branch output, and unresolved structured
+    /// transfer error.
     #[inline(always)]
     #[must_use = "inspect the returned branch error before discarding the parts"]
-    pub fn into_parts(self) -> (I, B, Option<io::Error>) {
+    pub fn into_parts(self) -> (I, B, Option<TransferError>) {
         (self.inner, self.branch, self.failure.into_error())
     }
 }
@@ -188,9 +177,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns primary progress even if mirroring fails. The first branch
-    /// error is latched and prevents later non-empty reads; inspect
-    /// [`branch_error`](Self::branch_error) after finite reads.
+    /// Returns a structured mirror error immediately if the branch cannot
+    /// accept the source's confirmed prefix. The error reports both route
+    /// progress values. The first failure is latched; later reads and seeks
+    /// are rejected until a successful absolute seek reconciles both routes.
     ///
     /// An invalid count returns [`io::ErrorKind::InvalidData`] before the
     /// branch is written.
@@ -199,17 +189,48 @@ where
     ///
     /// `index..index + count` must be valid in `output`.
     #[inline]
-    unsafe fn read_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [Self::Item],
+        index: usize,
+        count: usize,
+    ) -> TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
         self.failure.check()?;
-        let read = self.inner.read(&mut output[index..index + count])?;
-        validate_read_count(read, count)?;
-        if read != 0
-            && let Err(error) = self.branch.write_fully(&output[index..index + read])
-        {
-            self.failure.record(error);
+        let (read, primary_error) = match self.inner.read(&mut output[index..index + count]) {
+            Ok(read) => (read, None),
+            Err(error) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                (confirmed, Some(error))
+            }
+        };
+        validate_read_count(read, count).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        let branch_error = if read == 0 {
+            None
+        } else {
+            mirror_write(&mut self.branch, &output[index..index + read]).err()
+        };
+        if let Some(branch_error) = branch_error {
+            let primary_progress = primary_error
+                .as_ref()
+                .map_or(TransferProgress::Exact(read), TransferError::progress);
+            let mirrored = branch_error.progress();
+            return Err(self
+                .failure
+                .mirror(primary_error, Some(branch_error), primary_progress, mirrored));
+        }
+        if let Some(error) = primary_error {
+            if matches!(error.progress(), TransferProgress::AtLeast(_)) {
+                let progress = error.progress();
+                return Err(self
+                    .failure
+                    .mirror(Some(error), None, progress, TransferProgress::Exact(read)));
+            }
+            return Err(error);
         }
         Ok(read)
     }
@@ -241,20 +262,38 @@ where
     /// Returns a source seek error without seeking the branch. If the branch
     /// seek fails, the source remains at its new position.
     ///
-    /// A branch seek error is returned directly and is not latched in
-    /// `branch_error()`. Later transfers can still succeed at the streams'
-    /// different positions. Stop ordinary transfers after such an error.
-    /// Once the underlying seek failure is resolved, explicitly seek both
-    /// streams through this wrapper to a chosen absolute position and check
-    /// success before resuming. This applies only when no earlier
-    /// mirror-transfer failure is latched. Repositioning aligns future
-    /// transfers; it does not repair bytes already mirrored at an incorrect
-    /// offset or roll back effects.
+    /// Any seek that cannot establish alignment is latched. Only a successful
+    /// absolute seek of both routes reconciles the state; repositioning does
+    /// not repair bytes already mirrored at an incorrect offset.
     #[inline]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.failure.check()?;
-        let position = self.inner.seek_to(position)?;
-        self.branch.seek_to(SeekFrom::Start(position))?;
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
+        let recovering = self.failure.is_latched();
+        if recovering && !matches!(position, SeekFrom::Start(_)) {
+            return Err(SeekError::drain(
+                self.failure.recovery_error().expect("latched error"),
+                None,
+                None,
+            ));
+        }
+        let position = match self.inner.seek_to(position) {
+            Ok(position) => position,
+            Err(error) => {
+                let seek_error = SeekError::primary(
+                    io::Error::new(error.kind(), error),
+                    self.inner.seek_to(SeekFrom::Current(0)).ok(),
+                    self.branch.seek_to(SeekFrom::Current(0)).ok(),
+                );
+                return Err(self.failure.record_seek(seek_error));
+            }
+        };
+        if let Err(error) = self.branch.seek_to(SeekFrom::Start(position)) {
+            let branch_position = self.branch.seek_to(SeekFrom::Current(0)).ok();
+            let seek_error = SeekError::branch(io::Error::new(error.kind(), error), Some(position), branch_position);
+            return Err(self.failure.record_seek(seek_error));
+        }
+        if recovering {
+            self.failure.clear();
+        }
         Ok(position)
     }
 }

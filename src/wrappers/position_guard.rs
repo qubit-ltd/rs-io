@@ -5,9 +5,9 @@
 //
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
-use std::io::Result;
 use std::io::SeekFrom;
 
+use crate::SeekError;
 use crate::Seekable;
 
 /// Guard that restores a seekable stream to its original position.
@@ -15,8 +15,8 @@ use crate::Seekable;
 /// `PositionGuard` captures the stream position when it is created and seeks
 /// back to that position when the guard is dropped, unless
 /// [`PositionGuard::restore`] or [`PositionGuard::dismiss`] has already
-/// completed. If restoration returns an ordinary [`Err`], `restore()` returns
-/// it and drop ignores it because [`Drop::drop`] cannot return a [`Result`]; a
+/// completed. If restoration returns an ordinary error, `restore()` returns
+/// it and drop ignores it because [`Drop::drop`] cannot return a result; a
 /// failed drop-time restore is not logged. A panic from the underlying seek is
 /// not caught: it propagates from `restore()` and from drop. If drop panics
 /// while the thread is already unwinding another panic, Rust aborts the
@@ -26,22 +26,22 @@ use crate::Seekable;
 /// ```
 /// use std::io::{
 ///     Cursor,
-///     Seek,
 ///     SeekFrom,
 /// };
 ///
 /// use qubit_io::PositionGuard;
+/// use qubit_io::Seekable;
 ///
 /// let mut stream = Cursor::new(b"abcdef".to_vec());
-/// stream.seek(SeekFrom::Start(2))?;
+/// stream.seek_to(SeekFrom::Start(2))?;
 ///
 /// {
 ///     let mut guard = PositionGuard::new(&mut stream)?;
-///     guard.inner_mut().seek(SeekFrom::End(0))?;
+///     guard.inner_mut().seek_to(SeekFrom::End(0))?;
 /// }
 ///
 /// assert_eq!(2, stream.position());
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), qubit_io::SeekError>(())
 /// ```
 ///
 /// # Type Parameters
@@ -77,7 +77,7 @@ where
     /// Returns the error reported by [`Seekable::seek_to`] when the current
     /// position cannot be read.
     #[inline]
-    pub fn new(stream: &'a mut S) -> Result<Self> {
+    pub fn new(stream: &'a mut S) -> Result<Self, SeekError> {
         let position = stream.seek_to(SeekFrom::Current(0))?;
         Ok(Self {
             stream,
@@ -123,7 +123,7 @@ where
     /// Panics if the underlying [`Seekable::seek_to`] panics. The panic is
     /// propagated, and drop-time restoration remains enabled if it unwinds.
     #[inline]
-    pub fn restore(&mut self) -> Result<()> {
+    pub fn restore(&mut self) -> Result<(), SeekError> {
         self.stream.seek_to(SeekFrom::Start(self.position)).map(|_| {
             self.done = true;
         })

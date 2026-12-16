@@ -9,7 +9,6 @@
 use std::collections::VecDeque;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -20,6 +19,13 @@ use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult as Result;
+
+pub(super) fn transfer_error(cause: Error) -> TransferError {
+    TransferError::from_io(cause, TransferProgress::Exact(0))
+}
 
 #[derive(Default)]
 pub(super) struct BudgetWakeCounter(pub(super) AtomicUsize);
@@ -98,10 +104,10 @@ impl AsyncInput for SafeErrorInput {
     }
 
     fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<Result<usize>> {
-        Poll::Ready(Err(std::mem::replace(
+        Poll::Ready(Err(transfer_error(std::mem::replace(
             &mut self.get_mut().0,
             Error::other("polled twice"),
-        )))
+        ))))
     }
 }
 
@@ -122,10 +128,10 @@ impl AsyncOutput for SafeErrorOutput {
     }
 
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<Result<usize>> {
-        Poll::Ready(Err(std::mem::replace(
+        Poll::Ready(Err(transfer_error(std::mem::replace(
             &mut self.get_mut().0,
             Error::other("polled twice"),
-        )))
+        ))))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
@@ -183,7 +189,7 @@ impl AsyncInput for TestInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         Poll::Ready(Ok(0))
     }
 }
@@ -199,17 +205,17 @@ impl AsyncOutput for TestOutput {
         _input: &[u8],
         _index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncClose for TestOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -222,12 +228,21 @@ pub(super) enum PollResult {
     Error(Error),
 }
 
-pub(super) fn assert_normalized_error(error: &Error, original_kind: ErrorKind, marker: &str) {
+pub(super) fn assert_normalized_error(
+    error: &TransferError,
+    original_kind: ErrorKind,
+    marker: &str,
+    expected_progress: TransferProgress,
+) {
     assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(expected_progress, error.progress());
+    let normalized = error
+        .raw_io_error()
+        .expect("normalized error should retain its I/O cause");
+    assert_eq!(ErrorKind::InvalidData, normalized.kind());
     assert!(
-        error
+        normalized
             .get_ref()
-            .and_then(std::error::Error::source)
             .is_some_and(|source| source.to_string().contains(marker))
     );
     assert!(error.to_string().contains(&format!("{original_kind:?}")) || error.to_string().contains(marker));
@@ -272,8 +287,11 @@ impl AsyncInput for SafeScriptedInput {
                 output[..count].fill(0xA5);
                 Poll::Ready(Ok(count))
             }
-            PollResult::Error(error) => Poll::Ready(Err(error)),
-            PollResult::Write(_) => Poll::Ready(Err(Error::new(ErrorKind::InvalidInput, "read/write script mismatch"))),
+            PollResult::Error(error) => Poll::Ready(Err(transfer_error(error))),
+            PollResult::Write(_) => Poll::Ready(Err(transfer_error(Error::new(
+                ErrorKind::InvalidInput,
+                "read/write script mismatch",
+            )))),
         }
     }
 }
@@ -301,7 +319,7 @@ impl AsyncInput for ScriptedInput {
 
         match step {
             PollResult::Pending => Poll::Pending,
-            PollResult::Error(error) => Poll::Ready(Err(error)),
+            PollResult::Error(error) => Poll::Ready(Err(transfer_error(error))),
             PollResult::Read(read) => {
                 let read = read.min(count).min(output.len());
                 for value in output.iter_mut().take(read) {
@@ -309,10 +327,10 @@ impl AsyncInput for ScriptedInput {
                 }
                 Poll::Ready(Ok(read))
             }
-            PollResult::Write(_) => Poll::Ready(Err(Error::new(
+            PollResult::Write(_) => Poll::Ready(Err(transfer_error(Error::new(
                 ErrorKind::InvalidInput,
                 "invalid script: read requested, write provided",
-            ))),
+            )))),
         }
     }
 }
@@ -360,8 +378,11 @@ impl AsyncOutput for SafeScriptedOutput {
                 this.accepted.extend_from_slice(&input[..count]);
                 Poll::Ready(Ok(count))
             }
-            PollResult::Error(error) => Poll::Ready(Err(error)),
-            PollResult::Read(_) => Poll::Ready(Err(Error::new(ErrorKind::InvalidInput, "write/read script mismatch"))),
+            PollResult::Error(error) => Poll::Ready(Err(transfer_error(error))),
+            PollResult::Read(_) => Poll::Ready(Err(transfer_error(Error::new(
+                ErrorKind::InvalidInput,
+                "write/read script mismatch",
+            )))),
         }
     }
 
@@ -394,17 +415,17 @@ impl AsyncOutput for ScriptedOutput {
 
         match step {
             PollResult::Pending => Poll::Pending,
-            PollResult::Error(error) => Poll::Ready(Err(error)),
+            PollResult::Error(error) => Poll::Ready(Err(transfer_error(error))),
             PollResult::Write(written) => {
                 let start = index.min(input.len());
                 let end = start + written.min(input.len() - start);
                 this.accepted.extend_from_slice(&input[start..end]);
                 Poll::Ready(Ok(written))
             }
-            PollResult::Read(_) => Poll::Ready(Err(Error::new(
+            PollResult::Read(_) => Poll::Ready(Err(transfer_error(Error::new(
                 ErrorKind::InvalidInput,
                 "invalid script: write requested, read provided",
-            ))),
+            )))),
         }
     }
 
@@ -438,18 +459,18 @@ impl AsyncOutput for ForbiddenErrorOutput {
         _input: &[u8],
         _index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Err(Error::new(self.kind, "forbidden flush error")))
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
+        Poll::Ready(Err(transfer_error(Error::new(self.kind, "forbidden flush error"))))
     }
 }
 
 impl AsyncClose for ForbiddenErrorOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Err(Error::new(self.kind, "forbidden close error")))
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
+        Poll::Ready(Err(transfer_error(Error::new(self.kind, "forbidden close error"))))
     }
 }
 

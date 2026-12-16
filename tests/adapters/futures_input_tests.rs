@@ -17,6 +17,7 @@ use std::task::Waker;
 use futures_io::AsyncRead;
 use qubit_io::AsyncInput;
 use qubit_io::FuturesInput;
+use qubit_io::TransferProgress;
 
 struct ErrorReader(ErrorKind);
 
@@ -50,6 +51,9 @@ fn test_futures_input_rejects_forbidden_error_kinds() {
             panic!("forbidden futures-io read error should be ready");
         };
         assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(TransferProgress::Exact(0), error.progress());
+        assert_eq!(Some(ErrorKind::InvalidData), error.raw_io_error().map(Error::kind));
+        assert!(super::support_tests::error_chain_has_io_kind(&error, kind));
     }
 }
 
@@ -68,7 +72,9 @@ fn test_futures_input_unchecked_rejects_overreported_count_and_zero_count() {
     let mut bytes = [0_u8; 1];
     // SAFETY: The requested range covers the one-element destination.
     let result = unsafe { AsyncInput::poll_read_unchecked(Pin::new(&mut input), &mut cx, &mut bytes, 0, 1) };
-    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
+    assert!(
+        matches!(&result, Poll::Ready(Err(error)) if error.kind() == ErrorKind::InvalidData && error.progress() == TransferProgress::AtLeast(0))
+    );
     // SAFETY: The zero-count range is valid in the destination.
     assert!(matches!(
         unsafe { AsyncInput::poll_read_unchecked(Pin::new(&mut input), &mut cx, &mut bytes, 0, 0) },

@@ -22,9 +22,13 @@ use std::task::Waker;
 use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_io::AsyncBufferedInput;
 use qubit_io::AsyncInput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 use super::support_tests::PrefixThenForbiddenInput;
 use super::support_tests::TestInput;
+use super::support_tests::error_chain_contains;
 
 #[test]
 fn test_async_buffered_input_uses_requested_capacity() {
@@ -43,12 +47,15 @@ impl AsyncInput for ForbiddenInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_read override must be used")
     }
 
-    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(io::Error::new(io::ErrorKind::WouldBlock, "buffered input marker")))
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(io::ErrorKind::WouldBlock, "buffered input marker"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
@@ -63,14 +70,14 @@ impl AsyncInput for OrdinaryErrorInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_read override must be used")
     }
 
-    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "buffered input permission marker",
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(io::ErrorKind::PermissionDenied, "buffered input permission marker"),
+            TransferProgress::Exact(0),
         )))
     }
 }
@@ -81,7 +88,13 @@ fn test_buffered_input_preserves_ordinary_permission_denied_from_fill_more() {
     match wrapper.as_mut().poll_fill_more(&mut context()) {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::PermissionDenied, error.kind());
-            assert_eq!("buffered input permission marker", error.to_string());
+            assert_eq!(
+                "buffered input permission marker",
+                error
+                    .raw_io_error()
+                    .expect("structured error retains its I/O cause")
+                    .to_string()
+            );
         }
         _ => panic!("expected original PermissionDenied error"),
     }
@@ -190,11 +203,11 @@ impl AsyncInput for OverreportInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_read override must be used")
     }
 
-    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(output.len() + 1))
     }
 }
@@ -203,7 +216,7 @@ fn context() -> Context<'static> {
     Context::from_waker(Waker::noop())
 }
 
-fn assert_invalid_data(result: Poll<io::Result<impl Sized>>) {
+fn assert_invalid_data(result: Poll<TransferResult<impl Sized>>) {
     match result {
         Poll::Ready(Err(error)) => assert_eq!(io::ErrorKind::InvalidData, error.kind()),
         other => panic!(
@@ -217,31 +230,21 @@ fn assert_invalid_data(result: Poll<io::Result<impl Sized>>) {
     }
 }
 
-fn assert_invalid_data_source(result: Poll<io::Result<impl Sized>>) {
+fn assert_invalid_data_source(result: Poll<TransferResult<impl Sized>>) {
     match result {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
-            assert!(
-                error
-                    .get_ref()
-                    .and_then(std::error::Error::source)
-                    .is_some_and(|source| source.to_string().contains("buffered input marker"))
-            );
+            assert!(error_chain_contains(&error, "buffered input marker"));
         }
         _ => panic!("expected normalized error with original cause"),
     }
 }
 
-fn assert_invalid_data_cause(result: Poll<io::Result<impl Sized>>, marker: &str) {
+fn assert_invalid_data_cause(result: Poll<TransferResult<impl Sized>>, marker: &str) {
     match result {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
-            assert!(
-                error
-                    .get_ref()
-                    .and_then(std::error::Error::source)
-                    .is_some_and(|source| source.to_string().contains(marker))
-            );
+            assert!(error_chain_contains(&error, marker));
         }
         _ => panic!("expected normalized error with original cause"),
     }
@@ -306,7 +309,7 @@ impl AsyncInput for PinnedInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         self.as_ref().observe();
         let mut state = self.as_ref().get_ref().state.borrow_mut();
         if state.pending > 0 {
@@ -346,7 +349,7 @@ impl Wake for FlagWake {
     }
 }
 
-fn drive_input<T>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>) -> T {
+fn drive_input<T>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<TransferResult<T>>) -> T {
     let woke = Arc::new(AtomicBool::new(false));
     let waker = Waker::from(Arc::new(FlagWake(woke.clone())));
     let mut cx = Context::from_waker(&waker);
@@ -382,7 +385,7 @@ impl AsyncInput for NonUnpinItemInput {
         output: &mut [Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let this = self.get_mut();
         if count == 0 {
             return Poll::Ready(Ok(0));
@@ -461,11 +464,12 @@ fn test_async_buffered_input_async_buffered_non_unpin_refill_and_direct() {
     let read = drive_input(|cx| unsafe { wrapper.as_mut().poll_read_unchecked(cx, &mut result, 0, 1) });
     assert_eq!(1, read);
     assert_eq!(b"a", &result);
-    assert_eq!(b"bcd", wrapper.unread());
+    assert!(wrapper.unread().is_empty());
     let mut consumed = [0; 3];
     let count = drive_input(|cx| unsafe { wrapper.as_mut().poll_read_unchecked(cx, &mut consumed, 0, 3) });
     assert_eq!(3, count);
     assert_eq!(b"bcd", &consumed);
+    assert!(wrapper.unread().is_empty());
     let mut direct = [0; 4];
     let read = drive_input(|cx| unsafe { wrapper.as_mut().poll_read_unchecked(cx, &mut direct, 0, 4) });
     assert_eq!(2, read);

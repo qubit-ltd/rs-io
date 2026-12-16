@@ -6,12 +6,15 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
 use std::io::SeekFrom;
 
 use crate::ByteInput;
 use crate::Input;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_read_count;
 
 /// Input wrapper that counts successfully returned items.
@@ -158,19 +161,40 @@ where
     /// # Errors
     ///
     /// Returns an error from the wrapped input, including
-    /// [`io::ErrorKind::InvalidData`] when it reports an impossible count.
+    /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without changing
-    /// the counter.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
+    /// changing the counter.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be a valid range in `output`.
     #[inline]
-    unsafe fn read_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [Self::Item],
+        index: usize,
+        count: usize,
+    ) -> TransferResult<usize> {
         let destination = &mut output[index..index + count];
-        let read = self.inner.read(destination)?;
-        validate_read_count(read, destination.len())?;
+        let read = match self
+            .inner
+            .read(destination)
+            .map_err(|error| error.with_accumulated_progress(0, destination.len()))
+        {
+            Ok(read) => read,
+            Err(error) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                self.items_read = self
+                    .items_read
+                    .saturating_add(u64::try_from(confirmed).unwrap_or(u64::MAX));
+                return Err(error);
+            }
+        };
+        validate_read_count(read, destination.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         let read_u64 = u64::try_from(read).unwrap_or(u64::MAX);
         self.items_read = self.items_read.saturating_add(read_u64);
         Ok(read)
@@ -198,7 +222,7 @@ where
     ///
     /// Returns an error reported by the wrapped input.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
     }
 }

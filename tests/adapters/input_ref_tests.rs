@@ -18,11 +18,11 @@ struct VectorCharInput;
 impl Input for VectorCharInput {
     type Item = char;
 
-    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar read called")
     }
 
-    fn read_vectored(&mut self, buffers: &mut [&mut [char]]) -> io::Result<usize> {
+    fn read_vectored(&mut self, buffers: &mut [&mut [char]]) -> qubit_io::TransferResult<usize> {
         let mut chars = ['甲', '乙', '丙', '丁'].into_iter();
         let mut total = 0;
         for buffer in buffers {
@@ -57,13 +57,16 @@ struct EmptyErrorInput(Rc<Cell<usize>>);
 impl Input for EmptyErrorInput {
     type Item = char;
 
-    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar read called")
     }
 
-    fn read_vectored(&mut self, _: &mut [&mut [char]]) -> io::Result<usize> {
+    fn read_vectored(&mut self, _: &mut [&mut [char]]) -> qubit_io::TransferResult<usize> {
         self.0.set(self.0.get() + 1);
-        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        Err(qubit_io::TransferError::from_io(
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            qubit_io::TransferProgress::Exact(0),
+        ))
     }
 }
 
@@ -104,7 +107,12 @@ impl Input for CharInput {
         self.buffered
     }
 
-    unsafe fn read_unchecked(&mut self, output: &mut [char], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [char],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         let remaining = self.items.len() - self.position;
         let read = remaining.min(count);
         output[index..index + read].copy_from_slice(&self.items[self.position..self.position + read]);

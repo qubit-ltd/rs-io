@@ -8,13 +8,13 @@
 
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
 use qubit_io::AsyncInput;
+use qubit_io::TransferResult as Result;
 
 struct ForbiddenErrorInput {
     kind: ErrorKind,
@@ -31,7 +31,10 @@ impl AsyncInput for ForbiddenErrorInput {
         _index: usize,
         _count: usize,
     ) -> Poll<Result<usize>> {
-        Poll::Ready(Err(Error::new(self.kind, "forbidden async error")))
+        Poll::Ready(Err(super::support_tests::transfer_error(Error::new(
+            self.kind,
+            "forbidden async error",
+        ))))
     }
 }
 
@@ -47,6 +50,7 @@ fn test_async_contract_normalizes_forbidden_error_kinds() {
         match result {
             Poll::Ready(Err(error)) => {
                 assert_eq!(ErrorKind::InvalidData, error.kind());
+                assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
             }
             Poll::Ready(Ok(_)) => panic!("forbidden async error should fail"),
             Poll::Pending => panic!("forbidden async error should be ready"),

@@ -6,14 +6,18 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use digest::Digest;
 
 use crate::ByteOutput;
 use crate::Output;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_write_count;
 
 /// Byte output wrapper that computes a digest of successfully accepted bytes.
@@ -51,6 +55,8 @@ pub struct DigestOutput<O, D> {
     inner: O,
     /// Digest state updated after successful writes.
     hasher: D,
+    /// Original uncertainty that must be reconciled before another write.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<O, D> DigestOutput<O, D>
@@ -69,7 +75,11 @@ where
     /// Returns a wrapper preserving the supplied initial digest state.
     #[inline(always)]
     pub const fn new(inner: O, hasher: D) -> Self {
-        Self { inner, hasher }
+        Self {
+            inner,
+            hasher,
+            recovery_error: None,
+        }
     }
 
     /// Returns a snapshot of the current digest without changing its state.
@@ -87,6 +97,25 @@ where
         D: Clone,
     {
         self.hasher.clone().finalize()
+    }
+
+    /// Returns the original error that currently prevents writes, if any.
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&TransferError> {
+        self.recovery_error.as_deref()
+    }
+
+    /// Replaces the digest state after the output stream has been reconciled.
+    ///
+    /// The replacement must represent every byte that should contribute to
+    /// the digest at the reconciled output position.
+    ///
+    /// # Parameters
+    ///
+    /// - `hasher`: Replacement digest state for the reconciled output position.
+    pub fn recover_with_hasher(&mut self, hasher: D) {
+        self.hasher = hasher;
+        self.recovery_error = None;
     }
 
     /// Consumes this wrapper and finalizes the digest without performing I/O.
@@ -167,6 +196,16 @@ where
     pub fn into_parts(self) -> (O, D) {
         (self.inner, self.hasher)
     }
+
+    /// Consumes the wrapper and preserves any unresolved transfer cause.
+    ///
+    /// # Returns
+    ///
+    /// The output, digest state and optional uncertainty that must be
+    /// reconciled.
+    pub fn into_parts_with_recovery(self) -> (O, D, Option<Arc<TransferError>>) {
+        (self.inner, self.hasher, self.recovery_error)
+    }
 }
 
 impl<O, D> Output for DigestOutput<O, D>
@@ -202,19 +241,47 @@ where
     /// # Errors
     ///
     /// Returns an error from the wrapped output, including
-    /// [`io::ErrorKind::InvalidData`] when it reports an impossible count. No
-    /// bytes are added to the hasher when an error is returned.
+    /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
+    /// Any confirmed prefix is added to the hasher. An uncertain prefix also
+    /// locks subsequent writes until the output is reconciled.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without updating
-    /// the hasher.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
+    /// updating the hasher.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be valid in `input`.
     #[inline]
-    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> io::Result<usize> {
-        let written = self.inner.write(&input[index..index + count])?;
-        validate_write_count(written, count)?;
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        if let Some(cause) = &self.recovery_error {
+            return Err(TransferError::recovery_required(Arc::clone(cause)));
+        }
+        let written = match self
+            .inner
+            .write(&input[index..index + count])
+            .map_err(|error| error.with_accumulated_progress(0, count))
+        {
+            Ok(written) => written,
+            Err(error) => {
+                let progress = error.progress();
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                if confirmed != 0 {
+                    self.hasher.update(&input[index..index + confirmed]);
+                }
+                if matches!(progress, TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. })
+                {
+                    let cause = Arc::new(error);
+                    self.recovery_error = Some(Arc::clone(&cause));
+                    return Err(TransferError::RecoveryRequired { cause, progress });
+                }
+                return Err(error);
+            }
+        };
+        validate_write_count(written, count)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if written != 0 {
             self.hasher.update(&input[index..index + written]);
         }
@@ -231,7 +298,7 @@ where
     ///
     /// Returns an error reported by the wrapped output.
     #[inline(always)]
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.inner.flush()
     }
 }
@@ -258,7 +325,7 @@ where
     ///
     /// Returns an error reported by the wrapped output.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
     }
 }

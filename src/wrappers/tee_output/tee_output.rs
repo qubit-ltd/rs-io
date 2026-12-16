@@ -10,18 +10,20 @@ use std::io;
 use std::io::SeekFrom;
 
 use crate::Output;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_write_count;
 use crate::wrappers::internal::tee_failure::TeeFailure;
+use crate::wrappers::internal::tee_failure::mirror_write;
 
 /// Output wrapper that mirrors successfully accepted items to a branch output.
 ///
 /// Operations are ordered and not transactional. A branch write failure is
-/// latched after primary progress; the write reports that progress, and later
-/// non-empty writes, flushes, and seeks return the stored error. Check `flush`
-/// after finite writes or inspect the error from
-/// [`into_parts`](Self::into_parts). A returned `Ok(n)` describes primary
-/// progress, not successful mirroring.
+/// returned immediately with both route progress values and latches the tee
+/// until an explicit successful absolute seek reconciles both outputs.
 ///
 /// # Type Parameters
 ///
@@ -48,7 +50,7 @@ pub struct TeeOutput<P, B> {
     inner: P,
     /// Branch output receiving mirrored items.
     branch: B,
-    /// First branch write failure retained for later reporting.
+    /// First unresolved mirror or seek failure retained for later reporting.
     failure: TeeFailure,
 }
 
@@ -94,20 +96,6 @@ impl<P, B> TeeOutput<P, B> {
         &self.branch
     }
 
-    /// Returns `Some(error)` after the first branch write failure, or `None`
-    /// while mirroring has not failed.
-    ///
-    /// This state does not cover panics or arbitrary effects of custom streams.
-    ///
-    /// # Returns
-    ///
-    /// Returns the first recorded branch error, or `None` if mirroring has not
-    /// failed.
-    #[inline]
-    pub fn branch_error(&self) -> Option<&io::Error> {
-        self.failure.error()
-    }
-
     /// Returns mutable access to the primary output.
     ///
     /// Direct writes, flushes, and seeks bypass the branch.
@@ -141,10 +129,11 @@ impl<P, B> TeeOutput<P, B> {
     ///
     /// # Returns
     ///
-    /// Returns the primary output, branch output, and first branch error.
+    /// Returns the primary output, branch output, and unresolved structured
+    /// transfer error.
     #[inline(always)]
     #[must_use = "the outputs and first branch error should be handled"]
-    pub fn into_parts(self) -> (P, B, Option<io::Error>) {
+    pub fn into_parts(self) -> (P, B, Option<TransferError>) {
         (self.inner, self.branch, self.failure.into_error())
     }
 }
@@ -181,9 +170,11 @@ where
     ///
     /// # Errors
     ///
-    /// Returns primary progress even if mirroring fails. The first branch
-    /// error is latched and prevents later non-empty writes; callers must check
-    /// [`branch_error`](Self::branch_error) or `flush` after finite writes.
+    /// Returns a structured mirror error immediately if the branch cannot
+    /// accept the primary's confirmed prefix. The error reports progress for
+    /// both routes. That first failure is latched and later non-empty writes
+    /// and flushes are rejected until a successful absolute seek reconciles
+    /// both routes.
     ///
     /// An invalid count returns [`io::ErrorKind::InvalidData`] before the
     /// branch is written.
@@ -192,23 +183,52 @@ where
     ///
     /// `index..index + count` must be valid in `input`.
     #[inline]
-    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
         self.failure.check()?;
-        let written = self.inner.write(&input[index..index + count])?;
-        validate_write_count(written, count)?;
-        if written != 0
-            && let Err(error) = self.branch.write_fully(&input[index..index + written])
-        {
-            self.failure.record(error);
+        let (written, primary_error) = match self.inner.write(&input[index..index + count]) {
+            Ok(written) => (written, None),
+            Err(error) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                (confirmed, Some(error))
+            }
+        };
+        validate_write_count(written, count)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        let branch_error = if written == 0 {
+            None
+        } else {
+            mirror_write(&mut self.branch, &input[index..index + written]).err()
+        };
+        if let Some(branch_error) = branch_error {
+            let primary_progress = primary_error
+                .as_ref()
+                .map_or(TransferProgress::Exact(written), TransferError::progress);
+            let mirrored = branch_error.progress();
+            return Err(self
+                .failure
+                .mirror(primary_error, Some(branch_error), primary_progress, mirrored));
+        }
+        if let Some(error) = primary_error {
+            // An inexact primary count leaves alignment uncertain even if the
+            // confirmed prefix was mirrored successfully.
+            if matches!(error.progress(), TransferProgress::AtLeast(_)) {
+                let progress = error.progress();
+                let failure = self
+                    .failure
+                    .mirror(Some(error), None, progress, TransferProgress::Exact(written));
+                return Err(failure);
+            }
+            return Err(error);
         }
         Ok(written)
     }
 
-    /// Reports a latched branch error, or flushes the primary and then the
-    /// branch.
+    /// Flushes the primary and then the branch when no failure is latched.
     ///
     /// # Returns
     ///
@@ -216,20 +236,33 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a previously latched branch write error without flushing either
-    /// output. The primary may still contain buffered items; use
-    /// [`into_parts`](Self::into_parts) to recover the outputs and inspect
-    /// their state before deciding how to continue. Do not blindly replay
-    /// items already accepted by the primary.
+    /// Returns a zero-progress recovery error without flushing either output
+    /// while the routes remain unreconciled. The primary may still contain
+    /// buffered items; use [`into_parts`](Self::into_parts) to recover them.
     ///
     /// If no branch write error is latched, returns the primary flush error
     /// without flushing the branch, or returns the branch flush error after the
     /// primary has flushed successfully.
     #[inline]
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.failure.check()?;
-        self.inner.flush()?;
-        self.branch.flush()
+        if let Err(error) = self.inner.flush() {
+            return Err(self.failure.mirror(
+                Some(error),
+                None,
+                TransferProgress::Exact(0),
+                TransferProgress::Exact(0),
+            ));
+        }
+        if let Err(error) = self.branch.flush() {
+            return Err(self.failure.mirror(
+                None,
+                Some(error),
+                TransferProgress::Exact(0),
+                TransferProgress::Exact(0),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -259,20 +292,38 @@ where
     /// Returns a primary seek error without seeking the branch. If the branch
     /// seek fails, the primary remains at its new position.
     ///
-    /// A branch seek error is returned directly and is not latched in
-    /// `branch_error()`. Later transfers can still succeed at the streams'
-    /// different positions. Stop ordinary transfers after such an error.
-    /// Once the underlying seek failure is resolved, explicitly seek both
-    /// streams through this wrapper to a chosen absolute position and check
-    /// success before resuming. This applies only when no earlier
-    /// mirror-transfer failure is latched. Repositioning aligns future
-    /// transfers; it does not repair bytes already mirrored at an incorrect
-    /// offset or roll back effects.
+    /// Any seek that cannot establish alignment is latched. Only a successful
+    /// absolute seek of both routes reconciles the state; repositioning does
+    /// not repair bytes already mirrored at an incorrect offset.
     #[inline]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.failure.check()?;
-        let position = self.inner.seek_to(position)?;
-        self.branch.seek_to(SeekFrom::Start(position))?;
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
+        let recovering = self.failure.is_latched();
+        if recovering && !matches!(position, SeekFrom::Start(_)) {
+            return Err(SeekError::drain(
+                self.failure.recovery_error().expect("latched error"),
+                None,
+                None,
+            ));
+        }
+        let position = match self.inner.seek_to(position) {
+            Ok(position) => position,
+            Err(error) => {
+                let seek_error = SeekError::primary(
+                    io::Error::new(error.kind(), error),
+                    self.inner.seek_to(SeekFrom::Current(0)).ok(),
+                    self.branch.seek_to(SeekFrom::Current(0)).ok(),
+                );
+                return Err(self.failure.record_seek(seek_error));
+            }
+        };
+        if let Err(error) = self.branch.seek_to(SeekFrom::Start(position)) {
+            let branch_position = self.branch.seek_to(SeekFrom::Current(0)).ok();
+            let seek_error = SeekError::branch(io::Error::new(error.kind(), error), Some(position), branch_position);
+            return Err(self.failure.record_seek(seek_error));
+        }
+        if recovering {
+            self.failure.clear();
+        }
         Ok(position)
     }
 }

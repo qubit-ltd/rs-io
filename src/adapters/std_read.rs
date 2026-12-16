@@ -8,6 +8,8 @@
 
 //! Adapter from a Qubit synchronous input to the standard library reader.
 
+use std::io::Error;
+use std::io::ErrorKind;
 use std::io::IoSliceMut;
 use std::io::Read;
 use std::io::Result;
@@ -16,31 +18,28 @@ use std::io::SeekFrom;
 
 use crate::ByteInput;
 use crate::Input;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::adapters::ExactReadProgress;
 use crate::traits::validate_read_count;
 use crate::util::byte_slices_mut;
 use crate::util::requested_items;
 
-/// Adapts an [`Input`] of bytes to [`std::io::Read`].
+/// Adapts an exact-progress [`ByteInput`] to [`std::io::Read`].
 ///
-/// Vectored reads forward the inner [`Input::read_vectored`] override when
-/// buffers are non-empty; actual scatter/gather behavior depends on that
-/// implementation and the platform. Constructing the adapter does not
-/// allocate. Exactly one descriptor uses stack storage; multiple descriptors
-/// may allocate temporary descriptor storage, and the inner input may allocate
-/// independently. Length overflow returns `InvalidInput`; multiple-descriptor
-/// preparation failure returns `OutOfMemory` before the inner call. A count
-/// larger than the total capacity returns `InvalidData` after the inner call;
-/// its side effects are not undone. Short progress and inner errors are
-/// returned as reported, and interrupted reads are not retried.
+/// When an input fails after confirming a positive prefix, `Read::read` first
+/// returns that prefix and stores the failure. The next non-empty read or
+/// `into_parts` returns it without another call to the input. Empty reads do
+/// not consume it. `read_exact` and `read_to_end` inherit the same behavior
+/// from the standard library's repeated calls to `read`.
 ///
-/// A wrapped tee reports successful primary progress even if its mirror branch
-/// fails. Check the tee's branch error after finite reads; a later non-empty
-/// read returns the latched error.
+/// Vectored methods count the logical concatenation of the supplied buffers.
 ///
 /// # Type Parameters
 ///
-/// - `I`: Input that supplies bytes to the standard reader.
+/// - `I`: Byte input that promises exact error progress.
 ///
 /// # Examples
 ///
@@ -53,46 +52,41 @@ use crate::util::requested_items;
 /// let mut bytes = Vec::new();
 /// reader.read_to_end(&mut bytes).expect("reading should succeed");
 /// assert_eq!(bytes, b"hello");
+/// let (inner, pending_error) = reader.into_parts();
+/// assert!(pending_error.is_none());
+/// assert_eq!(inner.into_inner(), b"hello");
 /// ```
 ///
-/// A read-only input implements `Read` without providing seek capability:
+/// A read-only input without the exact-progress capability cannot be exposed
+/// as a standard reader:
 ///
-/// ```
-/// use qubit_io::{Input, StdRead};
-/// use std::io::{Read, Result};
+/// ```compile_fail
+/// use qubit_io::Input;
+/// use qubit_io::StdRead;
+/// use qubit_io::TransferResult;
+/// use std::io::Read;
 ///
-/// struct ReadOnly;
-/// impl Input for ReadOnly {
+/// struct UnknownInput;
+/// impl Input for UnknownInput {
 ///     type Item = u8;
-///     unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> Result<usize> {
+///     unsafe fn read_unchecked(
+///         &mut self,
+///         _output: &mut [u8],
+///         _index: usize,
+///         _count: usize,
+///     ) -> TransferResult<usize> {
 ///         Ok(0)
 ///     }
 /// }
-/// fn require_read<T: Read>(_: &T) {}
-/// require_read(&StdRead::new(ReadOnly));
-/// ```
-///
-/// It does not provide `Seek` unless its input is seekable:
-///
-/// ```compile_fail,E0277
-/// use qubit_io::{Input, StdRead};
-/// use std::io::{Result, Seek};
-///
-/// struct ReadOnly;
-/// impl Input for ReadOnly {
-///     type Item = u8;
-///     unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> Result<usize> {
-///         Ok(0)
-///     }
-/// }
-/// fn require_seek<T: Seek>() {}
-/// require_seek::<StdRead<ReadOnly>>();
+/// fn require_read(reader: impl Read) {}
+/// require_read(StdRead::new(UnknownInput));
 /// ```
 #[must_use]
-#[repr(transparent)]
 pub struct StdRead<I> {
     /// Wrapped byte input.
     inner: I,
+    /// A failure whose exact positive prefix has already been returned as `Ok`.
+    pending_error: Option<TransferError>,
 }
 
 impl<I> StdRead<I> {
@@ -104,17 +98,20 @@ impl<I> StdRead<I> {
     ///
     /// # Returns
     ///
-    /// Returns an adapter that owns `inner`.
+    /// A reader with no pending failure and no I/O performed.
     #[inline]
     pub const fn new(inner: I) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            pending_error: None,
+        }
     }
 
     /// Returns a shared reference to the wrapped input.
     ///
     /// # Returns
     ///
-    /// Returns the wrapped input borrowed for the lifetime of `self`.
+    /// The inner input borrowed for the lifetime of `self`.
     #[must_use = "the wrapped input reference should be used"]
     #[inline]
     pub const fn get_ref(&self) -> &I {
@@ -123,29 +120,45 @@ impl<I> StdRead<I> {
 
     /// Returns mutable access to the wrapped input.
     ///
+    /// Any deferred error remains stored and will be reported before a later
+    /// non-empty standard read invokes the inner input.
+    ///
     /// # Returns
     ///
-    /// Returns the wrapped input mutably borrowed for the lifetime of `self`.
+    /// The inner input mutably borrowed for the lifetime of `self`.
     #[must_use = "the wrapped input reference should be used"]
     #[inline]
     pub fn get_mut(&mut self) -> &mut I {
         &mut self.inner
     }
 
-    /// Unwraps and returns the wrapped input.
+    /// Returns the inner input and any error not yet reported to `Read`.
+    ///
+    /// This operation performs no I/O. The caller can reconcile the input
+    /// before retrying it or pass the deferred error to its own error path.
     ///
     /// # Returns
     ///
-    /// Returns the owned input, consuming the adapter.
+    /// The owned input together with its unreported structured failure, if any.
     #[inline]
-    pub fn into_inner(self) -> I {
-        self.inner
+    pub fn into_inner(self) -> (I, Option<TransferError>) {
+        (self.inner, self.pending_error)
+    }
+
+    /// Returns the inner input and any error not yet reported to `Read`.
+    ///
+    /// # Returns
+    ///
+    /// The same object/error pair returned by [`into_inner`](Self::into_inner).
+    #[inline]
+    pub fn into_parts(self) -> (I, Option<TransferError>) {
+        self.into_inner()
     }
 }
 
 impl<I> Read for StdRead<I>
 where
-    I: ByteInput,
+    I: ByteInput + ExactReadProgress,
 {
     /// Reads bytes from the wrapped input into `output`.
     ///
@@ -155,23 +168,36 @@ where
     ///
     /// # Returns
     ///
-    /// Returns the number of bytes read. A zero count means `output` is empty
-    /// or the input reached EOF.
+    /// The number of bytes read. An exact positive prefix from a failed input
+    /// operation is returned first; the associated error is deferred.
     ///
     /// # Errors
     ///
-    /// Returns the wrapped input's error unchanged. Returns `InvalidData` if
-    /// the wrapped input reports more bytes than `output` can hold. Validation
-    /// does not undo side effects of the inner call.
+    /// Returns a zero-progress input failure immediately, or a deferred
+    /// failure from the prior operation. Returns `InvalidData` if the input
+    /// violates the exact-progress contract or reports more bytes than fit.
     #[inline]
     fn read(&mut self, output: &mut [u8]) -> Result<usize> {
-        let read = Input::read(&mut self.inner, output)?;
-        validate_read_count(read, output.len())?;
-        Ok(read)
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(transfer_error_to_io(error));
+        }
+        match Input::read(&mut self.inner, output) {
+            Ok(read) => {
+                validate_read_count(read, output.len())?;
+                Ok(read)
+            }
+            Err(error) => report_or_defer(error, output.len(), &mut self.pending_error),
+        }
     }
 
     /// Reads into the supplied buffers in order, forwarding the inner
     /// vectored override.
+    ///
+    /// Progress is measured across the concatenated buffers, including a
+    /// prefix that crosses a buffer boundary.
     ///
     /// # Parameters
     ///
@@ -179,38 +205,43 @@ where
     ///
     /// # Returns
     ///
-    /// Returns the number of bytes read. A zero count means every buffer has
-    /// zero capacity or the input reached EOF. Zero-capacity buffers return
-    /// zero without calling the wrapped input.
+    /// The number of bytes read. Empty buffers return zero without consuming a
+    /// deferred error.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the requested capacity overflows, or
-    /// `OutOfMemory` if multiple-descriptor preparation cannot allocate.
-    /// Returns the wrapped input's error unchanged. Returns `InvalidData` if
-    /// the wrapped input reports more bytes than the buffers can hold; its
-    /// side effects are not undone.
+    /// Returns sizing/allocation errors before I/O, zero-progress input
+    /// failures, or previously deferred failures. Invalid progress is reported
+    /// as `InvalidData`.
     #[inline]
     fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> Result<usize> {
-        let capacity = requested_items(buffers.iter().map(|buffer| buffer.len()))?;
-        if capacity == 0 {
+        if buffers.iter().all(|buffer| buffer.is_empty()) {
             return Ok(0);
         }
+        if let Some(error) = self.pending_error.take() {
+            return Err(transfer_error_to_io(error));
+        }
+        let capacity = requested_items(buffers.iter().map(|buffer| buffer.len()))?;
         let count = if let [buffer] = buffers {
             let mut slices = [&mut buffer[..]];
-            Input::read_vectored(&mut self.inner, &mut slices)?
+            Input::read_vectored(&mut self.inner, &mut slices)
         } else {
             let mut slices = byte_slices_mut(buffers)?;
-            Input::read_vectored(&mut self.inner, &mut slices)?
+            Input::read_vectored(&mut self.inner, &mut slices)
         };
-        validate_read_count(count, capacity)?;
-        Ok(count)
+        match count {
+            Ok(read) => {
+                validate_read_count(read, capacity)?;
+                Ok(read)
+            }
+            Err(error) => report_or_defer(error, capacity, &mut self.pending_error),
+        }
     }
 }
 
 impl<I> Seek for StdRead<I>
 where
-    I: ByteInput + Seekable<Unit = u8>,
+    I: ByteInput + ExactReadProgress + Seekable<Unit = u8>,
 {
     /// Seeks the wrapped input to a byte position.
     ///
@@ -220,13 +251,54 @@ where
     ///
     /// # Returns
     ///
-    /// Returns the new absolute byte position.
+    /// The new absolute byte position.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the wrapped input.
+    /// Returns any deferred read failure before performing a seek, or the
+    /// structured seek failure wrapped as a standard I/O error.
     #[inline]
     fn seek(&mut self, position: SeekFrom) -> Result<u64> {
-        Seekable::seek_to(&mut self.inner, position)
+        if let Some(error) = self.pending_error.take() {
+            return Err(transfer_error_to_io(error));
+        }
+        Seekable::seek_to(&mut self.inner, position).map_err(seek_error_to_io)
     }
+}
+
+/// Reports an error with no confirmed progress or defers it after a prefix.
+///
+/// # Parameters
+///
+/// - `error`: Structured transfer failure to report or defer.
+/// - `requested`: Item count offered by the current standard I/O call.
+/// - `pending_error`: Slot that retains an error after returning its confirmed
+///   prefix.
+fn report_or_defer(error: TransferError, requested: usize, pending_error: &mut Option<TransferError>) -> Result<usize> {
+    match error.progress() {
+        TransferProgress::Exact(0) => Err(transfer_error_to_io(error)),
+        TransferProgress::Exact(count) if count <= requested => {
+            *pending_error = Some(error);
+            Ok(count)
+        }
+        TransferProgress::Exact(_) | TransferProgress::AtLeast(_) => Err(Error::new(ErrorKind::InvalidData, error)),
+    }
+}
+
+/// Wraps a structured transfer failure as a standard I/O error.
+///
+/// # Parameters
+///
+/// - `error`: Transfer failure to preserve as the cause.
+fn transfer_error_to_io(error: TransferError) -> Error {
+    Error::new(error.kind(), error)
+}
+
+/// Wraps a structured seek failure as a standard I/O error.
+///
+/// # Parameters
+///
+/// - `error`: Seek failure to preserve as the cause.
+fn seek_error_to_io(error: SeekError) -> Error {
+    Error::new(error.kind(), error)
 }

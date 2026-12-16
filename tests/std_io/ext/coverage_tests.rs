@@ -15,6 +15,7 @@ mod coverage_cases {
     use qubit_io::Input;
     use qubit_io::Output;
     use qubit_io::Streams;
+    use qubit_io::TransferResult;
     use qubit_io::coverage_add_item_count_overflow;
     use qubit_io::coverage_fail_next_add_item_count;
     use qubit_io::coverage_fail_next_reserve;
@@ -45,7 +46,7 @@ mod coverage_cases {
     impl Input for ChunkInput {
         type Item = u16;
 
-        unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> std::io::Result<usize> {
+        unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
             let Some(chunk) = self.chunks.pop_front() else {
                 return Ok(0);
             };
@@ -66,12 +67,12 @@ mod coverage_cases {
     impl Output for CollectOutput {
         type Item = u16;
 
-        unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+        unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
             self.values.extend_from_slice(&input[index..index + count]);
             Ok(count)
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> TransferResult<()> {
             Ok(())
         }
     }
@@ -81,7 +82,10 @@ mod coverage_cases {
         let error = coverage_add_item_count_overflow().expect_err("copied item count overflow should fail");
 
         assert_eq!(ErrorKind::InvalidData, error.kind());
-        assert_eq!("copied item count overflows u64", error.to_string());
+        assert_eq!(
+            "I/O failed after at least 18446744073709551615 items: copied item count overflows u64",
+            error.to_string()
+        );
     }
 
     #[test]

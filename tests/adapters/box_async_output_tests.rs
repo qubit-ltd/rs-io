@@ -18,6 +18,9 @@ use qubit_io::AsyncClose;
 use qubit_io::AsyncCountingOutput;
 use qubit_io::AsyncOutput;
 use qubit_io::BoxAsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 /// State recorded by the pinned asynchronous output.
 #[derive(Default)]
@@ -46,7 +49,7 @@ impl AsyncOutput for PinnedByteOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: The pinned field is not moved while accessing the shared
         // state.
         let this = unsafe { self.get_unchecked_mut() };
@@ -57,7 +60,7 @@ impl AsyncOutput for PinnedByteOutput {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: The pinned field is not moved while accessing the shared
         // state.
         let this = unsafe { self.get_unchecked_mut() };
@@ -67,7 +70,7 @@ impl AsyncOutput for PinnedByteOutput {
 }
 
 impl AsyncClose for PinnedByteOutput {
-    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: The pinned field is not moved while accessing the shared
         // state.
         let this = unsafe { self.get_unchecked_mut() };
@@ -158,7 +161,7 @@ struct SafeOverrideOutput;
 impl AsyncOutput for SafeOverrideOutput {
     type Item = u8;
 
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(1))
     }
 
@@ -168,11 +171,11 @@ impl AsyncOutput for SafeOverrideOutput {
         _: &[u8],
         _: usize,
         _: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("boxed output must preserve the safe poll_write override")
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -197,8 +200,11 @@ struct ErrorOutput(std::io::ErrorKind);
 impl AsyncOutput for ErrorOutput {
     type Item = u8;
 
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
-        Poll::Ready(Err(std::io::Error::new(self.0, "scripted write error")))
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            std::io::Error::new(self.0, "scripted write error"),
+            TransferProgress::Exact(0),
+        )))
     }
 
     unsafe fn poll_write_unchecked(
@@ -207,18 +213,24 @@ impl AsyncOutput for ErrorOutput {
         _: &[u8],
         _: usize,
         _: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("safe override must be forwarded")
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Err(std::io::Error::new(self.0, "scripted flush error")))
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Err(TransferError::flush(
+            std::io::Error::new(self.0, "scripted flush error"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
 impl AsyncClose for ErrorOutput {
-    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Err(std::io::Error::new(self.0, "scripted close error")))
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Err(TransferError::flush(
+            std::io::Error::new(self.0, "scripted close error"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
@@ -228,11 +240,17 @@ fn test_box_async_output_normalizes_forbidden_errors_on_write_flush_and_close() 
         let mut output = BoxAsyncOutput::new(Box::new(ErrorOutput(kind)));
         let mut cx = context();
         let write = AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[1]);
-        assert!(matches!(write, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+        assert!(
+            matches!(write, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::Exact(0))
+        );
         let flush = AsyncOutput::poll_flush(Pin::new(&mut output), &mut cx);
-        assert!(matches!(flush, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+        assert!(
+            matches!(flush, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::Exact(0))
+        );
         let close = AsyncClose::poll_close(Pin::new(&mut output), &mut cx);
-        assert!(matches!(close, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+        assert!(
+            matches!(close, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::Exact(0))
+        );
     }
 }
 
@@ -247,11 +265,11 @@ impl AsyncOutput for UncheckedOverreportOutput {
         _: &[u8],
         _: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(count + 1))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -262,7 +280,9 @@ fn test_box_async_output_unchecked_validates_counts_and_zero_count() {
     let mut cx = context();
     // SAFETY: The one-item range is valid.
     let result = unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) };
-    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+    assert!(
+        matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::AtLeast(0))
+    );
     // SAFETY: The zero-count range is valid.
     assert!(matches!(
         unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[], 0, 0) },
@@ -275,7 +295,7 @@ struct OverreportSafeOutput;
 impl AsyncOutput for OverreportSafeOutput {
     type Item = u8;
 
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, input: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, input: &[u8]) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(input.len() + 1))
     }
 
@@ -285,11 +305,11 @@ impl AsyncOutput for OverreportSafeOutput {
         _: &[u8],
         _: usize,
         _: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("safe override must be forwarded")
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -299,5 +319,7 @@ fn test_box_async_output_rejects_safe_overreported_count() {
     let mut output = BoxAsyncOutput::new(Box::new(OverreportSafeOutput));
     let mut cx = context();
     let result = AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[1]);
-    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+    assert!(
+        matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::AtLeast(0))
+    );
 }

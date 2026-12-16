@@ -7,13 +7,13 @@
 // =============================================================================
 
 use std::future::Future;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncClose;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 
 /// Future that closes an [`AsyncClose`] output.
 ///
@@ -33,7 +33,7 @@ use crate::traits::normalize_async_error;
 /// use qubit_io::AsyncClose;
 /// use qubit_io::AsyncOutput;
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::Context;
@@ -52,14 +52,14 @@ use crate::traits::normalize_async_error;
 ///         _input: &[u8],
 ///         _index: usize,
 ///         _count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         unreachable!("the example only closes the output")
 ///     }
 ///
 ///     fn poll_flush(
 ///         self: Pin<&mut Self>,
 ///         _cx: &mut Context<'_>,
-///     ) -> Poll<Result<()>> {
+///     ) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -68,7 +68,7 @@ use crate::traits::normalize_async_error;
 ///     fn poll_close(
 ///         self: Pin<&mut Self>,
 ///         _cx: &mut Context<'_>,
-///     ) -> Poll<Result<()>> {
+///     ) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -123,7 +123,7 @@ where
     O: AsyncClose + ?Sized,
 {
     /// Result produced when the close operation becomes ready.
-    type Output = Result<()>;
+    type Output = TransferResult<()>;
 
     /// Polls the close operation.
     ///
@@ -152,7 +152,7 @@ where
             .output
             .as_mut()
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_error));
+            .map(|result| result.map_err(normalize_async_transfer_error));
         if result.is_ready() {
             this.completed = true;
         }

@@ -6,25 +6,24 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
 use std::io::SeekFrom;
 
 use crate::Input;
 use crate::Output;
 use crate::Seekable;
 use crate::SyncSeekTeeInput;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_read_count;
 use crate::wrappers::internal::tee_failure::TeeFailure;
+use crate::wrappers::internal::tee_failure::mirror_write;
 
 /// Input wrapper that mirrors successfully returned items to a branch output.
 ///
-/// A branch failure is latched after the source and destination have advanced.
-/// The read still reports primary progress; later non-empty reads fail before
-/// touching either stream. Callers must inspect
-/// [`branch_error`](Self::branch_error) after finite reads or the error
-/// returned by [`into_parts`](Self::into_parts).
-/// Seeking checks for an earlier latched branch transfer error before moving
-/// either stream; seek failures themselves are returned without being latched.
+/// A branch failure is returned immediately with primary and branch progress
+/// and latched until ownership is recovered with [`into_parts`](Self::into_parts).
+/// This wrapper cannot reconcile the branch position after a failed mirror.
 ///
 /// # Type Parameters
 ///
@@ -53,7 +52,7 @@ pub struct TeeInput<I, B> {
     inner: I,
     /// Branch output receiving mirrored items.
     branch: B,
-    /// First branch write error, retained after source progress.
+    /// First unresolved mirror failure retained after source progress.
     failure: TeeFailure,
 }
 
@@ -140,22 +139,8 @@ impl<I, B> TeeInput<I, B> {
         &mut self.branch
     }
 
-    /// Returns `Some(error)` after the first branch write failure, or `None`
-    /// while mirroring has not failed.
-    ///
-    /// This state does not cover panics or arbitrary effects of custom streams.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Some(&error)` after a branch write failure, or `None` before
-    /// any branch write failure.
-    #[must_use = "check whether branch mirroring has failed"]
-    pub fn branch_error(&self) -> Option<&io::Error> {
-        self.failure.error()
-    }
-
     /// Consumes this wrapper and returns both streams and any latched branch
-    /// error.
+    /// structured transfer error.
     ///
     /// # Returns
     ///
@@ -163,7 +148,7 @@ impl<I, B> TeeInput<I, B> {
     /// The error is `Some` after a branch write failure and `None` otherwise.
     #[inline(always)]
     #[must_use = "the returned error must be checked when mirroring may have failed"]
-    pub fn into_parts(self) -> (I, B, Option<io::Error>) {
+    pub fn into_parts(self) -> (I, B, Option<TransferError>) {
         (self.inner, self.branch, self.failure.into_error())
     }
 }
@@ -200,28 +185,61 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the primary progress even if mirroring fails. The first branch
-    /// error is latched and prevents later non-empty reads; inspect
-    /// [`branch_error`](Self::branch_error) after finite reads.
+    /// Returns a structured mirror error immediately if the branch cannot
+    /// accept the source's confirmed prefix. The error reports progress for
+    /// both routes. That failure is latched; this wrapper has no operation
+    /// that can prove the branch is reconciled, so recover ownership with
+    /// [`into_parts`](Self::into_parts).
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] before the
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] before the
     /// branch is written.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be valid in `output`.
     #[inline]
-    unsafe fn read_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [Self::Item],
+        index: usize,
+        count: usize,
+    ) -> TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
         self.failure.check()?;
-        let read = self.inner.read(&mut output[index..index + count])?;
-        validate_read_count(read, count)?;
-        if read != 0
-            && let Err(error) = self.branch.write_fully(&output[index..index + read])
-        {
-            self.failure.record(error);
+        let (read, primary_error) = match self.inner.read(&mut output[index..index + count]) {
+            Ok(read) => (read, None),
+            Err(error) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                (confirmed, Some(error))
+            }
+        };
+        validate_read_count(read, count).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        let branch_error = if read == 0 {
+            None
+        } else {
+            mirror_write(&mut self.branch, &output[index..index + read]).err()
+        };
+        if let Some(branch_error) = branch_error {
+            let primary_progress = primary_error
+                .as_ref()
+                .map_or(TransferProgress::Exact(read), TransferError::progress);
+            let mirrored = branch_error.progress();
+            return Err(self
+                .failure
+                .mirror(primary_error, Some(branch_error), primary_progress, mirrored));
+        }
+        if let Some(error) = primary_error {
+            if matches!(error.progress(), TransferProgress::AtLeast(_)) {
+                let progress = error.progress();
+                return Err(self
+                    .failure
+                    .mirror(Some(error), None, progress, TransferProgress::Exact(read)));
+            }
+            return Err(error);
         }
         Ok(read)
     }
@@ -251,8 +269,10 @@ where
     ///
     /// Returns an error reported by the source input.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.failure.check()?;
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, crate::SeekError> {
+        self.failure
+            .check()
+            .map_err(|error| crate::SeekError::drain(error, None, None))?;
         self.inner.seek_to(position)
     }
 }

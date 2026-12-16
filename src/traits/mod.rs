@@ -44,6 +44,7 @@ pub use byte_output::ByteOutput;
 pub use char_input::CharInput;
 pub use char_output::CharOutput;
 pub use input::Input;
+#[cfg(any(feature = "futures-io", feature = "tokio"))]
 pub(crate) use internal::normalize_async_error;
 pub(crate) use internal::validate_read_count;
 pub(crate) use internal::validate_write_count;

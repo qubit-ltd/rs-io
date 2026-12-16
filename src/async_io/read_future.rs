@@ -7,13 +7,13 @@
 // =============================================================================
 
 use std::future::Future;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncInput;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Future for one [`AsyncInput`] read operation.
@@ -24,7 +24,7 @@ use crate::traits::validate_read_count;
 ///
 /// ```
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -41,7 +41,7 @@ use crate::traits::validate_read_count;
 ///     unsafe fn poll_read_unchecked(
 ///         mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8],
 ///         index: usize, count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         if count == 0 || self.read { return Poll::Ready(Ok(0)); }
 ///         output[index] = b'x';
 ///         self.read = true;
@@ -109,7 +109,7 @@ where
     I: AsyncInput + ?Sized,
 {
     /// Item count produced when the read becomes ready.
-    type Output = Result<usize>;
+    type Output = TransferResult<usize>;
 
     /// Polls the read operation.
     ///
@@ -140,8 +140,9 @@ where
         let requested = this.output.len();
         let result = this.input.as_mut().poll_read(cx, this.output);
         let result = result.map(|result| {
-            result.map_err(normalize_async_error).and_then(|read| {
-                validate_read_count(read, requested)?;
+            result.map_err(normalize_async_transfer_error).and_then(|read| {
+                validate_read_count(read, requested)
+                    .map_err(|error| crate::TransferError::from_io(error, crate::TransferProgress::AtLeast(0)))?;
                 Ok(read)
             })
         });

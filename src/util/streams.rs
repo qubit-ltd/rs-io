@@ -16,11 +16,14 @@ use std::convert::Infallible;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Read;
-use std::io::Result;
+use std::io::Result as IoResult;
 use std::io::Write;
 
 use crate::Input;
 use crate::Output;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::capacity_const::DEFAULT_BUFFER_CAPACITY;
 use crate::capacity_const::DEFAULT_COMPARE_BUFFER_SIZE;
 use crate::capacity_const::DEFAULT_COPY_BUFFER_SIZE;
@@ -78,7 +81,7 @@ impl Streams {
     /// Returns the first read or write error reported by the underlying
     /// streams, using the same error behavior as [`std::io::copy`].
     #[inline(always)]
-    pub fn copy<R, W>(reader: &mut R, writer: &mut W) -> Result<u64>
+    pub fn copy<R, W>(reader: &mut R, writer: &mut W) -> IoResult<u64>
     where
         R: Read + ?Sized,
         W: Write + ?Sized,
@@ -113,7 +116,7 @@ impl Streams {
     /// previously copied bytes are not rolled back. Interrupted reads are
     /// retried.
     #[inline(always)]
-    pub fn copy_at_most<R, W>(reader: &mut R, writer: &mut W, max_bytes: u64) -> Result<u64>
+    pub fn copy_at_most<R, W>(reader: &mut R, writer: &mut W, max_bytes: u64) -> IoResult<u64>
     where
         R: Read + ?Sized,
         W: Write + ?Sized,
@@ -157,7 +160,7 @@ impl Streams {
         writer: &mut W,
         max_bytes: u64,
         buffer_size: usize,
-    ) -> Result<u64>
+    ) -> IoResult<u64>
     where
         R: Read + ?Sized,
         W: Write + ?Sized,
@@ -202,7 +205,7 @@ impl Streams {
     /// read error or write error reported by the underlying streams.
     /// Interrupted reads are retried.
     #[inline(always)]
-    pub fn copy_to_end_limited<R, W>(reader: &mut R, writer: &mut W, max_bytes: u64) -> Result<u64>
+    pub fn copy_to_end_limited<R, W>(reader: &mut R, writer: &mut W, max_bytes: u64) -> IoResult<u64>
     where
         R: Read + ?Sized,
         W: Write + ?Sized,
@@ -242,25 +245,32 @@ impl Streams {
     ///
     /// # Panics
     /// Panics if `T::default()` or `T::clone()` panics.
-    pub fn copy_input_to_output<T>(input: &mut dyn Input<Item = T>, output: &mut dyn Output<Item = T>) -> Result<u64>
+    pub fn copy_input_to_output<T>(
+        input: &mut dyn Input<Item = T>,
+        output: &mut dyn Output<Item = T>,
+    ) -> TransferResult<u64>
     where
         T: Clone + Default,
     {
-        let mut buffer = create_vec(DEFAULT_BUFFER_CAPACITY, T::default())?;
+        let mut buffer = create_vec(DEFAULT_BUFFER_CAPACITY, T::default())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         let mut copied = 0_u64;
         loop {
             let read = match input.read(&mut buffer) {
                 Ok(read) => read,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Err(error) if error.is_retryable_interrupted() => continue,
+                Err(error) => return Err(add_copy_progress(error, copied, buffer.len())),
             };
-            validate_read_count(read, buffer.len())?;
+            validate_read_count(read, buffer.len())
+                .map_err(|error| TransferError::from_io(error, copy_progress(copied, false)))?;
             if read == 0 {
                 return Ok(copied);
             }
             // SAFETY: `read` is bounded by `buffer.len()`.
             unsafe {
-                output.write_fully_unchecked(&buffer, 0, read)?;
+                if let Err(error) = output.write_fully_unchecked(&buffer, 0, read) {
+                    return Err(add_copy_progress(error, copied, read));
+                }
             }
             copied = add_item_count(copied, read)?;
         }
@@ -301,7 +311,7 @@ impl Streams {
         input: &mut dyn Input<Item = T>,
         output: &mut dyn Output<Item = T>,
         max_items: u64,
-    ) -> Result<u64>
+    ) -> TransferResult<u64>
     where
         T: Clone + Default,
     {
@@ -311,23 +321,27 @@ impl Streams {
         let buffer_size = usize::try_from(max_items)
             .unwrap_or(usize::MAX)
             .min(DEFAULT_BUFFER_CAPACITY);
-        let mut buffer = create_vec(buffer_size, T::default())?;
+        let mut buffer = create_vec(buffer_size, T::default())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         let mut remaining = max_items;
         let mut copied = 0_u64;
         while remaining > 0 {
             let requested = remaining.min(buffer.len() as u64) as usize;
             let read = match input.read(&mut buffer[..requested]) {
                 Ok(read) => read,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Err(error) if error.is_retryable_interrupted() => continue,
+                Err(error) => return Err(add_copy_progress(error, copied, requested)),
             };
-            validate_read_count(read, requested)?;
+            validate_read_count(read, requested)
+                .map_err(|error| TransferError::from_io(error, copy_progress(copied, false)))?;
             if read == 0 {
                 break;
             }
             // SAFETY: `read` is bounded by the requested prefix.
             unsafe {
-                output.write_fully_unchecked(&buffer, 0, read)?;
+                if let Err(error) = output.write_fully_unchecked(&buffer, 0, read) {
+                    return Err(add_copy_progress(error, copied, read));
+                }
             }
             let read = read as u64;
             remaining -= read;
@@ -376,40 +390,51 @@ impl Streams {
         input: &mut dyn Input<Item = T>,
         output: &mut dyn Output<Item = T>,
         max_items: u64,
-    ) -> Result<u64>
+    ) -> TransferResult<u64>
     where
         T: Clone + Default,
     {
         let buffer_size = usize::try_from(max_items.saturating_add(1))
             .unwrap_or(usize::MAX)
             .min(DEFAULT_BUFFER_CAPACITY);
-        let mut buffer = create_vec(buffer_size, T::default())?;
+        let mut buffer = create_vec(buffer_size, T::default())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         let mut collected = Vec::new();
         let mut remaining = max_items;
         let mut copied = 0_u64;
         loop {
             let requested = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
             // SAFETY: `requested` is a valid prefix length inside `buffer`.
-            let read = unsafe { input.read_fully_unchecked(&mut buffer, 0, requested)? };
-            validate_read_count(read, requested)?;
+            let read = unsafe { input.read_fully_unchecked(&mut buffer, 0, requested) }?;
+            validate_read_count(read, requested)
+                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
             if (read as u64) > remaining {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    format!("input exceeds maximum length of {max_items} items"),
+                return Err(TransferError::from_io(
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("input exceeds maximum length of {max_items} items"),
+                    ),
+                    TransferProgress::Exact(0),
                 ));
             }
             if read != 0 {
-                try_reserve_vec(&mut collected, read).map_err(allocation_error)?;
+                try_reserve_vec(&mut collected, read)
+                    .map_err(allocation_error)
+                    .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
                 collected.extend_from_slice(&buffer[..read]);
                 remaining -= read as u64;
-                copied = add_item_count(copied, read)?;
+                copied = add_item_count(copied, read).map_err(|error| {
+                    TransferError::from_io(Error::new(error.kind(), error), TransferProgress::Exact(0))
+                })?;
             }
             if read < requested {
                 if !collected.is_empty() {
                     // SAFETY: The entire collected slice is initialized and in
                     // range.
                     unsafe {
-                        output.write_fully_unchecked(&collected, 0, collected.len())?;
+                        if let Err(error) = output.write_fully_unchecked(&collected, 0, collected.len()) {
+                            return Err(add_copy_progress(error, 0, collected.len()));
+                        }
                     }
                 }
                 return Ok(copied);
@@ -435,7 +460,7 @@ impl Streams {
     /// Returns [`ErrorKind::OutOfMemory`] if the comparison buffers cannot be
     /// allocated. Returns the first read error reported by either stream.
     #[inline(always)]
-    pub fn content_eq(left: &mut dyn Read, right: &mut dyn Read) -> Result<bool> {
+    pub fn content_eq(left: &mut dyn Read, right: &mut dyn Read) -> IoResult<bool> {
         Ok(Self::compare_content(left, right)? == Ordering::Equal)
     }
 
@@ -458,7 +483,7 @@ impl Streams {
     /// Returns [`ErrorKind::OutOfMemory`] if the comparison buffers cannot be
     /// allocated. Returns the first read error reported by either stream.
     #[inline(always)]
-    pub fn compare_content(left: &mut dyn Read, right: &mut dyn Read) -> Result<Ordering> {
+    pub fn compare_content(left: &mut dyn Read, right: &mut dyn Read) -> IoResult<Ordering> {
         Self::compare_content_with_buffer_size(left, right, DEFAULT_COMPARE_BUFFER_SIZE)
     }
 
@@ -490,7 +515,7 @@ impl Streams {
         left: &mut dyn Read,
         right: &mut dyn Read,
         buffer_size: usize,
-    ) -> Result<Ordering> {
+    ) -> IoResult<Ordering> {
         if buffer_size == 0 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -543,7 +568,12 @@ impl Streams {
 /// bytes are not rolled back. Returns the first non-interrupted read error or
 /// write error reported by the underlying streams. Interrupted reads are
 /// retried.
-fn copy_at_most_impl(reader: &mut dyn Read, writer: &mut dyn Write, max_bytes: u64, buffer_size: usize) -> Result<u64> {
+fn copy_at_most_impl(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    max_bytes: u64,
+    buffer_size: usize,
+) -> IoResult<u64> {
     if buffer_size == 0 {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -595,7 +625,7 @@ fn copy_at_most_impl(reader: &mut dyn Read, writer: &mut dyn Write, max_bytes: u
 /// remaining input exceeds `max_bytes` or the reader reports more bytes than
 /// requested. Bytes from an invalid read are not written; previously copied
 /// bytes are not rolled back.
-fn copy_to_end_limited_impl(reader: &mut dyn Read, writer: &mut dyn Write, max_bytes: u64) -> Result<u64> {
+fn copy_to_end_limited_impl(reader: &mut dyn Read, writer: &mut dyn Write, max_bytes: u64) -> IoResult<u64> {
     let copied = copy_at_most_impl(reader, writer, max_bytes, DEFAULT_COPY_BUFFER_SIZE)?;
     if copied < max_bytes {
         return Ok(copied);
@@ -657,7 +687,7 @@ pub fn coverage_reset_add_item_count_hooks() {
 /// # Errors
 /// Returns [`ErrorKind::InvalidData`] if the count overflows `u64`.
 #[inline]
-fn add_item_count(copied: u64, count: usize) -> Result<u64> {
+fn add_item_count(copied: u64, count: usize) -> TransferResult<u64> {
     #[cfg(coverage)]
     if COVERAGE_FAIL_NEXT_ADD_ITEM_COUNT.with(|state| {
         let fail = state.get();
@@ -666,11 +696,21 @@ fn add_item_count(copied: u64, count: usize) -> Result<u64> {
         }
         fail
     }) {
-        return Err(Error::new(ErrorKind::InvalidData, "copied item count overflows u64"));
+        let total = copied.saturating_add(count as u64);
+        return Err(TransferError::from_io(
+            Error::new(ErrorKind::InvalidData, "copied item count overflows u64"),
+            copy_progress(total, false),
+        ));
     }
-    copied
-        .checked_add(count as u64)
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "copied item count overflows u64"))
+    copied.checked_add(count as u64).map_or_else(
+        || {
+            Err(TransferError::from_io(
+                Error::new(ErrorKind::InvalidData, "copied item count overflows u64"),
+                TransferProgress::AtLeast(usize::MAX),
+            ))
+        },
+        Ok,
+    )
 }
 
 /// Exercises the copied-item overflow branch in coverage builds.
@@ -685,6 +725,46 @@ fn add_item_count(copied: u64, count: usize) -> Result<u64> {
 #[doc(hidden)]
 #[cfg(coverage)]
 #[inline(always)]
-pub fn coverage_add_item_count_overflow() -> Result<u64> {
+pub fn coverage_add_item_count_overflow() -> TransferResult<u64> {
     add_item_count(u64::MAX, 1)
+}
+
+/// Converts the already-forwarded item count to a safe per-call progress value.
+///
+/// # Parameters
+///
+/// - `copied`: Number of items already forwarded by earlier chunks.
+/// - `exact`: Whether the forwarded count is known exactly.
+///
+/// # Returns
+///
+/// Exact or lower-bound progress; overflow is represented as
+/// `AtLeast(usize::MAX)`.
+fn copy_progress(copied: u64, exact: bool) -> TransferProgress {
+    match usize::try_from(copied) {
+        Ok(count) if exact => TransferProgress::Exact(count),
+        Ok(count) => TransferProgress::AtLeast(count),
+        Err(_) => TransferProgress::AtLeast(usize::MAX),
+    }
+}
+
+/// Adds the copied prefix before an output error from the current chunk.
+///
+/// # Parameters
+///
+/// - `error`: Failure from the current output operation.
+/// - `copied`: Number of items forwarded by earlier chunks.
+/// - `requested`: Maximum items requested in the current chunk.
+///
+/// # Returns
+///
+/// The failure with progress accumulated across the complete copy operation.
+fn add_copy_progress(error: TransferError, copied: u64, requested: usize) -> TransferError {
+    match usize::try_from(copied) {
+        Ok(confirmed) => error.with_accumulated_progress(confirmed, requested),
+        Err(_) => TransferError::from_io(
+            Error::new(ErrorKind::InvalidData, error),
+            TransferProgress::AtLeast(usize::MAX),
+        ),
+    }
 }

@@ -10,6 +10,7 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Result;
 
+#[cfg(any(feature = "futures-io", feature = "tokio"))]
 use super::async_contract_error::AsyncContractError;
 
 /// Normalizes error kinds forbidden by the asynchronous I/O contract.
@@ -24,6 +25,7 @@ use super::async_contract_error::AsyncContractError;
 /// [`ErrorKind::WouldBlock`] and [`ErrorKind::Interrupted`]. Returns every
 /// other error unchanged.
 #[must_use]
+#[cfg(any(feature = "futures-io", feature = "tokio"))]
 pub(crate) fn normalize_async_error(error: Error) -> Error {
     match error.kind() {
         ErrorKind::WouldBlock => Error::new(

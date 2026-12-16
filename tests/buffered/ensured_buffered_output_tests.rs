@@ -7,13 +7,13 @@
 // =============================================================================
 
 use std::cell::Cell;
-use std::io;
 use std::io::Cursor;
 use std::rc::Rc;
 
 use qubit_io::BufferedOutput;
 use qubit_io::EnsuredBufferedOutput;
 use qubit_io::Output;
+use qubit_io::TransferResult;
 
 struct VectoredOutput(Rc<Cell<usize>>);
 
@@ -24,16 +24,16 @@ impl Output for VectoredOutput {
         true
     }
 
-    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> TransferResult<usize> {
         panic!("scalar write called")
     }
 
-    fn write_vectored(&mut self, buffers: &[&[u8]]) -> io::Result<usize> {
+    fn write_vectored(&mut self, buffers: &[&[u8]]) -> TransferResult<usize> {
         self.0.set(self.0.get() + 1);
         Ok(buffers.iter().map(|buffer| buffer.len()).sum())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }

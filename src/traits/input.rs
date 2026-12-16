@@ -8,11 +8,13 @@
 
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 
 use super::validate_read_count;
 use crate::ByteInput;
 use crate::StdRead;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::util::SliceRange;
 
 /// Minimal indexed input interface over items.
@@ -73,7 +75,8 @@ pub trait Input {
     /// let mut bytes = Vec::new();
     /// reader.read_to_end(&mut bytes).unwrap();
     /// assert_eq!(bytes, b"hello");
-    /// let input = reader.into_inner();
+    /// let (input, deferred_error) = reader.into_inner();
+    /// assert!(deferred_error.is_none());
     /// assert_eq!(input.position(), 5);
     /// ```
     ///
@@ -130,20 +133,18 @@ pub trait Input {
     ///
     /// # Errors
     ///
-    /// Returns the input error reported by the implementation. An
-    /// [`ErrorKind::Interrupted`] result is retried by aggregate read methods
-    /// and therefore means this call made no confirmed transfer. If a valid
-    /// prefix was transferred, return `Ok(n)` for it and report a later error
-    /// on a subsequent call. A later aggregate error does not undo successful
-    /// earlier calls. Errors with applied or uncertain side effects must not
-    /// be represented as retryable `Interrupted` solely to request a retry;
-    /// the adapter or caller must choose a policy for those effects.
+    /// Returns the structured transfer error reported by the implementation.
+    /// The error carries this call's confirmed progress. Aggregate methods add
+    /// their earlier successful prefix before returning a later failure.
+    /// Interrupted errors are retried only when they explicitly confirm zero
+    /// progress.
     ///
     /// # Safety
     ///
     /// The caller must guarantee that `index..index + count` is a valid range
     /// inside `output` and that the addition does not overflow.
-    unsafe fn read_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize) -> Result<usize>;
+    unsafe fn read_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize)
+    -> TransferResult<usize>;
 
     /// Reads items into the full output slice.
     ///
@@ -163,14 +164,17 @@ pub trait Input {
     ///
     /// # Errors
     ///
-    /// Returns the input error reported by the implementation. Returns
-    /// [`ErrorKind::InvalidData`] if the implementation reports reading more
-    /// items than requested.
+    /// Returns the structured input error, including confirmed progress.
+    /// Returns [`ErrorKind::InvalidData`] if the implementation reports
+    /// reading more items than requested; that malformed count has unknown
+    /// side effects.
     #[inline(always)]
-    fn read(&mut self, output: &mut [Self::Item]) -> Result<usize> {
+    fn read(&mut self, output: &mut [Self::Item]) -> TransferResult<usize> {
         // SAFETY: The caller ensured the destination slice is valid.
-        let read = unsafe { self.read_unchecked(output, 0, output.len()) }?;
-        validate_read_count(read, output.len())?;
+        let read = unsafe { self.read_unchecked(output, 0, output.len()) }
+            .map_err(|error| error.with_accumulated_progress(0, output.len()))?;
+        validate_read_count(read, output.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(read)
     }
 
@@ -192,9 +196,10 @@ pub trait Input {
     ///
     /// # Errors
     ///
-    /// Returns the first non-[`ErrorKind::Interrupted`] input error. Returns
-    /// [`ErrorKind::InvalidData`] if the implementation reports more items than
-    /// requested.
+    /// Returns the first input error not proving zero-progress interruption.
+    /// Its progress includes any prefix read earlier in this call. Returns
+    /// [`ErrorKind::InvalidData`] if the implementation reports more items
+    /// than requested.
     ///
     /// # Panics
     ///
@@ -204,7 +209,12 @@ pub trait Input {
     ///
     /// The caller must guarantee that `index..index + count` is a valid range
     /// inside `output` and that the addition does not overflow.
-    unsafe fn read_fully_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize) -> Result<usize> {
+    unsafe fn read_fully_unchecked(
+        &mut self,
+        output: &mut [Self::Item],
+        index: usize,
+        count: usize,
+    ) -> TransferResult<usize> {
         debug_assert!(
             SliceRange::range_fits(output.len(), index, count),
             "unchecked read-fully range exceeds output buffer"
@@ -217,11 +227,12 @@ pub trait Input {
             match unsafe { self.read_unchecked(output, index + total, remaining) } {
                 Ok(0) => break,
                 Ok(read) => {
-                    validate_read_count(read, remaining)?;
+                    validate_read_count(read, remaining)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(total)))?;
                     total += read;
                 }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                Err(error) if error.is_retryable_interrupted() => {}
+                Err(error) => return Err(error.with_accumulated_progress(total, remaining)),
             }
         }
         Ok(total)
@@ -237,14 +248,15 @@ pub trait Input {
     /// The number of items written into `output`.
     ///
     /// # Errors
-    /// Returns the first non-interrupted input error, or
-    /// [`ErrorKind::InvalidData`] if the implementation reports an impossible
-    /// item count.
+    /// Returns the first non-retryable structured input error with accumulated
+    /// progress, or [`ErrorKind::InvalidData`] if the implementation reports an
+    /// impossible item count.
     #[inline(always)]
-    fn read_fully(&mut self, output: &mut [Self::Item]) -> Result<usize> {
+    fn read_fully(&mut self, output: &mut [Self::Item]) -> TransferResult<usize> {
         // SAFETY: The full output slice is a valid destination range.
         let read = unsafe { self.read_fully_unchecked(output, 0, output.len()) }?;
-        validate_read_count(read, output.len())?;
+        validate_read_count(read, output.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(read)
     }
 
@@ -260,20 +272,20 @@ pub trait Input {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::UnexpectedEof`] if the input ends before filling
-    /// `output`. Returns the first non-interrupted input error, or
-    /// [`ErrorKind::InvalidData`] if the implementation reports an impossible
-    /// item count.
+    /// Returns [`ErrorKind::UnexpectedEof`] with the exact initialized prefix
+    /// if the input ends before filling `output`. Other failures preserve their
+    /// structured progress and cause.
     #[inline]
-    fn read_exactly(&mut self, output: &mut [Self::Item]) -> Result<()> {
+    fn read_exactly(&mut self, output: &mut [Self::Item]) -> TransferResult<()> {
         let read = self.read_fully(output)?;
-        validate_read_count(read, output.len())?;
+        validate_read_count(read, output.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         if read == output.len() {
             Ok(())
         } else {
-            Err(Error::new(
-                ErrorKind::UnexpectedEof,
-                "failed to fill whole input buffer",
+            Err(TransferError::from_io(
+                Error::new(ErrorKind::UnexpectedEof, "failed to fill whole input buffer"),
+                TransferProgress::Exact(read),
             ))
         }
     }
@@ -334,7 +346,7 @@ pub trait Input {
     ///         output: &mut [char],
     ///         index: usize,
     ///         count: usize,
-    ///     ) -> std::io::Result<usize> {
+    ///     ) -> qubit_io::TransferResult<usize> {
     ///         if count == 0 {
     ///             return Ok(0);
     ///         }
@@ -349,14 +361,15 @@ pub trait Input {
     /// assert_eq!(Input::read_vectored(input, &mut [&mut first, &mut second])?, 1);
     /// assert_eq!(first, ['甲', '!']);
     /// assert_eq!(second, ['?', '?']);
-    /// # Ok::<(), std::io::Error>(())
+    /// # Ok::<(), qubit_io::TransferError>(())
     /// ```
-    fn read_vectored(&mut self, buffers: &mut [&mut [Self::Item]]) -> Result<usize> {
+    fn read_vectored(&mut self, buffers: &mut [&mut [Self::Item]]) -> TransferResult<usize> {
         let Some(buffer) = buffers.iter_mut().find(|buffer| !buffer.is_empty()) else {
             return Ok(0);
         };
         let count = self.read(buffer)?;
-        validate_read_count(count, buffer.len())?;
+        validate_read_count(count, buffer.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(count)
     }
 }

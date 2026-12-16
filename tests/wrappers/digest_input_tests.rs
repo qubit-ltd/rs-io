@@ -7,6 +7,7 @@
 // =============================================================================
 //! Contract tests for digesting byte input.
 
+use std::io;
 use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
@@ -20,11 +21,36 @@ use qubit_io::DigestInput;
 use qubit_io::Input;
 use qubit_io::InputRef;
 use qubit_io::Seekable;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 use sha2::Digest;
 use sha2::Sha256;
 use sha2::Sha512;
 
 use super::support_tests::ScriptedInput;
+
+struct PartialErrorInput {
+    progress: TransferProgress,
+    calls: usize,
+}
+
+impl Input for PartialErrorInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        let confirmed = match self.progress {
+            TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+        };
+        assert!(confirmed <= count);
+        output[index..index + confirmed].copy_from_slice(&b"0123456789abcdef"[..confirmed]);
+        Err(TransferError::from_io(
+            io::Error::new(ErrorKind::BrokenPipe, "partial digest input"),
+            self.progress,
+        ))
+    }
+}
 
 struct InterruptedSource {
     step: usize,
@@ -53,11 +79,11 @@ struct OverreportedRead;
 impl Input for OverreportedRead {
     type Item = u8;
 
-    fn read(&mut self, output: &mut [u8]) -> Result<usize> {
+    fn read(&mut self, output: &mut [u8]) -> TransferResult<usize> {
         Ok(output.len() + 1)
     }
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, count: usize) -> Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, count: usize) -> TransferResult<usize> {
         Ok(count + 1)
     }
 }
@@ -338,4 +364,46 @@ fn test_digest_input_rejects_safe_overreported_count() {
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(before, input.digest());
+}
+
+#[test]
+fn test_digest_input_hashes_initialized_prefix_from_failed_read() {
+    let mut input = DigestInput::new(
+        PartialErrorInput {
+            progress: TransferProgress::Exact(3),
+            calls: 0,
+        },
+        Sha256::new(),
+    );
+    let mut output = [0; 10];
+
+    let error = input.read(&mut output).unwrap_err();
+
+    assert_eq!(b"012", &output[..3]);
+    assert_eq!(Sha256::digest(b"012"), input.digest());
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+}
+
+#[test]
+fn test_digest_input_locks_after_at_least_progress() {
+    let mut input = DigestInput::new(
+        PartialErrorInput {
+            progress: TransferProgress::AtLeast(3),
+            calls: 0,
+        },
+        Sha256::new(),
+    );
+    let mut output = [0; 10];
+
+    let error = input.read(&mut output).unwrap_err();
+
+    assert_eq!(b"012", &output[..3]);
+    assert_eq!(Sha256::digest(b"012"), input.digest());
+    assert_eq!(TransferProgress::AtLeast(3), error.progress());
+    assert_eq!(TransferProgress::AtLeast(3), error.recovery_cause().unwrap().progress());
+    assert_eq!(
+        TransferProgress::Exact(0),
+        input.read(&mut output).unwrap_err().progress()
+    );
+    assert_eq!(1, input.inner().calls);
 }

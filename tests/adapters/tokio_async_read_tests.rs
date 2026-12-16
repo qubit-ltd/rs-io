@@ -16,6 +16,9 @@ use std::task::Poll;
 
 use qubit_io::AsyncInput;
 use qubit_io::TokioAsyncRead;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 use tokio::io::AsyncRead;
 use tokio::io::ReadBuf;
 
@@ -28,6 +31,7 @@ fn test_tokio_async_read_type_is_public() {
 enum Action {
     Count(usize),
     Error(ErrorKind),
+    PositiveProgressError,
     Pending,
 }
 
@@ -42,11 +46,11 @@ impl AsyncInput for Reader {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("safe poll_read override must be used")
     }
 
-    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         self.1 += 1;
         match self.0 {
             Action::Count(n) => {
@@ -54,7 +58,14 @@ impl AsyncInput for Reader {
                 output[..initialized].fill(9);
                 Poll::Ready(Ok(n))
             }
-            Action::Error(k) => Poll::Ready(Err(Error::new(k, "inner marker"))),
+            Action::Error(k) => Poll::Ready(Err(TransferError::from_io(
+                Error::new(k, "inner marker"),
+                TransferProgress::Exact(0),
+            ))),
+            Action::PositiveProgressError => Poll::Ready(Err(TransferError::from_io(
+                Error::new(ErrorKind::PermissionDenied, "positive progress is invalid for one poll"),
+                TransferProgress::Exact(1),
+            ))),
             Action::Pending => Poll::Pending,
         }
     }
@@ -85,15 +96,26 @@ fn test_tokio_async_read_validates_count_and_preserves_filled_prefix() {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(filled, [5]);
         assert_eq!(calls, 1);
-        let source = std::error::Error::source(&error);
-        assert!(
-            source
-                .and_then(|e| e.downcast_ref::<Error>())
-                .is_some_and(|e| e.kind() == kind)
-        );
+        let transfer_error = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<TransferError>())
+            .expect("I/O error must retain the transfer error");
+        assert!(super::support_tests::error_chain_has_io_kind(transfer_error, kind));
     }
     let (result, filled, _) = poll(Action::Error(ErrorKind::Other), &[5], 3);
     assert!(matches!(result, Poll::Ready(Err(ref e)) if e.kind() == ErrorKind::Other));
+    assert_eq!(filled, [5]);
+    let (result, filled, _) = poll(Action::PositiveProgressError, &[5], 3);
+    let error = match result {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("expected normalized error, got {other:?}"),
+    };
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    let transfer_error = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<TransferError>())
+        .expect("I/O error must retain the normalized transfer error");
+    assert_eq!(TransferProgress::AtLeast(0), transfer_error.progress());
     assert_eq!(filled, [5]);
     let (result, filled, _) = poll(Action::Pending, &[5], 3);
     assert!(matches!(result, Poll::Pending));

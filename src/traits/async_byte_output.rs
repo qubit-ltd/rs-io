@@ -22,7 +22,6 @@ use crate::AsyncOutput;
 /// `ByteSink` is always ready and stores each written byte in memory:
 ///
 /// ```
-/// use std::io;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -30,18 +29,19 @@ use crate::AsyncOutput;
 ///
 /// use qubit_io::AsyncByteOutput;
 /// use qubit_io::AsyncOutput;
+/// use qubit_io::TransferResult;
 ///
 /// struct ByteSink(Vec<u8>);
 /// impl AsyncOutput for ByteSink {
 ///     type Item = u8;
-///     unsafe fn poll_write_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8], index: usize, count: usize) -> Poll<io::Result<usize>> {
+///     unsafe fn poll_write_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8], index: usize, count: usize) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         this.0.extend_from_slice(&input[index..index + count]);
 ///         Poll::Ready(Ok(count))
 ///     }
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> { Poll::Ready(Ok(())) }
 /// }
-/// fn write<S: AsyncByteOutput + ?Sized>(stream: Pin<&mut S>, cx: &mut Context<'_>, input: &[u8]) -> Poll<io::Result<usize>> {
+/// fn write<S: AsyncByteOutput + ?Sized>(stream: Pin<&mut S>, cx: &mut Context<'_>, input: &[u8]) -> Poll<TransferResult<usize>> {
 ///     stream.poll_write(cx, input)
 /// }
 /// let mut sink = ByteSink(Vec::new());

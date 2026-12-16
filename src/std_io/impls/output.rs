@@ -8,10 +8,12 @@
 
 //! Standard [`Write`](std::io::Write) implementations of item output traits.
 
-use std::io::Result;
 use std::io::Write;
 
 use crate::Output;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_write_count;
 use crate::util::UncheckedSlice;
 
@@ -48,10 +50,10 @@ where
     /// The caller must ensure that index through index plus count is a valid
     /// range inside input without overflowing.
     #[inline(always)]
-    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
         // SAFETY: The caller guarantees that the range is valid inside input.
         let source = unsafe { UncheckedSlice::subslice(input, index, count) };
-        Write::write(self, source)
+        Write::write(self, source).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))
     }
 
     /// Writes bytes from the complete input slice.
@@ -70,9 +72,11 @@ where
     /// bytes than `input` contains, or the error reported by the standard
     /// writer.
     #[inline(always)]
-    fn write(&mut self, input: &[Self::Item]) -> Result<usize> {
-        let written = Write::write(self, input)?;
-        validate_write_count(written, input.len())?;
+    fn write(&mut self, input: &[Self::Item]) -> TransferResult<usize> {
+        let written =
+            Write::write(self, input).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        validate_write_count(written, input.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(written)
     }
 
@@ -99,19 +103,24 @@ where
     /// preparation fails before I/O, [`std::io::ErrorKind::InvalidData`] if
     /// the writer reports more than the total buffer length, or the error
     /// returned by the standard writer.
-    fn write_vectored(&mut self, buffers: &[&[u8]]) -> Result<usize> {
-        let capacity = crate::util::requested_items(buffers.iter().map(|buffer| buffer.len()))?;
+    fn write_vectored(&mut self, buffers: &[&[u8]]) -> TransferResult<usize> {
+        let capacity = crate::util::requested_items(buffers.iter().map(|buffer| buffer.len()))
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if capacity == 0 {
             return Ok(0);
         }
         let count = if let [buffer] = buffers {
             let slices = [std::io::IoSlice::new(buffer)];
-            Write::write_vectored(self, &slices)?
+            Write::write_vectored(self, &slices)
+                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
         } else {
-            let slices = crate::util::io_slices(buffers)?;
-            Write::write_vectored(self, &slices)?
+            let slices = crate::util::io_slices(buffers)
+                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+            Write::write_vectored(self, &slices)
+                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
         };
-        validate_write_count(count, capacity)?;
+        validate_write_count(count, capacity)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(count)
     }
 
@@ -125,7 +134,9 @@ where
     ///
     /// Returns the error reported by the standard writer.
     #[inline(always)]
-    fn flush(&mut self) -> Result<()> {
-        Write::flush(self)
+    fn flush(&mut self) -> TransferResult<()> {
+        Write::flush(self).map_err(|error| TransferError::flush(error, TransferProgress::Exact(0)))
     }
 }
+
+unsafe impl<W> crate::adapters::ExactWriteProgress for W where W: Write + ?Sized {}

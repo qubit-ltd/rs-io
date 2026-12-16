@@ -6,7 +6,6 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -14,6 +13,9 @@ use std::task::Poll;
 use futures_io::AsyncRead;
 
 use crate::AsyncInput;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::normalize_async_error;
 use crate::traits::validate_read_count;
 use crate::util::UncheckedSlice;
@@ -188,7 +190,7 @@ where
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -196,8 +198,12 @@ where
         let target = unsafe { UncheckedSlice::subslice_mut(output, index, count) };
         AsyncRead::poll_read(self.get_pin_mut(), cx, target).map(|result| {
             result
-                .and_then(|read| validate_read_count(read, count).map(|()| read))
-                .map_err(normalize_async_error)
+                .map_err(|error| TransferError::from_io(normalize_async_error(error), TransferProgress::Exact(0)))
+                .and_then(|read| {
+                    validate_read_count(read, count)
+                        .map(|()| read)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                })
         })
     }
 }

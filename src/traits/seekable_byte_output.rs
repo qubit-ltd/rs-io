@@ -19,9 +19,9 @@ use crate::SeekableOutput;
 /// A byte cursor can be written and repositioned through the trait object:
 ///
 /// ```
-/// use std::io::{Cursor, Result, SeekFrom};
+/// use std::io::{Cursor, SeekFrom};
 /// use qubit_io::SeekableByteOutput;
-/// fn rewind(stream: &mut dyn SeekableByteOutput) -> Result<u64> { stream.seek_to(SeekFrom::Start(0)) }
+/// fn rewind(stream: &mut dyn SeekableByteOutput) -> std::result::Result<u64, qubit_io::SeekError> { stream.seek_to(SeekFrom::Start(0)) }
 /// let mut cursor = Cursor::new(Vec::<u8>::new());
 /// let stream: &mut dyn SeekableByteOutput = &mut cursor;
 /// stream.write_fully(b"QBIT")?;
@@ -29,7 +29,7 @@ use crate::SeekableOutput;
 /// assert_eq!(rewind(stream)?, 0);
 /// stream.write_fully(b"R")?;
 /// assert_eq!(cursor.into_inner(), b"RBIT");
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 /// Streams with a different item type do not satisfy this bound:
 ///

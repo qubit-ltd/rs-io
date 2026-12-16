@@ -7,11 +7,9 @@
 // =============================================================================
 //! Contract tests for asynchronous digesting byte input.
 
-use std::error::Error as StdError;
 use std::future::Future;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -25,6 +23,9 @@ use qubit_io::AsyncDigestInput;
 use qubit_io::AsyncInput;
 use qubit_io::BoxAsyncInput;
 use qubit_io::DigestAllFuture;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 use sha2::Digest;
 use sha2::Sha256;
 use sha2::Sha512;
@@ -35,6 +36,13 @@ use super::digest_support_tests::Step;
 use super::digest_support_tests::error_kind;
 use super::digest_support_tests::ready;
 use super::support_tests::SafeOverreportInput;
+
+fn poll_error<T>(result: Poll<TransferResult<T>>) -> TransferError {
+    match result {
+        Poll::Ready(Err(error)) => error,
+        _ => panic!("expected a ready error"),
+    }
+}
 
 #[derive(Default)]
 struct BudgetWakeCounter(AtomicUsize);
@@ -64,12 +72,15 @@ impl AsyncInput for ForbiddenErrorInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe override must be used")
     }
 
-    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<Result<usize>> {
-        Poll::Ready(Err(Error::new(ErrorKind::WouldBlock, "digest source would-block")))
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(ErrorKind::WouldBlock, "digest source would-block"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
@@ -87,14 +98,17 @@ impl AsyncInput for PrefixThenForbiddenErrorInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe override must be used")
     }
 
-    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<Result<usize>> {
+    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         self.calls += 1;
         if self.transferred {
-            Poll::Ready(Err(Error::new(ErrorKind::Interrupted, "digest prefix failure")))
+            Poll::Ready(Err(TransferError::from_io(
+                Error::new(ErrorKind::Interrupted, "digest prefix failure"),
+                TransferProgress::Exact(0),
+            )))
         } else {
             self.transferred = true;
             output[0] = b'a';
@@ -112,11 +126,11 @@ impl AsyncInput for OverreportedSafeInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe override must be used")
     }
 
-    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<Result<usize>> {
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         let this = self.get_mut();
         if this.transferred {
             Poll::Ready(Ok(output.len() + 1))
@@ -165,14 +179,19 @@ fn test_async_digest_input_pending_partial_reads_errors_and_pinning() {
         ErrorKind::InvalidData,
         ErrorKind::InvalidData,
     ] {
-        assert_eq!(expected, error_kind(input.as_mut().poll_read(&mut cx, &mut bytes)));
+        let error = poll_error(input.as_mut().poll_read(&mut cx, &mut bytes));
+        assert_eq!(expected, error.kind());
+        assert_eq!(TransferProgress::Exact(0), error.progress());
         assert_eq!(Sha256::digest(b"ab"), input.digest());
     }
-    assert_eq!(1, ready(input.as_mut().poll_read(&mut cx, &mut bytes)));
-    assert_eq!(0, ready(input.as_mut().poll_read(&mut cx, &mut bytes)));
-    assert_eq!(0, ready(input.as_mut().poll_read(&mut cx, &mut bytes)));
-    assert_eq!(Sha256::digest(b"abc"), input.digest());
-    assert_eq!(3, input.inner().state.borrow().position);
+    let retry = poll_error(input.as_mut().poll_read(&mut cx, &mut bytes));
+    assert_eq!(ErrorKind::InvalidData, retry.kind());
+    assert_eq!(TransferProgress::Exact(0), retry.progress());
+    assert!(retry.recovery_cause().is_some());
+    assert_eq!(Sha256::digest(b"ab"), input.digest());
+    // The overreported count made further reads indeterminate; no scripted
+    // success after it may advance the underlying stream.
+    assert_eq!(2, input.inner().state.borrow().position);
 }
 
 #[test]
@@ -248,9 +267,8 @@ fn test_async_digest_all_normalizes_safe_override_error() {
             assert_eq!(ErrorKind::InvalidData, error.kind());
             assert!(
                 error
-                    .get_ref()
-                    .and_then(StdError::source)
-                    .is_some_and(|source| source.to_string().contains("digest source would-block"))
+                    .raw_io_error()
+                    .is_some_and(|cause| cause.to_string().contains("digest source would-block"))
             );
         }
         other => panic!("expected normalized error, got {other:?}"),
@@ -270,9 +288,8 @@ fn test_async_digest_all_discards_partial_digest_after_normalized_error() {
             assert_eq!(ErrorKind::InvalidData, error.kind());
             assert!(
                 error
-                    .get_ref()
-                    .and_then(StdError::source)
-                    .is_some_and(|source| source.to_string().contains("digest prefix failure"))
+                    .raw_io_error()
+                    .is_some_and(|cause| cause.to_string().contains("digest prefix failure"))
             );
         }
         other => panic!("expected normalized error without a partial digest, got {other:?}"),
@@ -356,10 +373,9 @@ fn test_async_digest_input_rejects_safe_overreported_count() {
     let before = wrapper.digest();
     let mut bytes = [0_u8; 2];
     let result = AsyncInput::poll_read(Pin::new(&mut wrapper), &mut cx, &mut bytes);
-    assert!(matches!(
-        result,
-        Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData
-    ));
+    let error = poll_error(result);
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
     assert_eq!(before, wrapper.digest());
 }
 #[test]

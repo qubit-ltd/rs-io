@@ -17,6 +17,9 @@ use std::task::Waker;
 
 use qubit_io::AsyncChecksumOutput;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 use super::support_tests::TestStream;
 
@@ -46,13 +49,39 @@ impl AsyncOutput for VecOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let this = unsafe { self.get_unchecked_mut() };
         this.0.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct ProgressErrorOutput {
+    calls: usize,
+}
+
+impl AsyncOutput for ProgressErrorOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        self.calls += 1;
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(ErrorKind::BrokenPipe, "async partial checksum output"),
+            TransferProgress::AtLeast(3),
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -95,6 +124,28 @@ fn test_async_checksum_output_preserves_chunks_and_skips_empty_writes() {
     ));
     assert_eq!(vec![b"a".to_vec(), b"bc".to_vec()], output.hasher().calls);
     assert_eq!(b"abc", output.inner().0.as_slice());
+}
+
+#[test]
+fn test_async_checksum_output_does_not_hash_nonzero_poll_error_progress() {
+    let mut output = AsyncChecksumOutput::new(ProgressErrorOutput { calls: 0 }, RecordingHasher::default());
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let before = output.checksum();
+
+    let error = match Pin::new(&mut output).poll_write(&mut cx, b"0123456789abcdef") {
+        Poll::Ready(Err(error)) => error,
+        result => panic!("expected one ready error, got {result:?}"),
+    };
+
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(before, output.checksum());
+    assert_eq!(1, output.inner().calls);
+
+    let retry = Pin::new(&mut output).poll_write(&mut cx, b"retry");
+    assert!(matches!(retry, Poll::Ready(Err(ref error)) if error.progress() == TransferProgress::Exact(0)));
+    assert_eq!(1, output.inner().calls);
 }
 #[test]
 fn test_async_checksum_output_unchecked_contract() {

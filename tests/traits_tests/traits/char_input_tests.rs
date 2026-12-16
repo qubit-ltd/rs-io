@@ -7,7 +7,6 @@
 // =============================================================================
 
 use std::collections::VecDeque;
-use std::io;
 
 use qubit_io::CharInput;
 use qubit_io::Input;
@@ -27,7 +26,12 @@ impl<T: Copy> ItemInput<T> {
 impl<T: Copy> Input for ItemInput<T> {
     type Item = T;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [T], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [T],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         let read = count.min(self.items.len());
         for target in &mut output[index..index + read] {
             *target = self.items.pop_front().expect("read count must fit the input");

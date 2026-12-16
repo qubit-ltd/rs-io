@@ -9,14 +9,14 @@
 use std::future::Future;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use super::read_fully_future::MAX_READY_OPERATIONS_PER_POLL;
 use crate::AsyncOutput;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
 /// Future that writes every item from its source slice.
@@ -34,7 +34,7 @@ use crate::traits::validate_write_count;
 /// use qubit_io::AsyncOutput;
 /// use qubit_io::WriteFullyFuture;
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -51,11 +51,11 @@ use crate::traits::validate_write_count;
 ///         _input: &[u8],
 ///         _index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         Poll::Ready(Ok(count))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -133,7 +133,7 @@ where
     O: AsyncOutput + ?Sized,
 {
     /// Result produced when the write-fully operation becomes ready.
-    type Output = Result<()>;
+    type Output = TransferResult<()>;
 
     /// Polls the write-fully operation.
     ///
@@ -168,15 +168,18 @@ where
             match this.output.as_mut().poll_write(cx, remaining) {
                 Poll::Ready(Ok(0)) => {
                     this.completed = true;
-                    return Poll::Ready(Err(Error::new(
-                        ErrorKind::WriteZero,
-                        "failed to write whole output range",
+                    return Poll::Ready(Err(crate::TransferError::from_io(
+                        Error::new(ErrorKind::WriteZero, "failed to write whole output range"),
+                        crate::TransferProgress::Exact(this.written),
                     )));
                 }
                 Poll::Ready(Ok(written)) => {
                     if let Err(error) = validate_write_count(written, requested) {
                         this.completed = true;
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(crate::TransferError::from_io(
+                            error,
+                            crate::TransferProgress::AtLeast(this.written),
+                        )));
                     }
                     this.written += written;
                     ready_operations += 1;
@@ -187,7 +190,9 @@ where
                 }
                 Poll::Ready(Err(error)) => {
                     this.completed = true;
-                    return Poll::Ready(Err(normalize_async_error(error)));
+                    return Poll::Ready(Err(
+                        normalize_async_transfer_error(error).with_accumulated_progress(this.written, requested)
+                    ));
                 }
                 Poll::Pending => return Poll::Pending,
             }

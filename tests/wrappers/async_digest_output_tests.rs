@@ -17,6 +17,9 @@ use qubit_io::AsyncClose;
 use qubit_io::AsyncDigestOutput;
 use qubit_io::AsyncOutput;
 use qubit_io::BoxAsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 use sha2::Digest;
 use sha2::Sha256;
 use sha2::Sha512;
@@ -24,9 +27,15 @@ use sha2::Sha512;
 use super::digest_support_tests::NonCloneDigest;
 use super::digest_support_tests::PinnedStream;
 use super::digest_support_tests::Step;
-use super::digest_support_tests::error_kind;
 use super::digest_support_tests::ready;
 use super::support_tests::SafeOverreportOutput;
+
+fn poll_error<T>(result: Poll<TransferResult<T>>) -> TransferError {
+    match result {
+        Poll::Ready(Err(error)) => error,
+        _ => panic!("expected a ready error"),
+    }
+}
 
 #[test]
 fn test_async_digest_output_pending_short_writes_errors_and_pinning() {
@@ -62,14 +71,19 @@ fn test_async_digest_output_pending_short_writes_errors_and_pinning() {
         ErrorKind::InvalidData,
         ErrorKind::InvalidData,
     ] {
-        assert_eq!(expected, error_kind(output.as_mut().poll_write(&mut cx, b"c")));
+        let error = poll_error(output.as_mut().poll_write(&mut cx, b"c"));
+        assert_eq!(expected, error.kind());
+        assert_eq!(TransferProgress::Exact(0), error.progress());
         assert_eq!(Sha256::digest(b"ab"), output.digest());
     }
-    assert_eq!(1, ready(output.as_mut().poll_write(&mut cx, b"c")));
-    assert_eq!(0, ready(output.as_mut().poll_write(&mut cx, b"unused")));
-    assert_eq!(0, ready(output.as_mut().poll_write(&mut cx, b"")));
-    assert_eq!(Sha256::digest(b"abc"), output.digest());
-    assert_eq!(b"abc", output.inner().state.borrow().bytes.as_slice());
+    let retry = poll_error(output.as_mut().poll_write(&mut cx, b"c"));
+    assert_eq!(ErrorKind::InvalidData, retry.kind());
+    assert_eq!(TransferProgress::Exact(0), retry.progress());
+    assert!(retry.recovery_cause().is_some());
+    assert_eq!(Sha256::digest(b"ab"), output.digest());
+    // An impossible count leaves delivery indeterminate, so the wrapper must
+    // not accept later writes or advance the underlying output.
+    assert_eq!(b"ab", output.inner().state.borrow().bytes.as_slice());
 }
 
 #[test]
@@ -92,12 +106,16 @@ fn test_async_digest_output_flush_and_close_pending_errors_and_success() {
     assert_eq!(3, ready(output.as_mut().poll_write(&mut cx, b"abc")));
     assert!(output.as_mut().poll_flush(&mut cx).is_pending());
     for expected in [ErrorKind::Other, ErrorKind::InvalidData, ErrorKind::InvalidData] {
-        assert_eq!(expected, error_kind(output.as_mut().poll_flush(&mut cx)));
+        let error = poll_error(output.as_mut().poll_flush(&mut cx));
+        assert_eq!(expected, error.kind());
+        assert_eq!(TransferProgress::Exact(0), error.progress());
     }
     ready(output.as_mut().poll_flush(&mut cx));
     assert!(output.as_mut().poll_close(&mut cx).is_pending());
     for expected in [ErrorKind::Other, ErrorKind::InvalidData, ErrorKind::InvalidData] {
-        assert_eq!(expected, error_kind(output.as_mut().poll_close(&mut cx)));
+        let error = poll_error(output.as_mut().poll_close(&mut cx));
+        assert_eq!(expected, error.kind());
+        assert_eq!(TransferProgress::Exact(0), error.progress());
     }
     ready(output.as_mut().poll_close(&mut cx));
     assert_eq!(Sha256::digest(b"abc"), output.digest());
@@ -145,7 +163,9 @@ fn test_async_digest_output_rejects_safe_overreported_count() {
     let mut cx = Context::from_waker(waker);
     let before = wrapper.digest();
     let result = AsyncOutput::poll_write(Pin::new(&mut wrapper), &mut cx, b"ab");
-    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == ErrorKind::InvalidData));
+    let error = poll_error(result);
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
     assert_eq!(before, wrapper.digest());
 }
 #[test]

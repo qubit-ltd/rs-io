@@ -7,13 +7,13 @@
 // =============================================================================
 
 use std::future::Future;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncOutput;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 
 /// Future that flushes an [`AsyncOutput`].
 ///
@@ -33,7 +33,7 @@ use crate::traits::normalize_async_error;
 /// use qubit_io::AsyncOutput;
 /// use qubit_io::FlushFuture;
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::Context;
@@ -52,14 +52,14 @@ use crate::traits::normalize_async_error;
 ///         _input: &[u8],
 ///         _index: usize,
 ///         _count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         unreachable!("the example only flushes the output")
 ///     }
 ///
 ///     fn poll_flush(
 ///         self: Pin<&mut Self>,
 ///         _cx: &mut Context<'_>,
-///     ) -> Poll<Result<()>> {
+///     ) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -114,7 +114,7 @@ where
     O: AsyncOutput + ?Sized,
 {
     /// Result produced when the flush operation becomes ready.
-    type Output = Result<()>;
+    type Output = TransferResult<()>;
 
     /// Polls the flush operation.
     ///
@@ -143,7 +143,7 @@ where
             .output
             .as_mut()
             .poll_flush(cx)
-            .map(|result| result.map_err(normalize_async_error));
+            .map(|result| result.map_err(normalize_async_transfer_error));
         if result.is_ready() {
             this.completed = true;
         }

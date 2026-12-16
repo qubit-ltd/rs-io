@@ -8,10 +8,10 @@
 
 //! Standard [`Seek`](std::io::Seek) implementations of item seeking traits.
 
-use std::io::Result;
 use std::io::Seek;
 use std::io::SeekFrom;
 
+use crate::SeekError;
 use crate::Seekable;
 
 /// Bridges byte-oriented standard seeking to item-oriented seeking.
@@ -36,7 +36,7 @@ where
     ///
     /// Returns the error reported by the standard seeker.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> Result<u64> {
-        Seek::seek(self, position)
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
+        Seek::seek(self, position).map_err(|error| SeekError::primary(error, None, None))
     }
 }

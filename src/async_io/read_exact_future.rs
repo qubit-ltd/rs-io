@@ -9,14 +9,14 @@
 use std::future::Future;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use super::read_fully_future::MAX_READY_OPERATIONS_PER_POLL;
 use crate::AsyncInput;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Future that reads until its destination is full.
@@ -34,7 +34,7 @@ use crate::traits::validate_read_count;
 /// use qubit_io::AsyncInput;
 /// use qubit_io::ReadExactFuture;
 /// use std::future::Future;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -51,7 +51,7 @@ use crate::traits::validate_read_count;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         if count == 0 || self.0 {
 ///             return Poll::Ready(Ok(0));
 ///         }
@@ -146,7 +146,7 @@ where
     I: AsyncInput + ?Sized,
 {
     /// Result produced when the exact-read operation becomes ready.
-    type Output = Result<()>;
+    type Output = TransferResult<()>;
 
     /// Polls the exact-read operation.
     ///
@@ -181,15 +181,18 @@ where
             match this.input.as_mut().poll_read(cx, remaining) {
                 Poll::Ready(Ok(0)) => {
                     this.completed = true;
-                    return Poll::Ready(Err(Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "failed to fill whole input range",
+                    return Poll::Ready(Err(crate::TransferError::from_io(
+                        Error::new(ErrorKind::UnexpectedEof, "failed to fill whole input range"),
+                        crate::TransferProgress::Exact(this.read),
                     )));
                 }
                 Poll::Ready(Ok(read)) => {
                     if let Err(error) = validate_read_count(read, requested) {
                         this.completed = true;
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(crate::TransferError::from_io(
+                            error,
+                            crate::TransferProgress::AtLeast(this.read),
+                        )));
                     }
                     this.read += read;
                     ready_operations += 1;
@@ -200,7 +203,9 @@ where
                 }
                 Poll::Ready(Err(error)) => {
                     this.completed = true;
-                    return Poll::Ready(Err(normalize_async_error(error)));
+                    return Poll::Ready(Err(
+                        normalize_async_transfer_error(error).with_accumulated_progress(this.read, requested)
+                    ));
                 }
                 Poll::Pending => return Poll::Pending,
             }

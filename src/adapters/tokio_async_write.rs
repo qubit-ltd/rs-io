@@ -13,7 +13,7 @@ use std::task::Poll;
 use tokio::io::AsyncWrite;
 
 use crate::AsyncClose;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
 use crate::traits::validate_write_count;
 
 /// Exposes a Qubit byte [`crate::AsyncOutput`] as a Tokio [`AsyncWrite`].
@@ -25,7 +25,7 @@ use crate::traits::validate_write_count;
 /// # Examples
 ///
 /// ```
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::Context;
@@ -48,17 +48,17 @@ use crate::traits::validate_write_count;
 ///         input: &[u8],
 ///         _index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         Poll::Ready(Ok(count.min(input.len())))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
 ///
 /// impl AsyncClose for Sink {
-///     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -176,7 +176,8 @@ where
         }
         let requested = input.len();
         self.get_pin_mut().poll_write(cx, input).map(|result| {
-            let written = result.map_err(normalize_async_error)?;
+            let written =
+                result.map_err(|error| transfer_error_to_io(crate::async_io::normalize_async_poll_error(error)))?;
             validate_write_count(written, requested)?;
             Ok(written)
         })
@@ -202,7 +203,7 @@ where
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.get_pin_mut()
             .poll_flush(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(transfer_error_to_io))
     }
 
     /// Polls closing through the wrapped Qubit output.
@@ -225,6 +226,19 @@ where
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.get_pin_mut()
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(transfer_error_to_io))
     }
+}
+
+/// Converts a transfer error for the Tokio I/O interface.
+///
+/// # Parameters
+///
+/// - `error`: Structured error to preserve as the standard I/O error cause.
+fn transfer_error_to_io(error: TransferError) -> std::io::Error {
+    let kind = match error.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => std::io::ErrorKind::InvalidData,
+        kind => kind,
+    };
+    std::io::Error::new(kind, error)
 }

@@ -12,7 +12,7 @@ use std::io::SeekFrom;
 use qubit_io::SeekableOutput;
 use qubit_io::std_io::WriteSeek;
 
-fn write_and_seek<O>(output: &mut O) -> std::io::Result<()>
+fn write_and_seek<O>(output: &mut O) -> std::result::Result<(), Box<dyn std::error::Error>>
 where
     O: SeekableOutput<Item = u8, Unit = u8> + ?Sized,
 {

@@ -6,9 +6,12 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
+use std::sync::Arc;
 
 use crate::Output;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_write_count;
 
 /// Output wrapper that accepts at most a fixed number of items.
@@ -35,6 +38,8 @@ pub struct LimitOutput<O> {
     inner: O,
     /// Number of items still accepted.
     remaining: u64,
+    /// Original uncertainty that must be reconciled before another write.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<O> LimitOutput<O> {
@@ -53,6 +58,7 @@ impl<O> LimitOutput<O> {
         Self {
             inner,
             remaining: limit,
+            recovery_error: None,
         }
     }
 
@@ -65,6 +71,32 @@ impl<O> LimitOutput<O> {
     #[must_use]
     pub const fn remaining(&self) -> u64 {
         self.remaining
+    }
+
+    /// Reconciles the inner output and installs its known remaining limit.
+    ///
+    /// Call this only after external recovery has established the inner
+    /// stream state and the number of items still permitted. This clears a
+    /// lock created by an `AtLeast` write error.
+    ///
+    /// # Parameters
+    ///
+    /// - `remaining`: Correct item limit after the inner stream is reconciled.
+    pub fn recover_with_remaining(&mut self, remaining: u64) {
+        self.remaining = remaining;
+        self.recovery_error = None;
+    }
+
+    /// Returns the output, its remaining limit, and any unresolved failure.
+    ///
+    /// Use this after an uncertain write to reconcile the underlying output
+    /// without losing the cause that locked this wrapper.
+    ///
+    /// # Returns
+    ///
+    /// The wrapped output, remaining limit and optional recovery cause.
+    pub fn into_parts(self) -> (O, u64, Option<Arc<TransferError>>) {
+        (self.inner, self.remaining, self.recovery_error)
     }
 
     /// Returns a shared reference to the wrapped output.
@@ -136,23 +168,49 @@ where
     /// # Errors
     ///
     /// Returns an error from the wrapped output, including
-    /// [`io::ErrorKind::InvalidData`] when it reports an impossible count. The
-    /// remaining limit is unchanged when an error is returned.
+    /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
+    /// Any confirmed prefix reduces the remaining limit; an uncertain prefix
+    /// also locks subsequent writes until the output is reconciled.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without reducing
-    /// the remaining limit.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
+    /// reducing the remaining limit.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be a valid range in `input`.
     #[inline]
-    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<usize> {
+        if let Some(cause) = &self.recovery_error {
+            return Err(TransferError::recovery_required(Arc::clone(cause)));
+        }
         if self.remaining == 0 || count == 0 {
             return Ok(0);
         }
         let requested = usize::try_from(self.remaining).unwrap_or(usize::MAX).min(count);
-        let written = self.inner.write(&input[index..index + requested])?;
-        validate_write_count(written, requested)?;
+        let written = match self
+            .inner
+            .write(&input[index..index + requested])
+            .map_err(|error| error.with_accumulated_progress(0, requested))
+        {
+            Ok(written) => written,
+            Err(error) => {
+                let progress = error.progress();
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                self.remaining -= u64::try_from(confirmed).unwrap_or(u64::MAX);
+                if matches!(progress, TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. })
+                {
+                    let cause = Arc::new(error);
+                    self.recovery_error = Some(Arc::clone(&cause));
+                    return Err(TransferError::RecoveryRequired { cause, progress });
+                }
+                return Err(error);
+            }
+        };
+        validate_write_count(written, requested)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         self.remaining -= u64::try_from(written).unwrap_or(u64::MAX);
         Ok(written)
     }
@@ -167,7 +225,7 @@ where
     ///
     /// Returns an error reported by the wrapped output.
     #[inline(always)]
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.inner.flush()
     }
 }

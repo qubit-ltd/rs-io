@@ -28,7 +28,7 @@ use crate::Input;
 /// let mut bytes = [0; 5];
 /// input.read_exactly(&mut bytes)?;
 /// assert_eq!(&bytes, b"bytes");
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), qubit_io::TransferError>(())
 /// ```
 ///
 /// Inputs with non-byte items do not satisfy this bound:

@@ -23,7 +23,7 @@ use crate::Input;
 /// A character input can be implemented directly over Unicode scalar values:
 ///
 /// ```
-/// use std::io;
+/// use qubit_io::TransferResult;
 ///
 /// use qubit_io::CharInput;
 /// use qubit_io::Input;
@@ -31,14 +31,14 @@ use crate::Input;
 /// struct CharSlice<'a> { items: &'a [char], position: usize }
 /// impl Input for CharSlice<'_> {
 ///     type Item = char;
-///     unsafe fn read_unchecked(&mut self, output: &mut [char], index: usize, count: usize) -> io::Result<usize> {
+///     unsafe fn read_unchecked(&mut self, output: &mut [char], index: usize, count: usize) -> TransferResult<usize> {
 ///         let n = count.min(self.items.len() - self.position);
 ///         output[index..index + n].copy_from_slice(&self.items[self.position..self.position + n]);
 ///         self.position += n;
 ///         Ok(n)
 ///     }
 /// }
-/// fn read_char(input: &mut impl CharInput) -> io::Result<char> {
+/// fn read_char(input: &mut impl CharInput) -> TransferResult<char> {
 ///     let mut chars = ['\0'];
 ///     input.read_exactly(&mut chars)?;
 ///     Ok(chars[0])
@@ -51,7 +51,7 @@ use crate::Input;
 /// assert_eq!(input.position, 2);
 /// let mut extra = ['\0'];
 /// assert_eq!(Input::read(&mut input, &mut extra)?, 0);
-/// # Ok::<(), io::Error>(())
+/// # Ok::<(), qubit_io::TransferError>(())
 /// ```
 /// Streams with a different item type do not satisfy this bound:
 /// ```compile_fail

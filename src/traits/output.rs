@@ -8,11 +8,13 @@
 
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 
 use super::validate_write_count;
 use crate::ByteOutput;
 use crate::StdWrite;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::util::SliceRange;
 
 /// Minimal indexed output interface over items.
@@ -34,7 +36,7 @@ use crate::util::SliceRange;
 /// let mut output = Cursor::new(Vec::new());
 /// output.write_fully(b"hello")?;
 /// assert_eq!(output.into_inner(), b"hello");
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), qubit_io::TransferError>(())
 /// ```
 ///
 /// # Coherence note
@@ -56,35 +58,32 @@ use crate::util::SliceRange;
 /// use fully qualified syntax to choose the intended operation:
 ///
 /// ```
-/// use std::io::{
-///     Result,
-///     Write,
-/// };
+/// use std::io::Write;
 ///
 /// use qubit_io::Output;
 ///
-/// fn flush_buffered<T>(output: &mut T) -> Result<()>
+/// fn flush_buffered<T>(output: &mut T) -> qubit_io::TransferResult<()>
 /// where
 ///     T: Output + Write,
 /// {
 ///     <T as Output>::flush(output)
 /// }
 ///
-/// fn write_all_items<T>(output: &mut T, input: &[u8]) -> Result<()>
+/// fn write_all_items<T>(output: &mut T, input: &[u8]) -> qubit_io::TransferResult<()>
 /// where
 ///     T: Output<Item = u8> + Write,
 /// {
 ///     unsafe { <T as Output>::write_fully_unchecked(output, input, 0, input.len()) }
 /// }
 ///
-/// fn write_output_items<T>(output: &mut T, input: &[u8]) -> Result<usize>
+/// fn write_output_items<T>(output: &mut T, input: &[u8]) -> qubit_io::TransferResult<usize>
 /// where
 ///     T: Output<Item = u8> + Write,
 /// {
 ///     Output::write(output, input)
 /// }
 ///
-/// fn flush_bytes<T>(output: &mut T) -> Result<()>
+/// fn flush_bytes<T>(output: &mut T) -> std::io::Result<()>
 /// where
 ///     T: Output + Write,
 /// {
@@ -94,41 +93,6 @@ use crate::util::SliceRange;
 pub trait Output {
     /// The item type written to this output.
     type Item;
-
-    /// Reports how many items were accepted when a write returned `error`.
-    ///
-    /// The default treats every error except `Interrupted` as having unknown
-    /// effects, preserving the recovery behavior of existing implementations.
-    /// Override this only when the implementation can prove that the returned
-    /// count is the exact accepted prefix for this failed call. In particular,
-    /// returning `Some(0)` promises that no item was accepted. Adapters that
-    /// forward writes should forward this result when their own write path
-    /// preserves the underlying error and requested range.
-    ///
-    /// For example, an implementation may return
-    /// `(error.kind() == ErrorKind::BrokenPipe).then_some(0)` only when its
-    /// `BrokenPipe` path guarantees that the call accepted no items. An
-    /// implementation that cannot make that guarantee should use the default
-    /// or return `None`.
-    ///
-    /// # Parameters
-    ///
-    /// * `error` - Error returned by the immediately preceding write call.
-    /// * `requested` - Number of items offered by that call.
-    ///
-    /// # Returns
-    ///
-    /// `Some(n)` when exactly `n` leading items were accepted, where
-    /// `n <= requested`; `None` when the effects are unknown.
-    #[inline]
-    fn write_error_progress(&self, error: &Error, requested: usize) -> Option<usize> {
-        let _ = requested;
-        if error.kind() == ErrorKind::Interrupted {
-            Some(0)
-        } else {
-            None
-        }
-    }
 
     /// Converts this byte output into a standard library writer.
     ///
@@ -146,7 +110,8 @@ pub trait Output {
     /// let mut writer = output.into_std_write();
     /// writer.write_all(b"hello").unwrap();
     /// std::io::Write::flush(&mut writer).unwrap();
-    /// let output = writer.into_inner();
+    /// let (output, deferred_error) = writer.into_inner();
+    /// assert!(deferred_error.is_none());
     /// assert_eq!(output.into_inner(), b"hello");
     /// ```
     ///
@@ -202,22 +167,17 @@ pub trait Output {
     ///
     /// # Errors
     ///
-    /// Returns the output error reported by the implementation. An
-    /// [`ErrorKind::Interrupted`] result is retried by aggregate write methods
-    /// and therefore means this call made no confirmed transfer. If a valid
-    /// prefix was accepted, return `Ok(n)` for it and report a later error on a
-    /// subsequent call. A later aggregate error does not undo successful
-    /// earlier calls. Errors with applied or uncertain side effects must not
-    /// be represented as retryable `Interrupted` solely to request a retry.
-    /// Implementations that can establish exact progress for other errors may
-    /// report it through [`Output::write_error_progress`]; otherwise callers
-    /// must treat the effects as unknown.
+    /// Returns the structured transfer error reported by the implementation.
+    /// The error carries this call's confirmed progress. Aggregate methods add
+    /// their earlier successful prefix before returning a later failure.
+    /// Interrupted errors are retried only when they explicitly confirm zero
+    /// progress.
     ///
     /// # Safety
     ///
     /// The caller must guarantee that `index..index + count` is a valid range
     /// inside `input` and that the addition does not overflow.
-    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> Result<usize>;
+    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<usize>;
 
     /// Writes items from the full input slice.
     ///
@@ -241,14 +201,17 @@ pub trait Output {
     ///
     /// # Errors
     ///
-    /// Returns the output error reported by the implementation. Returns
-    /// [`ErrorKind::InvalidData`] if the implementation reports accepting more
-    /// items than requested.
+    /// Returns the structured output error, including confirmed progress.
+    /// Returns [`ErrorKind::InvalidData`] if the implementation reports
+    /// accepting more items than requested; that malformed count has unknown
+    /// side effects.
     #[inline(always)]
-    fn write(&mut self, input: &[Self::Item]) -> Result<usize> {
+    fn write(&mut self, input: &[Self::Item]) -> TransferResult<usize> {
         // SAFETY: The full input slice is a valid source range.
-        let written = unsafe { self.write_unchecked(input, 0, input.len()) }?;
-        validate_write_count(written, input.len())?;
+        let written = unsafe { self.write_unchecked(input, 0, input.len()) }
+            .map_err(|error| error.with_accumulated_progress(0, input.len()))?;
+        validate_write_count(written, input.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(written)
     }
 
@@ -271,10 +234,11 @@ pub trait Output {
     ///
     /// # Errors
     ///
-    /// Returns the output error reported by the implementation. Returns
-    /// [`ErrorKind::WriteZero`] if the implementation accepts zero items before
-    /// the requested range is complete. Returns [`ErrorKind::InvalidData`] if
-    /// the implementation reports accepting more items than requested.
+    /// Returns the structured output error with any earlier prefix added to
+    /// its progress. Returns [`ErrorKind::WriteZero`] with that exact prefix if
+    /// the implementation accepts zero items before completion. Returns
+    /// [`ErrorKind::InvalidData`] if the implementation reports an impossible
+    /// item count.
     ///
     /// # Panics
     ///
@@ -284,7 +248,7 @@ pub trait Output {
     ///
     /// The caller must guarantee that `index..index + count` is a valid range
     /// inside `input` and that the addition does not overflow.
-    unsafe fn write_fully_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> Result<()> {
+    unsafe fn write_fully_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<()> {
         debug_assert!(
             SliceRange::range_fits(input.len(), index, count),
             "unchecked write-fully range exceeds input buffer"
@@ -296,14 +260,18 @@ pub trait Output {
             // `written < count`, so this suffix remains inside it.
             match unsafe { self.write_unchecked(input, index + written, remaining) } {
                 Ok(0) => {
-                    return Err(Error::new(ErrorKind::WriteZero, "failed to write whole output range"));
+                    return Err(TransferError::from_io(
+                        Error::new(ErrorKind::WriteZero, "failed to write whole output range"),
+                        TransferProgress::Exact(written),
+                    ));
                 }
                 Ok(progress) => {
-                    validate_write_count(progress, remaining)?;
+                    validate_write_count(progress, remaining)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(written)))?;
                     written += progress;
                 }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                Err(error) if error.is_retryable_interrupted() => {}
+                Err(error) => return Err(error.with_accumulated_progress(written, remaining)),
             }
         }
         Ok(())
@@ -322,7 +290,7 @@ pub trait Output {
     /// [`ErrorKind::WriteZero`] if no progress is made before all items are
     /// accepted, or [`ErrorKind::InvalidData`] for impossible reported counts.
     #[inline(always)]
-    fn write_fully(&mut self, input: &[Self::Item]) -> Result<()> {
+    fn write_fully(&mut self, input: &[Self::Item]) -> TransferResult<()> {
         // SAFETY: The full input slice is a valid source range.
         unsafe { self.write_fully_unchecked(input, 0, input.len()) }
     }
@@ -377,7 +345,7 @@ pub trait Output {
     /// let count = Output::write_vectored(output, &[&b"ab"[..], &b"cd"[..]])?;
     /// assert!(count <= 4);
     /// assert_eq!(bytes.as_slice(), &b"abcd"[..count]);
-    /// # Ok::<(), std::io::Error>(())
+    /// # Ok::<(), qubit_io::TransferError>(())
     /// ```
     ///
     /// A vectored write can stop across a buffer boundary. The returned count
@@ -391,6 +359,7 @@ pub trait Output {
     ///
     /// use qubit_io::Output;
     /// use qubit_io::StdWrite;
+    /// use qubit_io::ExactWriteProgress;
     ///
     /// #[derive(Default)]
     /// struct PrefixOutput(Vec<u8>);
@@ -403,11 +372,11 @@ pub trait Output {
     ///         _input: &[u8],
     ///         _index: usize,
     ///         _count: usize,
-    ///     ) -> io::Result<usize> {
+    ///     ) -> qubit_io::TransferResult<usize> {
     ///         panic!("this example must use the vectored override")
     ///     }
     ///
-    ///     fn write_vectored(&mut self, buffers: &[&[u8]]) -> io::Result<usize> {
+    ///     fn write_vectored(&mut self, buffers: &[&[u8]]) -> qubit_io::TransferResult<usize> {
     ///         let mut remaining = 3_usize;
     ///         let mut written = 0;
     ///         for buffer in buffers {
@@ -422,10 +391,14 @@ pub trait Output {
     ///         Ok(written)
     ///     }
     ///
-    ///     fn flush(&mut self) -> io::Result<()> {
+    ///     fn flush(&mut self) -> qubit_io::TransferResult<()> {
     ///         Ok(())
     ///     }
     /// }
+    ///
+    /// // SAFETY: This fixture reports only successful writes and flushes, so
+    /// // any write failure must have accepted an exact zero-length prefix.
+    /// unsafe impl ExactWriteProgress for PrefixOutput {}
     ///
     /// let mut writer = StdWrite::new(PrefixOutput::default());
     /// let count = Write::write_vectored(
@@ -433,16 +406,19 @@ pub trait Output {
     ///     &[IoSlice::new(b"ab"), IoSlice::new(b"cd")],
     /// )?;
     /// assert_eq!(count, 3);
-    /// assert_eq!(writer.into_inner().0, b"abc");
+    /// let (output, deferred_error) = writer.into_inner();
+    /// assert!(deferred_error.is_none());
+    /// assert_eq!(output.0, b"abc");
     /// // The next request must start at the remaining suffix, b"d".
     /// # Ok::<(), io::Error>(())
     /// ```
-    fn write_vectored(&mut self, buffers: &[&[Self::Item]]) -> Result<usize> {
+    fn write_vectored(&mut self, buffers: &[&[Self::Item]]) -> TransferResult<usize> {
         let Some(buffer) = buffers.iter().find(|buffer| !buffer.is_empty()) else {
             return Ok(0);
         };
         let count = self.write(buffer)?;
-        validate_write_count(count, buffer.len())?;
+        validate_write_count(count, buffer.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(count)
     }
 
@@ -455,5 +431,5 @@ pub trait Output {
     /// # Errors
     ///
     /// Returns the output error reported by the implementation.
-    fn flush(&mut self) -> Result<()>;
+    fn flush(&mut self) -> TransferResult<()>;
 }

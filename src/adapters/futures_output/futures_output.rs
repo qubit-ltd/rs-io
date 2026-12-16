@@ -14,6 +14,9 @@ use futures_io::AsyncWrite;
 
 use crate::AsyncClose;
 use crate::AsyncOutput;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::normalize_async_error;
 use crate::traits::validate_write_count;
 use crate::util::UncheckedSlice;
@@ -201,7 +204,7 @@ where
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -209,8 +212,12 @@ where
         let source = unsafe { UncheckedSlice::subslice(input, index, count) };
         AsyncWrite::poll_write(self.get_pin_mut(), cx, source).map(|result| {
             result
-                .and_then(|written| validate_write_count(written, count).map(|()| written))
-                .map_err(normalize_async_error)
+                .map_err(|error| TransferError::from_io(normalize_async_error(error), TransferProgress::Exact(0)))
+                .and_then(|written| {
+                    validate_write_count(written, count)
+                        .map(|()| written)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                })
         })
     }
 
@@ -231,8 +238,10 @@ where
     /// asynchronous error kinds are normalized to
     /// [`std::io::ErrorKind::InvalidData`].
     #[inline]
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        AsyncWrite::poll_flush(self.get_pin_mut(), cx).map(|result| result.map_err(normalize_async_error))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        AsyncWrite::poll_flush(self.get_pin_mut(), cx).map(|result| {
+            result.map_err(|error| TransferError::flush(normalize_async_error(error), TransferProgress::Exact(0)))
+        })
     }
 }
 
@@ -257,7 +266,9 @@ where
     /// asynchronous error kinds are normalized to
     /// [`std::io::ErrorKind::InvalidData`].
     #[inline]
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        AsyncWrite::poll_close(self.get_pin_mut(), cx).map(|result| result.map_err(normalize_async_error))
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        AsyncWrite::poll_close(self.get_pin_mut(), cx).map(|result| {
+            result.map_err(|error| TransferError::flush(normalize_async_error(error), TransferProgress::Exact(0)))
+        })
     }
 }

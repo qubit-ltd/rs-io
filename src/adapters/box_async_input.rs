@@ -11,7 +11,10 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncInput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Adapts an owned pinned boxed asynchronous input, including a trait object.
@@ -26,7 +29,7 @@ use crate::traits::validate_read_count;
 /// ```
 /// use qubit_io::BoxAsyncInput;
 /// use qubit_io::AsyncInput;
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -42,7 +45,7 @@ use crate::traits::validate_read_count;
 ///         _output: &mut [u8],
 ///         _index: usize,
 ///         _count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         Poll::Ready(Ok(0))
 ///     }
 /// }
@@ -97,7 +100,7 @@ where
     ///
     /// ```
     /// use qubit_io::{AsyncInput, BoxAsyncInput};
-    /// use std::io::Result;
+    /// use qubit_io::TransferResult;
     /// use std::pin::Pin;
     /// use std::task::{Context, Poll};
     ///
@@ -112,7 +115,7 @@ where
     ///         _output: &mut [u8],
     ///         _index: usize,
     ///         _count: usize,
-    ///     ) -> Poll<Result<usize>> {
+    ///     ) -> Poll<TransferResult<usize>> {
     ///         Poll::Ready(Ok(0))
     ///     }
     /// }
@@ -198,18 +201,20 @@ where
     /// Returns an error reported by the wrapped input, normalized to
     /// [`std::io::ErrorKind::InvalidData`] for forbidden async error kinds.
     #[inline(always)]
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut [Self::Item],
-    ) -> Poll<std::io::Result<usize>> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut [Self::Item]) -> Poll<TransferResult<usize>> {
         if output.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        self.get_pin_mut()
-            .poll_read(cx, output)
-            .map(|result| result.and_then(|read| validate_read_count(read, output.len()).map(|()| read)))
-            .map(|result| result.map_err(normalize_async_error))
+        let requested = output.len();
+        self.get_pin_mut().poll_read(cx, output).map(|result| {
+            result
+                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
+                .and_then(|read| {
+                    validate_read_count(read, requested)
+                        .map(|()| read)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                })
+        })
     }
 
     /// Forwards an unchecked asynchronous read to the pinned boxed input.
@@ -239,13 +244,19 @@ where
         output: &mut [Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
-        unsafe { self.get_pin_mut().poll_read_unchecked(cx, output, index, count) }
-            .map(|result| result.and_then(|read| validate_read_count(read, count).map(|()| read)))
-            .map(|result| result.map_err(normalize_async_error))
+        unsafe { self.get_pin_mut().poll_read_unchecked(cx, output, index, count) }.map(|result| {
+            result
+                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
+                .and_then(|read| {
+                    validate_read_count(read, count)
+                        .map(|()| read)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                })
+        })
     }
 }

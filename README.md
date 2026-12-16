@@ -61,9 +61,9 @@ Qubit IO supplies the traits, buffer, limit, counters, and checked read/write
 helpers:
 
 ```rust
-use std::io;
 use qubit_io::{
     BufferedInput, CountingInput, CountingOutput, Input, LimitInput, Output,
+    TransferResult,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -90,7 +90,7 @@ impl<T: Clone> Input for RecordInput<T> {
     // SAFETY: The caller must provide a valid destination range.
     unsafe fn read_unchecked(
         &mut self, output: &mut [T], index: usize, count: usize,
-    ) -> io::Result<usize> {
+    ) -> TransferResult<usize> {
         let n = count.min(self.records.len() - self.position);
         output[index..index + n]
             .clone_from_slice(&self.records[self.position..self.position + n]);
@@ -107,17 +107,17 @@ impl<T: Clone> Output for RecordOutput<T> {
     // SAFETY: The caller must provide a valid source range.
     unsafe fn write_unchecked(
         &mut self, input: &[T], index: usize, count: usize,
-    ) -> io::Result<usize> {
+    ) -> TransferResult<usize> {
         self.0.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
 
-fn map_sales<I, O>(input: &mut I, output: &mut O) -> io::Result<()>
+fn map_sales<I, O>(input: &mut I, output: &mut O) -> TransferResult<()>
 where
     I: Input<Item = Sale>,
     O: Output<Item = Revenue>,
@@ -133,7 +133,7 @@ where
     Ok(())
 }
 
-fn main() -> io::Result<()> {
+fn main() -> TransferResult<()> {
     let source = RecordInput {
         records: vec![
             Sale { category: 7, cents: 300 },
@@ -176,8 +176,8 @@ shorter bounds for `Input<Item = u8>` and `Output<Item = u8>`, respectively,
 with the same inherited operations:
 
 ```rust
-use std::io::{self, Cursor};
-use qubit_io::{ByteInput, ByteOutput};
+use std::io::Cursor;
+use qubit_io::{ByteInput, ByteOutput, TransferResult};
 
 fn input() -> impl ByteInput {
     Cursor::new(b"QBIT")
@@ -185,13 +185,13 @@ fn input() -> impl ByteInput {
 
 fn copy_magic<I: ByteInput + ?Sized, O: ByteOutput + ?Sized>(
     input: &mut I, output: &mut O,
-) -> io::Result<()> {
+) -> TransferResult<()> {
     let mut magic = [0; 4];
     input.read_exactly(&mut magic)?;
     output.write_fully(&magic)
 }
 
-fn main() -> io::Result<()> {
+fn main() -> TransferResult<()> {
     let mut bytes = Vec::new();
     copy_magic(&mut input(), &mut bytes)?;
     assert_eq!(bytes, b"QBIT");
@@ -234,28 +234,27 @@ In the reverse direction, `StdRead` and `StdWrite` expose Qubit byte streams
 through the standard traits:
 
 ```rust
-use std::io::{self, Cursor, Read};
-use qubit_io::{CountingInput, Input, Output, StdRead};
+use std::io::{Cursor, Read};
+use qubit_io::{Input, Output, StdRead, TransferResult};
 
-fn read_magic<I: Input<Item = u8>>(input: &mut I) -> io::Result<[u8; 4]> {
+fn read_magic<I: Input<Item = u8>>(input: &mut I) -> TransferResult<[u8; 4]> {
     let mut magic = [0; 4];
     input.read_exactly(&mut magic)?;
     Ok(magic)
 }
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
     bytes.write_fully(b"QBITpayload")?;
-    let mut input = CountingInput::new(Cursor::new(bytes));
+    let mut input = Cursor::new(bytes);
     assert_eq!(read_magic(&mut input)?, *b"QBIT");
-    assert_eq!(input.bytes_read(), 4);
 
     // Present the remaining Qubit input to an API that expects std::io::Read.
     let mut reader = StdRead::new(input);
     let mut rest = String::new();
     reader.read_to_string(&mut rest)?;
     assert_eq!(rest, "payload");
-    assert_eq!(reader.get_ref().bytes_read(), 11);
+    assert_eq!(reader.get_ref().position(), 11);
     Ok(())
 }
 ```
@@ -280,13 +279,13 @@ start's `CountingInput<BufferedInput<LimitInput<_>>>` is still an
 | Content digests | `DigestInput`, `DigestOutput` | `AsyncDigestInput`, `AsyncDigestOutput` | `u8`; `digest` feature and caller-supplied algorithm |
 | Tee | `TeeInput`, `TeeOutput`, `SyncSeekTeeInput` | — | Generic items; synchronized seeking requires seekable source and branch |
 
-Tee wrappers preserve progress already reported by the primary stream. An
-`Ok(n)` therefore confirms `n` primary items, not a complete mirror. Check
-`branch_error()` after finite input transfers and check output `flush()`; all
-three `into_parts()` methods now return `(primary, branch, error)`. A branch
-failure does not roll back the primary, so do not blindly replay its prefix.
-The [user guide](doc/user_guide.md#8-mirror-input-and-output) covers this
-recovery boundary.
+Tee wrappers return a mirror failure from the operation that encounters it,
+with separate primary and branch progress. A branch failure does not roll back
+the primary, so inspect the error and both streams before recovery; do not
+blindly replay the primary prefix. All three `into_parts()` methods return
+`(primary, branch, error)`, including any latched failure. The
+[user guide](doc/user_guide.md#8-mirror-input-and-output) covers this recovery
+boundary.
 
 Wrapper order determines what is observed. A counter outside an input buffer
 counts items consumed by the algorithm; a counter inside it also counts
@@ -327,11 +326,11 @@ sha2 = "0.11"
 # #[cfg(feature = "digest")]
 # mod doc_example {
 # #![cfg(feature = "digest")]
-use std::io::{self, Cursor};
-use qubit_io::DigestInput;
+use std::io::Cursor;
+use qubit_io::{DigestInput, TransferResult};
 use sha2::{Digest, Sha256};
 
-fn main() -> io::Result<()> {
+fn main() -> TransferResult<()> {
     let mut input = Cursor::new(b"hello world");
     let fingerprint = DigestInput::<_, Sha256>::digest_all(&mut input)?;
     assert_eq!(fingerprint, Sha256::digest(b"hello world"));
@@ -384,10 +383,9 @@ tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 # #[cfg(feature = "tokio")]
 # mod doc_example {
 # #![cfg(feature = "tokio")]
-use std::io;
-use qubit_io::{AsyncCountingInput, AsyncInput, TokioInput};
+use qubit_io::{AsyncCountingInput, AsyncInput, TokioInput, TransferResult};
 
-async fn read_magic<I>(input: &mut I) -> io::Result<[u8; 4]>
+async fn read_magic<I>(input: &mut I) -> TransferResult<[u8; 4]>
 where
     I: AsyncInput<Item = u8> + Unpin,
 {
@@ -397,7 +395,7 @@ where
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
+async fn main() -> TransferResult<()> {
     let source = TokioInput::new(&b"QBIT"[..]);
     let mut input = AsyncCountingInput::new(source);
     assert_eq!(read_magic(&mut input).await?, *b"QBIT");

@@ -30,7 +30,7 @@ use crate::Output;
 ///     output.write_fully(b"bytes")?;
 /// }
 /// assert_eq!(&bytes, b"bytes");
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), qubit_io::TransferError>(())
 /// ```
 ///
 /// Outputs with non-byte items do not satisfy this bound:

@@ -6,12 +6,15 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
 use std::io::SeekFrom;
 
 use crate::ByteOutput;
 use crate::Output;
+use crate::SeekError;
 use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_write_count;
 
 /// Output wrapper that counts successfully accepted items.
@@ -156,19 +159,35 @@ where
     /// # Errors
     ///
     /// Returns an error from the wrapped output, including
-    /// [`io::ErrorKind::InvalidData`] when it reports an impossible count.
+    /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without changing
-    /// the counter.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
+    /// changing the counter.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be a valid range in `input`.
     #[inline]
-    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<usize> {
         let source = &input[index..index + count];
-        let written = self.inner.write(source)?;
-        validate_write_count(written, source.len())?;
+        let written = match self
+            .inner
+            .write(source)
+            .map_err(|error| error.with_accumulated_progress(0, source.len()))
+        {
+            Ok(written) => written,
+            Err(error) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                self.items_written = self
+                    .items_written
+                    .saturating_add(u64::try_from(confirmed).unwrap_or(u64::MAX));
+                return Err(error);
+            }
+        };
+        validate_write_count(written, source.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         let written_u64 = u64::try_from(written).unwrap_or(u64::MAX);
         self.items_written = self.items_written.saturating_add(written_u64);
         Ok(written)
@@ -184,7 +203,7 @@ where
     ///
     /// Returns an error reported by the wrapped output.
     #[inline(always)]
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.inner.flush()
     }
 }
@@ -210,7 +229,7 @@ where
     ///
     /// Returns an error reported by the wrapped output.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
     }
 }

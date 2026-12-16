@@ -11,6 +11,7 @@ use std::io::SeekFrom;
 
 use qubit_io::CountingInput;
 use qubit_io::Input;
+use qubit_io::SeekError;
 use qubit_io::Seekable;
 use qubit_io::SeekableCharInput;
 use qubit_io::SeekableInput;
@@ -32,7 +33,12 @@ impl CharStream {
 impl Input for CharStream {
     type Item = char;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [char], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [char],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         let count = count.min(self.items.len() - self.position);
         output[index..index + count].copy_from_slice(&self.items[self.position..self.position + count]);
         self.position += count;
@@ -43,16 +49,17 @@ impl Input for CharStream {
 impl Seekable for CharStream {
     type Unit = char;
 
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         let position = match position {
             SeekFrom::Start(offset) => i128::from(offset),
             SeekFrom::Current(offset) => self.position as i128 + i128::from(offset),
             SeekFrom::End(offset) => self.items.len() as i128 + i128::from(offset),
         };
         if !(0..=self.items.len() as i128).contains(&position) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid character position",
+            return Err(SeekError::primary(
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid character position"),
+                None,
+                None,
             ));
         }
         self.position = position as usize;

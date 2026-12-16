@@ -8,7 +8,6 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
@@ -24,6 +23,10 @@ use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::BufferedOutputRecovery;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 enum ReadStep {
     Data(Vec<u16>),
@@ -58,7 +61,7 @@ impl AsyncInput for StringAsyncInput {
         output: &mut [String],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let read = count.min(self.values.len());
         for destination in &mut output[index..index + read] {
             *destination = self
@@ -88,7 +91,7 @@ impl AsyncInput for ScriptedInput {
         output: &mut [u16],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -101,7 +104,10 @@ impl AsyncInput for ScriptedInput {
                 }
                 Poll::Ready(Ok(read))
             }
-            ReadStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "scripted read failure"))),
+            ReadStep::Error(kind) => Poll::Ready(Err(TransferError::from_io(
+                Error::new(kind, "scripted read failure"),
+                TransferProgress::Exact(0),
+            ))),
             ReadStep::Pending => Poll::Pending,
             ReadStep::Eof => Poll::Ready(Ok(0)),
         }
@@ -145,12 +151,12 @@ impl AsyncOutput for StringAsyncOutput {
         input: &[String],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         self.values.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -180,13 +186,16 @@ impl ScriptedOutput {
 }
 
 impl AsyncClose for ScriptedOutput {
-    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.close_pending {
             self.close_pending = false;
             return Poll::Pending;
         }
         if let Some(kind) = self.close_error.take() {
-            return Poll::Ready(Err(Error::new(kind, "scripted close failure")));
+            return Poll::Ready(Err(TransferError::from_io(
+                Error::new(kind, "scripted close failure"),
+                TransferProgress::Exact(0),
+            )));
         }
         self.closed = true;
         Poll::Ready(Ok(()))
@@ -202,23 +211,29 @@ impl AsyncOutput for ScriptedOutput {
         input: &[u16],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         match self.write_steps.pop_front().unwrap_or(WriteStep::Accept(count)) {
             WriteStep::Accept(maximum) => {
                 let written = count.min(maximum);
                 self.values.extend_from_slice(&input[index..index + written]);
                 Poll::Ready(Ok(written))
             }
-            WriteStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "scripted write failure"))),
+            WriteStep::Error(kind) => Poll::Ready(Err(TransferError::from_io(
+                Error::new(kind, "scripted write failure"),
+                TransferProgress::Exact(0),
+            ))),
             WriteStep::Pending => Poll::Pending,
             WriteStep::Zero => Poll::Ready(Ok(0)),
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         match self.flush_steps.pop_front().unwrap_or(FlushStep::Ready) {
             FlushStep::Ready => Poll::Ready(Ok(())),
-            FlushStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "scripted flush failure"))),
+            FlushStep::Error(kind) => Poll::Ready(Err(TransferError::from_io(
+                Error::new(kind, "scripted flush failure"),
+                TransferProgress::Exact(0),
+            ))),
             FlushStep::Pending => Poll::Pending,
         }
     }
@@ -247,7 +262,7 @@ impl Wake for WakeFlag {
 }
 
 #[test]
-fn test_async_buffered_input_preserves_generic_items_across_pending_refills() -> io::Result<()> {
+fn test_async_buffered_input_preserves_generic_items_across_pending_refills() -> TransferResult<()> {
     let inner = ScriptedInput::new([
         ReadStep::Pending,
         ReadStep::Data(vec![10, 20]),
@@ -261,7 +276,7 @@ fn test_async_buffered_input_preserves_generic_items_across_pending_refills() ->
     assert!(input.is_buffered());
     assert_eq!(1, complete(input.read_async(&mut first))?);
     assert_eq!([10], first);
-    assert_eq!(1, input.unread_len());
+    assert_eq!(0, input.unread_len());
     assert_eq!(1, complete(input.read_async(&mut second))?);
     assert_eq!(20, second[0]);
     assert_eq!(1, complete(input.read_async(&mut second[1..]))?);
@@ -297,7 +312,7 @@ fn test_scripted_input_retains_data_suffix_across_small_reads() {
 }
 
 #[test]
-fn test_async_buffered_input_refills_across_scripted_data_suffixes() -> io::Result<()> {
+fn test_async_buffered_input_refills_across_scripted_data_suffixes() -> TransferResult<()> {
     let inner = ScriptedInput::new([ReadStep::Data(vec![1, 2, 3, 4, 5]), ReadStep::Eof]);
     let mut input = AsyncBufferedInput::with_capacity(inner, 2);
     let mut result = Vec::new();
@@ -316,7 +331,7 @@ fn test_async_buffered_input_refills_across_scripted_data_suffixes() -> io::Resu
 }
 
 #[test]
-fn test_async_buffered_output_retains_items_until_async_flush() -> io::Result<()> {
+fn test_async_buffered_output_retains_items_until_async_flush() -> TransferResult<()> {
     let inner = ScriptedOutput::new([WriteStep::Pending, WriteStep::Accept(2), WriteStep::Accept(1)], []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 4);
 
@@ -332,7 +347,7 @@ fn test_async_buffered_output_retains_items_until_async_flush() -> io::Result<()
 }
 
 #[test]
-fn test_async_buffered_io_supports_clone_only_items() -> io::Result<()> {
+fn test_async_buffered_io_supports_clone_only_items() -> TransferResult<()> {
     let mut input = AsyncBufferedInput::with_capacity(StringAsyncInput::new(["alpha", "beta", "gamma"]), 2);
     let mut read = vec![String::default(); 3];
 
@@ -348,7 +363,7 @@ fn test_async_buffered_io_supports_clone_only_items() -> io::Result<()> {
 }
 
 #[test]
-fn test_async_buffered_input_exposes_owned_parts_and_accessors() -> io::Result<()> {
+fn test_async_buffered_input_exposes_owned_parts_and_accessors() -> TransferResult<()> {
     let inner = ScriptedInput::new([ReadStep::Data(vec![1, 2])]);
     let mut input = AsyncBufferedInput::new(inner);
     assert!(input.capacity() > 1);
@@ -358,11 +373,11 @@ fn test_async_buffered_input_exposes_owned_parts_and_accessors() -> io::Result<(
     let mut output = [0_u16; 1];
     assert_eq!(1, complete(input.read_async(&mut output))?);
     assert_eq!([1], output);
-    assert_eq!(&[2], input.unread());
+    assert!(input.unread().is_empty());
 
     let (inner, buffer) = input.into_parts();
     assert_eq!(1, inner.marker);
-    assert_eq!(&[2], buffer.readable());
+    assert!(buffer.is_empty());
 
     let input = AsyncBufferedInput::with_capacity(ScriptedInput::new([ReadStep::Eof]), 0);
     assert_eq!(1, input.capacity());
@@ -429,7 +444,7 @@ fn test_async_buffered_input_handles_empty_direct_pending_eof_and_error_reads() 
 }
 
 #[test]
-fn test_async_buffered_output_exposes_pending_parts_and_direct_writes() -> io::Result<()> {
+fn test_async_buffered_output_exposes_pending_parts_and_direct_writes() -> TransferResult<()> {
     let inner = ScriptedOutput::new([], []);
     let mut output = AsyncBufferedOutput::new(inner);
     assert!(output.capacity() > 1);
@@ -440,7 +455,7 @@ fn test_async_buffered_output_exposes_pending_parts_and_direct_writes() -> io::R
 
     let (inner, buffer) = output.into_parts();
     assert_eq!(1, inner.marker);
-    assert_eq!(&[1, 2], buffer.readable());
+    assert!(matches!(buffer, BufferedOutputRecovery::Pending(buffer) if buffer.readable() == [1, 2]));
 
     let mut direct = AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], []), 2);
     assert_eq!(3, complete(direct.write_async(&[3, 4, 5]))?);
@@ -459,7 +474,7 @@ fn test_async_buffered_output_exposes_pending_parts_and_direct_writes() -> io::R
 }
 
 #[test]
-fn test_async_buffered_output_writes_exact_capacity_directly_when_empty() -> io::Result<()> {
+fn test_async_buffered_output_writes_exact_capacity_directly_when_empty() -> TransferResult<()> {
     let mut output = AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], []), 2);
 
     assert_eq!(2, complete(output.write_async(&[1, 2]))?);
@@ -469,7 +484,7 @@ fn test_async_buffered_output_writes_exact_capacity_directly_when_empty() -> io:
 }
 
 #[test]
-fn test_async_buffered_output_buffers_write_that_exactly_fills_remaining_capacity() -> io::Result<()> {
+fn test_async_buffered_output_buffers_write_that_exactly_fills_remaining_capacity() -> TransferResult<()> {
     let mut output = AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], []), 2);
 
     assert_eq!(1, complete(output.write_async(&[1]))?);
@@ -480,7 +495,7 @@ fn test_async_buffered_output_buffers_write_that_exactly_fills_remaining_capacit
 }
 
 #[test]
-fn test_async_buffered_output_handles_pending_and_partial_drains() -> io::Result<()> {
+fn test_async_buffered_output_handles_pending_and_partial_drains() -> TransferResult<()> {
     let inner = ScriptedOutput::new(
         [
             WriteStep::Pending,
@@ -515,7 +530,7 @@ fn test_async_buffered_output_handles_pending_and_partial_drains() -> io::Result
 }
 
 #[test]
-fn test_async_buffered_output_recreates_cancelled_flush() -> io::Result<()> {
+fn test_async_buffered_output_recreates_cancelled_flush() -> TransferResult<()> {
     let inner = ScriptedOutput::new([WriteStep::Accept(1), WriteStep::Pending, WriteStep::Accept(2)], []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 4);
     assert_eq!(3, complete(output.write_async(&[97, 98, 99]))?);
@@ -533,7 +548,7 @@ fn test_async_buffered_output_recreates_cancelled_flush() -> io::Result<()> {
 }
 
 #[test]
-fn test_async_buffered_output_recreates_cancelled_write_after_drain() -> io::Result<()> {
+fn test_async_buffered_output_recreates_cancelled_write_after_drain() -> TransferResult<()> {
     let inner = ScriptedOutput::new([WriteStep::Accept(1), WriteStep::Pending, WriteStep::Accept(2)], []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 4);
     assert_eq!(3, complete(output.write_async(&[97, 98, 99]))?);
@@ -552,7 +567,7 @@ fn test_async_buffered_output_recreates_cancelled_write_after_drain() -> io::Res
 }
 
 #[test]
-fn test_async_buffered_output_recovers_parts_after_cancelled_flush() -> io::Result<()> {
+fn test_async_buffered_output_recovers_parts_after_cancelled_flush() -> TransferResult<()> {
     let inner = ScriptedOutput::new([WriteStep::Accept(1), WriteStep::Pending], []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 4);
     assert_eq!(3, complete(output.write_async(&[97, 98, 99]))?);
@@ -563,12 +578,12 @@ fn test_async_buffered_output_recovers_parts_after_cancelled_flush() -> io::Resu
 
     let (inner, pending) = output.into_parts();
     assert_eq!(&[97], inner.values.as_slice());
-    assert_eq!(&[98, 99], pending.readable());
+    assert!(matches!(pending, BufferedOutputRecovery::Pending(buffer) if buffer.readable() == [98, 99]));
     Ok(())
 }
 
 #[test]
-fn test_async_buffered_output_recreates_cancelled_close() -> io::Result<()> {
+fn test_async_buffered_output_recreates_cancelled_close() -> TransferResult<()> {
     let inner =
         ScriptedOutput::new([WriteStep::Accept(1), WriteStep::Pending, WriteStep::Accept(2)], []).with_close_pending();
     let mut output = AsyncBufferedOutput::with_capacity(inner, 4);
@@ -594,7 +609,7 @@ fn test_async_buffered_output_recreates_cancelled_close() -> io::Result<()> {
 }
 
 #[test]
-fn test_async_buffered_output_reports_drain_and_flush_failures() -> io::Result<()> {
+fn test_async_buffered_output_reports_drain_and_flush_failures() -> TransferResult<()> {
     let mut zero = AsyncBufferedOutput::with_capacity(ScriptedOutput::new([WriteStep::Zero], []), 2);
     assert_eq!(1, complete(zero.write_async(&[1]))?);
     let error = complete(zero.write_async(&[2, 3])).expect_err("zero-length drain should fail");
@@ -643,7 +658,7 @@ fn test_async_buffered_output_rejects_forbidden_flush_and_close_error_kinds() {
 }
 
 #[test]
-fn test_async_buffered_output_drains_before_closing_inner() -> io::Result<()> {
+fn test_async_buffered_output_drains_before_closing_inner() -> TransferResult<()> {
     let inner = ScriptedOutput::new([WriteStep::Accept(2)], []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 3);
     assert_eq!(2, complete(output.write_async(&[1, 2]))?);
@@ -658,7 +673,7 @@ fn test_async_buffered_output_drains_before_closing_inner() -> io::Result<()> {
 }
 
 #[test]
-fn test_async_buffered_output_close_preserves_pending_data_while_drain_is_pending() -> io::Result<()> {
+fn test_async_buffered_output_close_preserves_pending_data_while_drain_is_pending() -> TransferResult<()> {
     let inner = ScriptedOutput::new([WriteStep::Pending, WriteStep::Accept(2)], []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 3);
     assert_eq!(2, complete(output.write_async(&[1, 2]))?);
@@ -676,7 +691,7 @@ fn test_async_buffered_output_close_preserves_pending_data_while_drain_is_pendin
 }
 
 #[test]
-fn test_async_buffered_output_close_preserves_drain_error() -> io::Result<()> {
+fn test_async_buffered_output_close_preserves_drain_error() -> TransferResult<()> {
     let inner = ScriptedOutput::new([WriteStep::Error(ErrorKind::BrokenPipe)], []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 3);
     assert_eq!(2, complete(output.write_async(&[1, 2]))?);
@@ -693,7 +708,7 @@ fn test_async_buffered_output_close_preserves_drain_error() -> io::Result<()> {
 }
 
 #[test]
-fn test_async_buffered_input_exposes_window_refill_and_consume_operations() -> io::Result<()> {
+fn test_async_buffered_input_exposes_window_refill_and_consume_operations() -> TransferResult<()> {
     let inner = ScriptedInput::new([ReadStep::Data(vec![1, 2]), ReadStep::Data(vec![3, 4])]);
     let mut input = AsyncBufferedInput::with_capacity(inner, 4);
     let mut cx = Context::from_waker(Waker::noop());
@@ -726,7 +741,7 @@ fn test_async_buffered_input_exposes_window_refill_and_consume_operations() -> i
 }
 
 #[test]
-fn test_async_buffered_input_yields_after_bounded_ready_refills() -> io::Result<()> {
+fn test_async_buffered_input_yields_after_bounded_ready_refills() -> TransferResult<()> {
     let inner = ScriptedInput::new((0_u16..65).map(|item| ReadStep::Data(vec![item])));
     let mut input = AsyncBufferedInput::with_capacity(inner, 65);
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
@@ -841,7 +856,7 @@ fn test_async_buffered_input_covers_refill_error_and_pending_paths() {
 }
 
 #[test]
-fn test_async_buffered_output_exposes_spare_window_and_async_capacity_check() -> io::Result<()> {
+fn test_async_buffered_output_exposes_spare_window_and_async_capacity_check() -> TransferResult<()> {
     let mut output = AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], []), 3);
     let (spare, index, available) = output.spare_raw_parts_mut();
     assert_eq!(0, index);
@@ -865,7 +880,7 @@ fn test_async_buffered_output_exposes_spare_window_and_async_capacity_check() ->
 }
 
 #[test]
-fn test_async_buffered_output_spare_raw_parts_nonzero_start() -> io::Result<()> {
+fn test_async_buffered_output_spare_raw_parts_nonzero_start() -> TransferResult<()> {
     let mut output = AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], []), 8);
     let (storage, index, count) = output.spare_raw_parts_mut();
     assert_eq!((0, 8), (index, count));
@@ -898,7 +913,7 @@ fn test_async_buffered_output_spare_raw_parts_nonzero_start() -> io::Result<()> 
 }
 
 #[test]
-fn test_async_buffered_output_yields_after_bounded_ready_drains() -> io::Result<()> {
+fn test_async_buffered_output_yields_after_bounded_ready_drains() -> TransferResult<()> {
     let inner = ScriptedOutput::new(std::iter::repeat_with(|| WriteStep::Accept(1)).take(65), []);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 65);
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
@@ -925,7 +940,7 @@ fn test_async_buffered_output_yields_after_bounded_ready_drains() -> io::Result<
 }
 
 #[test]
-fn test_async_buffered_input_async_fill_helpers_delegate_to_poll_operations() -> io::Result<()> {
+fn test_async_buffered_input_async_fill_helpers_delegate_to_poll_operations() -> TransferResult<()> {
     let inner = ScriptedInput::new([ReadStep::Data(vec![10]), ReadStep::Data(vec![20])]);
     let mut input = AsyncBufferedInput::with_capacity(inner, 2);
 
@@ -939,7 +954,7 @@ fn test_async_buffered_input_async_fill_helpers_delegate_to_poll_operations() ->
 }
 
 #[test]
-fn test_async_buffered_output_async_capacity_helper_drains_pending_items() -> io::Result<()> {
+fn test_async_buffered_output_async_capacity_helper_drains_pending_items() -> TransferResult<()> {
     let mut output = AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], []), 3);
     let (spare, index, available) = output.spare_raw_parts_mut();
     assert_eq!(0, index);

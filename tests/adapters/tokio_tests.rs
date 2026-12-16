@@ -27,6 +27,9 @@ use qubit_io::TokioAsyncRead;
 use qubit_io::TokioAsyncWrite;
 use qubit_io::TokioInput;
 use qubit_io::TokioOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
@@ -98,7 +101,7 @@ impl AsyncInput for QubitInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let remaining = &self.data[self.position..];
         let read = remaining.len().min(count);
         output[index..index + read].copy_from_slice(&remaining[..read]);
@@ -118,7 +121,7 @@ impl AsyncInput for PendingQubitInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         Poll::Pending
     }
 }
@@ -134,8 +137,11 @@ impl AsyncInput for ErrorQubitInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<Result<usize>> {
-        Poll::Ready(Err(Error::new(ErrorKind::PermissionDenied, "read failed")))
+    ) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(ErrorKind::PermissionDenied, "read failed"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
@@ -146,7 +152,7 @@ struct QubitOutput {
 }
 
 impl AsyncClose for QubitOutput {
-    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.closed = true;
         Poll::Ready(Ok(()))
     }
@@ -161,12 +167,12 @@ impl AsyncOutput for QubitOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         self.data.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -246,7 +252,7 @@ impl AsyncInput for WakeableQubitReader {
         out: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if self.gate.lock().expect("wake gate mutex").poll(cx).is_pending() {
             return Poll::Pending;
         }
@@ -357,7 +363,7 @@ impl AsyncOutput for WakeableQubitWriter {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if self.write_gate.lock().expect("write gate mutex").poll(cx).is_pending() {
             return Poll::Pending;
         }
@@ -365,7 +371,7 @@ impl AsyncOutput for WakeableQubitWriter {
         self.data.extend_from_slice(&input[index..index + n]);
         Poll::Ready(Ok(n))
     }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.flush_gate
             .lock()
             .expect("flush gate mutex")
@@ -375,7 +381,7 @@ impl AsyncOutput for WakeableQubitWriter {
 }
 
 impl AsyncClose for WakeableQubitWriter {
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.close_gate.lock().expect("close gate mutex").poll(cx).is_pending() {
             return Poll::Pending;
         }
@@ -493,7 +499,7 @@ impl AsyncInput for PinnedTokioInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: the pinned value and PhantomPinned field are never moved;
         // only ordinary fields are mutated.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
@@ -587,7 +593,7 @@ impl AsyncOutput for PinnedTokioOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: the !Unpin inner stays in its pinned box; only its Vec field
         // is modified.
         let this = unsafe { self.get_unchecked_mut() };
@@ -595,7 +601,7 @@ impl AsyncOutput for PinnedTokioOutput {
         this.data.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: only an ordinary field is read; the pinned inner is not
         // moved.
         unsafe { self.get_unchecked_mut() }.check();
@@ -604,7 +610,7 @@ impl AsyncOutput for PinnedTokioOutput {
 }
 
 impl AsyncClose for PinnedTokioOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: only an ordinary field is read; the pinned inner is not
         // moved.
         unsafe { self.get_unchecked_mut() }.check();

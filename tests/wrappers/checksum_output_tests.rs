@@ -15,12 +15,41 @@ use std::io::SeekFrom;
 use qubit_io::ChecksumOutput;
 use qubit_io::Output;
 use qubit_io::Seekable;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 use super::support_tests::ScriptedOutput;
 
 #[derive(Default)]
 struct RecordingHasher {
     calls: Vec<Vec<u8>>,
+}
+
+struct PartialErrorOutput {
+    progress: TransferProgress,
+    requested: Vec<usize>,
+    accepted: Vec<u8>,
+}
+
+impl Output for PartialErrorOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.requested.push(count);
+        let confirmed = match self.progress {
+            TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+        };
+        self.accepted.extend_from_slice(&input[index..index + confirmed]);
+        Err(TransferError::from_io(
+            std::io::Error::new(ErrorKind::BrokenPipe, "partial checksum output"),
+            self.progress,
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
 }
 
 impl Hasher for RecordingHasher {
@@ -94,4 +123,40 @@ fn test_checksum_output_preserves_nonempty_chunks_and_skips_empty_writes() {
     assert_eq!(1, output.write(b"a").expect("first write should succeed"));
     assert_eq!(2, output.write(b"bc").expect("second write should succeed"));
     assert_eq!(vec![b"a".to_vec(), b"bc".to_vec()], output.hasher().calls);
+}
+
+#[test]
+fn test_checksum_output_hashes_confirmed_prefix_from_failed_write() {
+    let inner = PartialErrorOutput {
+        progress: TransferProgress::Exact(3),
+        requested: Vec::new(),
+        accepted: Vec::new(),
+    };
+    let mut output = ChecksumOutput::new(inner, RecordingHasher::default());
+
+    let error = output.write(b"0123456789abcdef").unwrap_err();
+
+    assert_eq!(vec![16], output.inner().requested);
+    assert_eq!(b"012", output.inner().accepted.as_slice());
+    assert_eq!(vec![b"012".to_vec()], output.hasher().calls);
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+}
+
+#[test]
+fn test_checksum_output_locks_after_at_least_progress() {
+    let inner = PartialErrorOutput {
+        progress: TransferProgress::AtLeast(3),
+        requested: Vec::new(),
+        accepted: Vec::new(),
+    };
+    let mut output = ChecksumOutput::new(inner, RecordingHasher::default());
+
+    let error = output.write(b"0123456789abcdef").unwrap_err();
+
+    assert_eq!(TransferProgress::AtLeast(3), error.progress());
+    assert_eq!(vec![b"012".to_vec()], output.hasher().calls);
+    assert_eq!(TransferProgress::AtLeast(3), error.recovery_cause().unwrap().progress());
+    let retry = output.write(b"retry").unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), retry.progress());
+    assert_eq!(vec![16], output.inner().requested);
 }

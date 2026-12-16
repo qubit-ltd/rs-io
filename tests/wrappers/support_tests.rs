@@ -6,19 +6,21 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::error::Error as StdError;
 use std::io;
 use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::SeekFrom;
-use std::io::Write;
 
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
 use qubit_io::Input;
 use qubit_io::Output;
+use qubit_io::SeekError;
 use qubit_io::Seekable;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 /// Branch that fails a nonempty write with a generated error.
 pub(super) struct ErrorBranch {
@@ -42,15 +44,15 @@ impl ErrorBranch {
 impl Output for ErrorBranch {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, count: usize) -> TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
         self.write_calls += 1;
-        Err((self.make_error)())
+        Err(TransferError::from_io((self.make_error)(), TransferProgress::Exact(0)))
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -58,25 +60,20 @@ impl Output for ErrorBranch {
 impl Seekable for ErrorBranch {
     type Unit = u8;
 
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.seek_calls += 1;
         match position {
             SeekFrom::Start(position) => {
                 self.position = position;
                 Ok(position)
             }
-            _ => Err(Error::new(ErrorKind::InvalidInput, "unsupported test seek")),
+            _ => Err(SeekError::primary(
+                Error::new(ErrorKind::InvalidInput, "unsupported test seek"),
+                Some(self.position),
+                None,
+            )),
         }
     }
-}
-
-pub(super) fn assert_original_os_error(error: &io::Error) {
-    let original = error
-        .source()
-        .and_then(|source| source.downcast_ref::<io::Error>())
-        .expect("tee report must expose the original io::Error as its source");
-    assert_eq!(original.kind(), error.kind());
-    assert_eq!(Some(2), original.raw_os_error());
 }
 
 /// Stores bytes at real cursor offsets and can reject the next seek.
@@ -88,22 +85,26 @@ pub(super) struct SeekFailOnceOutput {
 impl Output for SeekFailOnceOutput {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> io::Result<usize> {
-        Write::write(&mut self.inner, &input[index..index + count])
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        Output::write(&mut self.inner, &input[index..index + count])
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Write::flush(&mut self.inner)
+    fn flush(&mut self) -> TransferResult<()> {
+        Output::flush(&mut self.inner)
     }
 }
 
 impl Seekable for SeekFailOnceOutput {
     type Unit = u8;
 
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         if self.fail_next_seek {
             self.fail_next_seek = false;
-            return Err(Error::other("scripted branch seek failure"));
+            return Err(SeekError::primary(
+                Error::other("scripted branch seek failure"),
+                Some(self.inner.position()),
+                None,
+            ));
         }
         self.inner.seek_to(position)
     }
@@ -184,7 +185,12 @@ where
         self.buffered
     }
 
-    unsafe fn read_unchecked(&mut self, output: &mut [Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [Self::Item],
+        index: usize,
+        count: usize,
+    ) -> TransferResult<usize> {
         match &mut self.action {
             InputAction::Items(items) => {
                 let read = items.len().min(count);
@@ -193,7 +199,10 @@ where
                 self.position += u64::try_from(read).expect("test count fits");
                 Ok(read)
             }
-            InputAction::Error(message) => Err(Error::other(*message)),
+            InputAction::Error(message) => Err(TransferError::from_io(
+                Error::other(*message),
+                TransferProgress::Exact(0),
+            )),
             InputAction::InvalidCount => Ok(count.saturating_add(1)),
         }
     }
@@ -202,11 +211,12 @@ where
 impl<T> Seekable for ScriptedInput<T> {
     type Unit = T;
 
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         if let Some(message) = self.seek_error {
-            return Err(Error::other(message));
+            return Err(SeekError::primary(Error::other(message), Some(self.position), None));
         }
-        self.position = seek_position(self.position, position)?;
+        self.position = seek_position(self.position, position)
+            .map_err(|error| SeekError::primary(error, Some(self.position), None))?;
         Ok(self.position)
     }
 }
@@ -289,9 +299,12 @@ where
         self.buffered
     }
 
-    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<usize> {
         if let Some(message) = self.write_error {
-            return Err(Error::other(message));
+            return Err(TransferError::from_io(
+                Error::other(message),
+                TransferProgress::Exact(0),
+            ));
         }
         if self.invalid_count {
             return Ok(count.saturating_add(1));
@@ -302,10 +315,13 @@ where
         Ok(written)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.flush_calls += 1;
         if let Some(message) = self.flush_error {
-            Err(Error::other(message))
+            Err(TransferError::from_io(
+                Error::other(message),
+                TransferProgress::Exact(0),
+            ))
         } else {
             Ok(())
         }
@@ -315,11 +331,12 @@ where
 impl<T> Seekable for ScriptedOutput<T> {
     type Unit = T;
 
-    fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         if let Some(message) = self.seek_error {
-            return Err(Error::other(message));
+            return Err(SeekError::primary(Error::other(message), Some(self.position), None));
         }
-        self.position = seek_position(self.position, position)?;
+        self.position = seek_position(self.position, position)
+            .map_err(|error| SeekError::primary(error, Some(self.position), None))?;
         Ok(self.position)
     }
 }
@@ -347,11 +364,11 @@ pub(crate) struct SafeOverreportInput;
 impl Input for SafeOverreportInput {
     type Item = u8;
 
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, output: &mut [u8]) -> TransferResult<usize> {
         Ok(output.len() + 1)
     }
 
-    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> TransferResult<usize> {
         panic!("safe override must be called")
     }
 }
@@ -363,7 +380,7 @@ impl AsyncInput for SafeOverreportInput {
         self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
         output: &mut [u8],
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         std::task::Poll::Ready(Ok(output.len() + 1))
     }
 
@@ -373,7 +390,7 @@ impl AsyncInput for SafeOverreportInput {
         _: &mut [u8],
         _: usize,
         _: usize,
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         panic!("safe override must be called")
     }
 }
@@ -384,15 +401,15 @@ pub(crate) struct SafeOverreportOutput;
 impl Output for SafeOverreportOutput {
     type Item = u8;
 
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, input: &[u8]) -> TransferResult<usize> {
         Ok(input.len() + 1)
     }
 
-    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> TransferResult<usize> {
         panic!("safe override must be called")
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -404,7 +421,7 @@ impl AsyncOutput for SafeOverreportOutput {
         self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
         input: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         std::task::Poll::Ready(Ok(input.len() + 1))
     }
 
@@ -414,11 +431,14 @@ impl AsyncOutput for SafeOverreportOutput {
         _: &[u8],
         _: usize,
         _: usize,
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         panic!("safe override must be called")
     }
 
-    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<TransferResult<()>> {
         std::task::Poll::Ready(Ok(()))
     }
 }
@@ -430,7 +450,7 @@ pub(crate) struct SafeProgressThenOverreportInput(std::cell::Cell<bool>);
 impl Input for SafeProgressThenOverreportInput {
     type Item = u8;
 
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, output: &mut [u8]) -> TransferResult<usize> {
         if self.0.replace(true) {
             Ok(output.len() + 1)
         } else {
@@ -438,7 +458,7 @@ impl Input for SafeProgressThenOverreportInput {
         }
     }
 
-    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> TransferResult<usize> {
         panic!("safe override must be called")
     }
 }
@@ -450,7 +470,7 @@ impl AsyncInput for SafeProgressThenOverreportInput {
         self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
         output: &mut [u8],
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         let this = self.get_mut();
         let read = if this.0.replace(true) {
             output.len() + 1
@@ -466,7 +486,7 @@ impl AsyncInput for SafeProgressThenOverreportInput {
         _: &mut [u8],
         _: usize,
         _: usize,
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         panic!("safe override must be called")
     }
 }
@@ -478,7 +498,7 @@ pub(crate) struct SafeProgressThenOverreportOutput(std::cell::Cell<bool>);
 impl Output for SafeProgressThenOverreportOutput {
     type Item = u8;
 
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, input: &[u8]) -> TransferResult<usize> {
         if self.0.replace(true) {
             Ok(input.len() + 1)
         } else {
@@ -486,11 +506,11 @@ impl Output for SafeProgressThenOverreportOutput {
         }
     }
 
-    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> TransferResult<usize> {
         panic!("safe override must be called")
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -502,7 +522,7 @@ impl AsyncOutput for SafeProgressThenOverreportOutput {
         self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
         input: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         let this = self.get_mut();
         let written = if this.0.replace(true) {
             input.len() + 1
@@ -518,11 +538,14 @@ impl AsyncOutput for SafeProgressThenOverreportOutput {
         _: &[u8],
         _: usize,
         _: usize,
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         panic!("safe override must be called")
     }
 
-    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<TransferResult<()>> {
         std::task::Poll::Ready(Ok(()))
     }
 }
@@ -537,8 +560,11 @@ impl AsyncInput for AsyncErrorInput {
         self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
         _: &mut [u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::task::Poll::Ready(Err(Error::new(self.0, "scripted async input error")))
+    ) -> std::task::Poll<TransferResult<usize>> {
+        std::task::Poll::Ready(Err(TransferError::from_io(
+            Error::new(self.0, "scripted async input error"),
+            TransferProgress::Exact(0),
+        )))
     }
 
     unsafe fn poll_read_unchecked(
@@ -547,7 +573,7 @@ impl AsyncInput for AsyncErrorInput {
         _: &mut [u8],
         _: usize,
         _: usize,
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         panic!("the safe override must be used")
     }
 }
@@ -562,8 +588,11 @@ impl AsyncOutput for AsyncErrorOutput {
         self: std::pin::Pin<&mut Self>,
         _: &mut std::task::Context<'_>,
         _: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::task::Poll::Ready(Err(Error::new(self.0, "scripted async output error")))
+    ) -> std::task::Poll<TransferResult<usize>> {
+        std::task::Poll::Ready(Err(TransferError::from_io(
+            Error::new(self.0, "scripted async output error"),
+            TransferProgress::Exact(0),
+        )))
     }
 
     unsafe fn poll_write_unchecked(
@@ -572,11 +601,14 @@ impl AsyncOutput for AsyncErrorOutput {
         _: &[u8],
         _: usize,
         _: usize,
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> std::task::Poll<TransferResult<usize>> {
         panic!("the safe override must be used")
     }
 
-    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<TransferResult<()>> {
         std::task::Poll::Ready(Ok(()))
     }
 }
@@ -593,7 +625,7 @@ where
     let mut wrapper = make(ErrorKind::Other);
     // SAFETY: The zero-count range is valid in the output.
     assert!(matches!(
-        unsafe { AsyncInput::poll_read_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &mut output, 0, 0) },
+        unsafe { AsyncInput::poll_read_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &mut output, 0, 0,) },
         std::task::Poll::Ready(Ok(0))
     ));
 
@@ -618,7 +650,7 @@ where
     let mut wrapper = make(ErrorKind::Other);
     // SAFETY: The zero-count range is valid in the input.
     assert!(matches!(
-        unsafe { AsyncOutput::poll_write_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &input, 0, 0) },
+        unsafe { AsyncOutput::poll_write_unchecked(std::pin::Pin::new(&mut wrapper), &mut cx, &input, 0, 0,) },
         std::task::Poll::Ready(Ok(0))
     ));
 

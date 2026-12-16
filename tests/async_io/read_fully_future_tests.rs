@@ -57,7 +57,9 @@ fn test_read_fully_future_preserves_progress_and_normalizes_all_errors() {
         let mut future = ReadFullyFuture::new(Pin::new(&mut input), &mut output);
         let mut cx = Context::from_waker(Waker::noop());
         match Future::poll(Pin::new(&mut future), &mut cx) {
-            Poll::Ready(Err(error)) => assert_normalized_error(&error, kind, "read-fully marker"),
+            Poll::Ready(Err(error)) => {
+                assert_normalized_error(&error, kind, "read-fully marker", qubit_io::TransferProgress::Exact(1))
+            }
             other => panic!("expected normalized error, got {other:?}"),
         }
         assert_eq!(1, future.items_read());
@@ -81,7 +83,7 @@ fn test_read_fully_future_preserves_progress_and_normalizes_all_errors() {
     match Future::poll(Pin::new(&mut future), &mut cx) {
         Poll::Ready(Err(error)) => {
             assert_eq!(ErrorKind::PermissionDenied, error.kind());
-            assert_eq!("read-fully payload", error.to_string());
+            assert_eq!("read-fully payload", error.raw_io_error().unwrap().to_string());
         }
         other => panic!("expected original error, got {other:?}"),
     }

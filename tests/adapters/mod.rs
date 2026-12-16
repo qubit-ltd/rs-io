@@ -22,8 +22,10 @@ mod futures_io_tests;
 mod futures_output_tests;
 mod input_ref_tests;
 mod output_ref_tests;
+mod std_bridge_progress_tests;
 mod std_read_tests;
 mod std_write_tests;
+mod support_tests;
 #[cfg(feature = "tokio")]
 mod tokio_async_read_tests;
 #[cfg(feature = "tokio")]

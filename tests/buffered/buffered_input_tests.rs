@@ -17,7 +17,62 @@ use std::io::SeekFrom;
 use qubit_io::BufferedInput;
 use qubit_io::EnsuredBufferedInput;
 use qubit_io::Input;
+use qubit_io::SeekError;
 use qubit_io::Seekable;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
+
+struct PrefixThenErrorInput {
+    calls: usize,
+}
+
+impl Input for PrefixThenErrorInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            let read = count.min(2);
+            output[index..index + read].copy_from_slice(b"ab".get(..read).expect("prefix fits"));
+            return Ok(read);
+        }
+        output[index] = b'c';
+        Err(TransferError::from_io(
+            Error::other("scripted read failed after initializing a prefix"),
+            TransferProgress::Exact(1),
+        ))
+    }
+}
+
+#[test]
+fn test_refill_error_advances_only_the_initialized_read_prefix() {
+    let mut input = BufferedInput::with_capacity(PrefixThenErrorInput { calls: 0 }, 4);
+    assert!(input.fill_more().expect("initial read should refill the buffer"));
+    assert_eq!(b"ab", input.unread());
+
+    let error = input
+        .fill_more()
+        .expect_err("second read should fail after one initialized item");
+
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"abc", input.unread());
+}
+
+#[test]
+fn test_read_fully_error_counts_buffered_and_newly_initialized_prefixes() {
+    let mut input = BufferedInput::with_capacity(PrefixThenErrorInput { calls: 0 }, 4);
+    assert!(input.fill_more().expect("initial read should refill the buffer"));
+    let mut output = [0; 4];
+
+    let error = input
+        .read_fully(&mut output)
+        .expect_err("second read should fail after filling three output items");
+
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+    assert_eq!(b"abc\0", &output);
+    assert!(input.unread().is_empty());
+}
 
 #[test]
 fn test_buffered_input_try_with_capacity_reports_allocation_failure() {
@@ -53,7 +108,7 @@ impl Input for U16Input {
         self.buffered
     }
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
         let Some(chunk) = self.chunks.pop_front() else {
             return Ok(0);
         };
@@ -85,7 +140,7 @@ impl SpecializedReadFullyInput {
 impl Input for SpecializedReadFullyInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
         if self.position >= self.data.len() {
             return Ok(0);
         }
@@ -95,12 +150,7 @@ impl Input for SpecializedReadFullyInput {
         Ok(read)
     }
 
-    unsafe fn read_fully_unchecked(
-        &mut self,
-        output: &mut [u16],
-        index: usize,
-        count: usize,
-    ) -> std::io::Result<usize> {
+    unsafe fn read_fully_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
         self.read_fully_unchecked_calls += 1;
         let read = count.min(self.data.len() - self.position);
         output[index..index + read].copy_from_slice(&self.data[self.position..self.position + read]);
@@ -133,16 +183,11 @@ impl ScriptedReadFullyInput {
 impl Input for ScriptedReadFullyInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> TransferResult<usize> {
         panic!("read_unchecked should not be used for large direct reads")
     }
 
-    unsafe fn read_fully_unchecked(
-        &mut self,
-        output: &mut [u16],
-        index: usize,
-        count: usize,
-    ) -> std::io::Result<usize> {
+    unsafe fn read_fully_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
@@ -156,8 +201,14 @@ impl Input for ScriptedReadFullyInput {
                 }
                 Ok(read)
             }
-            Some(ReadFullyStep::Interrupted) => Err(Error::new(ErrorKind::Interrupted, "interrupted")),
-            Some(ReadFullyStep::Error(kind, message)) => Err(Error::new(kind, message)),
+            Some(ReadFullyStep::Interrupted) => Err(TransferError::from_io(
+                Error::new(ErrorKind::Interrupted, "interrupted"),
+                TransferProgress::Exact(0),
+            )),
+            Some(ReadFullyStep::Error(kind, message)) => Err(TransferError::from_io(
+                Error::new(kind, message),
+                TransferProgress::Exact(0),
+            )),
             Some(ReadFullyStep::Overreport) => Ok(count + 1),
             None => Ok(0),
         }
@@ -229,7 +280,7 @@ struct OverreportingInput;
 impl Input for OverreportingInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, count: usize) -> TransferResult<usize> {
         Ok(count + 1)
     }
 }
@@ -250,7 +301,7 @@ impl StringInput {
 impl Input for StringInput {
     type Item = String;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [String], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [String], index: usize, count: usize) -> TransferResult<usize> {
         let read = count.min(self.values.len());
         for destination in &mut output[index..index + read] {
             *destination = self
@@ -645,7 +696,13 @@ fn test_buffered_input_read_fully_direct_inner_returns_error() {
         .expect_err("direct inner read_fully should return errors");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("read failed", error.to_string());
+    assert_eq!(
+        "read failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
     assert_eq!(1, input.inner().read_fully_unchecked_calls);
 }
 
@@ -660,7 +717,13 @@ fn test_buffered_input_read_fully_direct_inner_rejects_overreported_count() {
         .expect_err("direct inner read_fully should validate reported count");
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!("reader reported 5 items for a 4-item buffer", error.to_string());
+    assert_eq!(
+        "reader reported 5 items for a 4-item buffer",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
     assert_eq!(1, input.inner().read_fully_unchecked_calls);
 }
 
@@ -689,7 +752,13 @@ fn test_buffered_input_read_fully_returns_non_interrupted_error() {
         .expect_err("read_fully should return non-interrupted errors");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("read failed", error.to_string());
+    assert_eq!(
+        "read failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -716,7 +785,13 @@ fn test_buffered_input_rejects_overreported_item_count() {
     let error = input.fill_more().expect_err("overreported read count should fail");
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!("reader reported 5 items for a 4-item buffer", error.to_string());
+    assert_eq!(
+        "reader reported 5 items for a 4-item buffer",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -856,7 +931,7 @@ impl ZstSeekReader {
 impl Input for ZstSeekReader {
     type Item = ();
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [()], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [()], _index: usize, count: usize) -> TransferResult<usize> {
         Ok(count)
     }
 }
@@ -865,7 +940,7 @@ impl Input for ZstSeekReader {
 impl Seekable for ZstSeekReader {
     type Unit = ();
 
-    fn seek_to(&mut self, _position: SeekFrom) -> std::io::Result<u64> {
+    fn seek_to(&mut self, _position: SeekFrom) -> std::result::Result<u64, SeekError> {
         self.seek_calls += 1;
         Ok(u64::MAX)
     }
@@ -901,7 +976,7 @@ impl MoveThenFailPositionInput {
 impl Input for MoveThenFailPositionInput {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
         self.read_calls += 1;
         let read = count.min(self.data.len().saturating_sub(self.position));
         output[index..index + read].copy_from_slice(&self.data[self.position..self.position + read]);
@@ -913,20 +988,26 @@ impl Input for MoveThenFailPositionInput {
 impl Seekable for MoveThenFailPositionInput {
     type Unit = u8;
 
-    fn seek_to(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         self.seek_calls += 1;
         if self.fail_next_seek || (matches!(position, SeekFrom::Current(0)) && self.fail_position_query) {
             self.fail_next_seek = false;
             self.fail_position_query = false;
             self.position += 2;
-            return Err(Error::other("scripted seek moved then failed"));
+            return Err(SeekError::primary(
+                Error::other("scripted seek moved then failed"),
+                None,
+                None,
+            ));
         }
         let target = match position {
             SeekFrom::Start(offset) => i128::from(offset),
             SeekFrom::Current(offset) => self.position as i128 + i128::from(offset),
             SeekFrom::End(offset) => self.data.len() as i128 + i128::from(offset),
         };
-        let next = usize::try_from(target).map_err(|_| Error::new(ErrorKind::InvalidInput, "invalid seek position"))?;
+        let next = usize::try_from(target).map_err(|_| {
+            SeekError::primary(Error::new(ErrorKind::InvalidInput, "invalid seek position"), None, None)
+        })?;
         self.position = next;
         Ok(self.position as u64)
     }
@@ -1253,7 +1334,13 @@ fn test_fill_until_returns_read_error() {
     let error = input.fill_until(1).expect_err("fill_until should return reader errors");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("fill failed", error.to_string());
+    assert_eq!(
+        "fill failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -1319,7 +1406,13 @@ fn test_fill_more_returns_refill_error() {
     let error = input.fill_more().expect_err("fill_more should return refill errors");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("fill_buf failed", error.to_string());
+    assert_eq!(
+        "fill_buf failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -1360,7 +1453,10 @@ fn test_fill_more_rejects_refill_when_buffer_is_full() {
     assert_eq!(ErrorKind::InvalidInput, error.kind());
     assert_eq!(
         "buffered input is full; consume buffered items before refilling",
-        error.to_string()
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
     );
     assert_eq!(b"abcd", unread_units(&input).as_slice());
 }
@@ -1375,7 +1471,13 @@ fn test_fill_more_returns_non_interrupted_error() {
         .expect_err("non-interrupted read error should be returned");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("read failed", error.to_string());
+    assert_eq!(
+        "read failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -1472,7 +1574,13 @@ fn test_read_delegated_large_empty_buffer_returns_reader_error() {
         .expect_err("delegated reader error should be returned");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("delegated read failed", error.to_string());
+    assert_eq!(
+        "delegated read failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -1487,7 +1595,7 @@ fn test_read_refills_small_empty_buffer_read() {
 
     assert_eq!(2, count);
     assert_eq!(b"ab", &output);
-    assert_eq!(b"cd", unread_units(&input).as_slice());
+    assert!(unread_units(&input).is_empty());
 }
 
 #[test]
@@ -1514,7 +1622,13 @@ fn test_read_returns_refill_error() {
         .expect_err("refill error should be returned");
 
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
-    assert_eq!("refill failed", error.to_string());
+    assert_eq!(
+        "refill failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -1789,7 +1903,13 @@ fn test_seek_to_current_error_from_inner_seek() {
         .expect_err("underlying seek error should be surfaced");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("seek failed", error.to_string());
+    assert_eq!(
+        "seek failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -1837,7 +1957,13 @@ fn test_window_position_query_failure_discards_retained_items() {
         .expect_err("position query should return the scripted error");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("scripted seek moved then failed", error.to_string());
+    assert_eq!(
+        "scripted seek moved then failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
     assert_eq!(0, input.unread_len(), "a failed query must discard the stale window");
 }
 
@@ -1861,7 +1987,13 @@ fn test_failed_delegated_seeks_block_io_until_absolute_recovery() {
         let error = input.seek_to(failed_seek).expect_err("scripted seek should fail");
 
         assert_eq!(ErrorKind::Other, error.kind());
-        assert_eq!("scripted seek moved then failed", error.to_string());
+        assert_eq!(
+            "scripted seek moved then failed",
+            error
+                .raw_io_error()
+                .expect("structured error retains its I/O cause")
+                .to_string()
+        );
         assert!(input.unread().is_empty());
         let read_calls = input.inner().read_calls;
         let seek_calls_before_blocked_operations = input.inner().seek_calls;
@@ -1870,7 +2002,10 @@ fn test_failed_delegated_seeks_block_io_until_absolute_recovery() {
         assert_eq!(ErrorKind::InvalidData, error.kind());
         assert_eq!(
             "buffered input position is invalid; seek to an absolute position to recover",
-            error.to_string()
+            error
+                .raw_io_error()
+                .expect("structured error retains its I/O cause")
+                .to_string()
         );
         let error = input.read_fully(&mut [0]).expect_err("read_fully must be blocked");
         assert_eq!(ErrorKind::InvalidData, error.kind());
@@ -2023,7 +2158,13 @@ fn test_stream_position_errors_when_inner_reports_too_early_position() {
         .expect_err("stream position should validate buffered state");
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!("buffered unread items exceed wrapped input position", error.to_string());
+    assert_eq!(
+        "buffered unread items exceed wrapped input position",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -2071,7 +2212,13 @@ fn test_seek_returns_underlying_seek_error() {
         .expect_err("underlying seek error should be returned");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("seek failed", error.to_string());
+    assert_eq!(
+        "seek failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -2083,7 +2230,13 @@ fn test_stream_position_returns_underlying_seek_error() {
         .expect_err("stream_position should propagate underlying seek errors");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("seek failed", error.to_string());
+    assert_eq!(
+        "seek failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]

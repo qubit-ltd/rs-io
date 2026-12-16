@@ -8,6 +8,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -17,7 +18,10 @@ use digest::Output;
 use crate::AsyncByteOutput;
 use crate::AsyncClose;
 use crate::AsyncOutput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
 /// Asynchronous byte output that computes a digest of successfully accepted
@@ -35,12 +39,12 @@ use crate::traits::validate_write_count;
 /// use std::future::Future;
 /// use sha2::Digest;
 /// use sha2::Sha256;
-/// use std::io;
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::{Context, Poll, Wake, Waker};
 ///
 /// use qubit_io::AsyncDigestOutput;
+/// use qubit_io::TransferResult;
 /// use qubit_io::AsyncOutput;
 ///
 /// struct RecordingOutput {
@@ -57,12 +61,12 @@ use crate::traits::validate_write_count;
 ///         input: &[u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         self.get_mut().bytes.extend_from_slice(&input[index..index + count]);
 ///         Poll::Ready(Ok(count))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         self.get_mut().flushed = true;
 ///         Poll::Ready(Ok(()))
 ///     }
@@ -87,7 +91,7 @@ use crate::traits::validate_write_count;
 ///     assert!(inner.flushed);
 ///     assert_eq!(inner.bytes, b"abc");
 ///     assert_eq!(digest, Sha256::digest(b"abc"));
-///     io::Result::Ok(())
+///     Ok::<(), Box<dyn std::error::Error>>(())
 /// };
 /// let mut operation = std::pin::pin!(operation);
 /// match operation.as_mut().poll(&mut cx) {
@@ -109,6 +113,8 @@ pub struct AsyncDigestOutput<O, D> {
     // Only `inner` is structurally pinned; `hasher` is never projected as Pin.
     /// Digest state tracking accepted bytes.
     hasher: D,
+    /// Cause that requires reconciliation before another digest write.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<O, D> AsyncClose for AsyncDigestOutput<O, D>
@@ -132,14 +138,14 @@ where
     /// Returns an error reported by the wrapped output. Invalid asynchronous
     /// error kinds are normalized to [`io::ErrorKind::InvalidData`].
     #[inline(always)]
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: Only `inner` is structurally pinned and it is never moved.
         // `hasher` is not structurally pinned and is accessed without Pin.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
         unsafe { Pin::new_unchecked(&mut this.inner) }
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(normalize_async_transfer_error))
     }
 }
 
@@ -159,7 +165,30 @@ where
     /// Returns an output with the supplied initial hasher state.
     #[inline(always)]
     pub const fn new(inner: O, hasher: D) -> Self {
-        Self { inner, hasher }
+        Self {
+            inner,
+            hasher,
+            recovery_error: None,
+        }
+    }
+
+    /// Returns the unresolved error that prevents reliable digest state.
+    #[inline(always)]
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&Arc<TransferError>> {
+        self.recovery_error.as_ref()
+    }
+
+    /// Reconciles the wrapped output externally and resumes with a new hasher.
+    ///
+    /// # Parameters
+    ///
+    /// - `hasher`: Replacement digest state corresponding to the reconciled
+    ///   output position.
+    #[inline(always)]
+    pub fn recover_with_hasher(&mut self, hasher: D) {
+        self.hasher = hasher;
+        self.recovery_error = None;
     }
 
     /// Returns a snapshot of the current digest without changing its state.
@@ -259,6 +288,13 @@ where
     pub fn into_parts(self) -> (O, D) {
         (self.inner, self.hasher)
     }
+
+    /// Consumes this wrapper while preserving any unresolved poll failure.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_parts_with_recovery(self) -> (O, D, Option<Arc<TransferError>>) {
+        (self.inner, self.hasher, self.recovery_error)
+    }
 }
 
 impl<O, D> AsyncOutput for AsyncDigestOutput<O, D>
@@ -310,7 +346,7 @@ where
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -318,6 +354,9 @@ where
         // SAFETY: Only `inner` is structurally pinned and it is never moved.
         // `hasher` is not structurally pinned and is accessed without Pin.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
+        if let Some(cause) = &this.recovery_error {
+            return Poll::Ready(Err(TransferError::recovery_required(Arc::clone(cause))));
+        }
         let source = &input[index..index + count];
         let requested = source.len();
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
@@ -325,14 +364,41 @@ where
         match inner.poll_write(cx, source) {
             Poll::Ready(Ok(written)) => {
                 if let Err(error) = validate_write_count(written, requested) {
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
                 }
                 if written != 0 {
                     this.hasher.update(&input[index..index + written]);
                 }
                 Poll::Ready(Ok(written))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let error = normalize_async_transfer_error(error);
+                let progress = error.progress();
+                let uncertain = !matches!(progress, TransferProgress::Exact(0))
+                    || matches!(&error, TransferError::RecoveryRequired { .. });
+                if uncertain {
+                    let error = if matches!(progress, TransferProgress::Exact(0)) {
+                        error
+                    } else {
+                        TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, error),
+                            TransferProgress::Exact(0),
+                        )
+                    };
+                    let cause = Arc::new(error);
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    if matches!(progress, TransferProgress::Exact(0)) {
+                        Poll::Ready(Err(TransferError::recovery_required(cause)))
+                    } else {
+                        Poll::Ready(Err(TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, cause),
+                            TransferProgress::Exact(0),
+                        )))
+                    }
+                } else {
+                    Poll::Ready(Err(error))
+                }
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -353,13 +419,13 @@ where
     /// Returns an error reported by the wrapped output. Invalid asynchronous
     /// error kinds are normalized to [`io::ErrorKind::InvalidData`].
     #[inline(always)]
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: Only `inner` is structurally pinned and it is never moved.
         // `hasher` is not structurally pinned and is accessed without Pin.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
         unsafe { Pin::new_unchecked(&mut this.inner) }
             .poll_flush(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(normalize_async_transfer_error))
     }
 }

@@ -12,6 +12,12 @@ use std::task::Poll;
 
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+
+pub(super) fn transfer_error(cause: std::io::Error) -> TransferError {
+    TransferError::from_io(cause, TransferProgress::Exact(0))
+}
 
 struct TestInput;
 
@@ -24,7 +30,7 @@ impl AsyncInput for TestInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         Poll::Ready(Ok(0))
     }
 }
@@ -40,11 +46,11 @@ impl AsyncOutput for TestOutput {
         _input: &[u8],
         _index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }

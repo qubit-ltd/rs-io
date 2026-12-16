@@ -9,9 +9,11 @@
 //! Standard [`Read`](std::io::Read) implementations of item input traits.
 
 use std::io::Read;
-use std::io::Result;
 
 use crate::Input;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::validate_read_count;
 use crate::util::UncheckedSlice;
 use crate::util::io_slices_mut;
@@ -54,10 +56,10 @@ where
     /// The caller must ensure that index through index plus count is a valid
     /// range inside output without overflowing.
     #[inline(always)]
-    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
         // SAFETY: The caller guarantees that the range is valid inside output.
         let target = unsafe { UncheckedSlice::subslice_mut(output, index, count) };
-        Read::read(self, target)
+        Read::read(self, target).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))
     }
 
     /// Reads bytes into the complete output slice.
@@ -79,9 +81,11 @@ where
     /// Returns [`std::io::ErrorKind::InvalidData`] if the reader reports more
     /// bytes than `output` holds, or the error reported by the standard reader.
     #[inline(always)]
-    fn read(&mut self, output: &mut [Self::Item]) -> Result<usize> {
-        let read = Read::read(self, output)?;
-        validate_read_count(read, output.len())?;
+    fn read(&mut self, output: &mut [Self::Item]) -> TransferResult<usize> {
+        let read =
+            Read::read(self, output).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        validate_read_count(read, output.len())
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(read)
     }
 
@@ -107,19 +111,26 @@ where
     /// preparation fails before I/O, [`std::io::ErrorKind::InvalidData`] if
     /// the reader reports more than the total capacity, or the error reported
     /// by the standard reader.
-    fn read_vectored(&mut self, buffers: &mut [&mut [u8]]) -> Result<usize> {
-        let capacity = requested_items(buffers.iter().map(|buffer| buffer.len()))?;
+    fn read_vectored(&mut self, buffers: &mut [&mut [u8]]) -> TransferResult<usize> {
+        let capacity = requested_items(buffers.iter().map(|buffer| buffer.len()))
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if capacity == 0 {
             return Ok(0);
         }
         let count = if let [buffer] = buffers {
             let mut slices = [std::io::IoSliceMut::new(buffer)];
-            Read::read_vectored(self, &mut slices)?
+            Read::read_vectored(self, &mut slices)
+                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
         } else {
-            let mut slices = io_slices_mut(buffers)?;
-            Read::read_vectored(self, &mut slices)?
+            let mut slices =
+                io_slices_mut(buffers).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+            Read::read_vectored(self, &mut slices)
+                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
         };
-        validate_read_count(count, capacity)?;
+        validate_read_count(count, capacity)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
         Ok(count)
     }
 }
+
+unsafe impl<R> crate::adapters::ExactReadProgress for R where R: Read + ?Sized {}

@@ -8,7 +8,6 @@
 
 use std::collections::TryReserveError;
 use std::future::poll_fn;
-use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
@@ -19,9 +18,12 @@ use qubit_utils::SliceRange;
 
 use crate::AsyncInput;
 use crate::Buffer;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
+use crate::async_io::normalize_async_transfer_error;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
-use crate::traits::normalize_async_error;
 use crate::traits::validate_read_count;
 
 /// Buffered asynchronous item input.
@@ -36,14 +38,13 @@ use crate::traits::validate_read_count;
 /// wakeup:
 ///
 /// ```
-/// use qubit_io::{AsyncBufferedInput, AsyncInput};
-/// use std::io;
+/// use qubit_io::{AsyncBufferedInput, AsyncInput, TransferResult};
 /// use std::pin::Pin;
 /// use std::task::{Context, Poll, Waker};
 /// struct ByteSlice<'a> { items: &'a [u8], position: usize }
 /// impl AsyncInput for ByteSlice<'_> {
 ///     type Item = u8;
-///     unsafe fn poll_read_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8], index: usize, count: usize) -> Poll<io::Result<usize>> {
+///     unsafe fn poll_read_unchecked(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8], index: usize, count: usize) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let n = count.min(this.items.len() - this.position);
 ///         output[index..index + n].copy_from_slice(&this.items[this.position..this.position + n]);
@@ -385,7 +386,7 @@ where
     /// the wrapped input. `WouldBlock` and `Interrupted` are normalized to
     /// [`ErrorKind::InvalidData`] with the original error in the cause chain.
     /// An error does not advance this buffer's readable window.
-    pub fn poll_fill_more(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+    pub fn poll_fill_more(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<bool>> {
         // SAFETY: `inner` remains pinned for the duration of this projection.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
         if this.buffer.available() == 0 {
@@ -393,9 +394,12 @@ where
         } else if this.buffer.spare_capacity() == 0 {
             this.buffer.compact();
             if this.buffer.spare_capacity() == 0 {
-                return Poll::Ready(Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "buffered input is full; consume buffered items before refilling",
+                return Poll::Ready(Err(TransferError::from_io(
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "buffered input is full; consume buffered items before refilling",
+                    ),
+                    TransferProgress::Exact(0),
                 )));
             }
         }
@@ -410,7 +414,7 @@ where
             Poll::Ready(Ok(0)) => Poll::Ready(Ok(false)),
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::AtLeast(0))));
                 }
                 // SAFETY: The local check validated `read` against the spare
                 // tail.
@@ -419,7 +423,23 @@ where
                 }
                 Poll::Ready(Ok(true))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => count,
+                    _ => {
+                        return Poll::Ready(Err(TransferError::from_io(
+                            Error::new(ErrorKind::InvalidData, error),
+                            TransferProgress::AtLeast(0),
+                        )));
+                    }
+                };
+                // SAFETY: The error confirms this initialized prefix in the
+                // spare region offered to the inner reader.
+                unsafe {
+                    this.buffer.advance(confirmed);
+                }
+                Poll::Ready(Err(normalize_async_transfer_error(error)))
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -434,8 +454,8 @@ where
     /// A request larger than capacity returns an error without changing the
     /// unread window. Normal EOF before `count` items returns `Ok(false)` and
     /// preserves the partial window. An error returned by the wrapped input,
-    /// including [`io::ErrorKind::UnexpectedEof`], preserves already readable
-    /// items.
+    /// including [`std::io::ErrorKind::UnexpectedEof`], preserves already
+    /// readable items.
     ///
     /// [`Poll::Pending`] can mean the wrapped input is waiting, or that this
     /// poll reached its ready-operation budget. Budget exhaustion wakes the
@@ -451,11 +471,14 @@ where
     /// Returns [`ErrorKind::InvalidInput`] when `count` exceeds the buffer
     /// capacity, [`ErrorKind::InvalidData`] when the wrapped input reports an
     /// excessive count, or another error reported by the wrapped input.
-    pub fn poll_fill_until(mut self: Pin<&mut Self>, cx: &mut Context<'_>, count: usize) -> Poll<io::Result<bool>> {
+    pub fn poll_fill_until(mut self: Pin<&mut Self>, cx: &mut Context<'_>, count: usize) -> Poll<TransferResult<bool>> {
         if count > self.as_ref().get_ref().buffer.capacity() {
-            return Poll::Ready(Err(Error::new(
-                ErrorKind::InvalidInput,
-                "requested available items exceed buffered input capacity",
+            return Poll::Ready(Err(TransferError::from_io(
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "requested available items exceed buffered input capacity",
+                ),
+                TransferProgress::Exact(0),
             )));
         }
         let mut ready_operations = 0;
@@ -488,8 +511,8 @@ where
     /// A request larger than capacity returns an error without changing the
     /// unread window. If normal EOF arrives before `count` items, this method
     /// consumes the incomplete window and returns
-    /// [`io::ErrorKind::UnexpectedEof`]. Errors returned directly by the
-    /// wrapped input, including [`io::ErrorKind::UnexpectedEof`], preserve
+    /// [`std::io::ErrorKind::UnexpectedEof`]. Errors returned directly by the
+    /// wrapped input, including [`std::io::ErrorKind::UnexpectedEof`], preserve
     /// readable items.
     ///
     /// [`Poll::Pending`] can mean the wrapped input is waiting, or that the
@@ -503,12 +526,16 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::UnexpectedEof`] after discarding an incomplete
-    /// unread window, [`ErrorKind::InvalidInput`] when `count` exceeds the
-    /// buffer capacity, [`ErrorKind::InvalidData`] when the wrapped input
-    /// reports an excessive count, or another error reported by the wrapped
-    /// input.
-    pub fn poll_ensure_available(mut self: Pin<&mut Self>, cx: &mut Context<'_>, count: usize) -> Poll<io::Result<()>> {
+    /// Returns [`std::io::ErrorKind::UnexpectedEof`] after discarding an
+    /// incomplete unread window, [`ErrorKind::InvalidInput`] when `count`
+    /// exceeds the buffer capacity, [`ErrorKind::InvalidData`] when the wrapped
+    /// input reports an excessive count, or another error reported by the
+    /// wrapped input.
+    pub fn poll_ensure_available(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        count: usize,
+    ) -> Poll<TransferResult<()>> {
         match self.as_mut().poll_fill_until(cx, count) {
             Poll::Ready(Ok(true)) => Poll::Ready(Ok(())),
             Poll::Ready(Ok(false)) => {
@@ -518,7 +545,10 @@ where
                 unsafe {
                     this.buffer.consume(available);
                 }
-                Poll::Ready(Err(Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer")))
+                Poll::Ready(Err(TransferError::from_io(
+                    Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"),
+                    TransferProgress::Exact(available),
+                )))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => Poll::Pending,
@@ -542,7 +572,7 @@ where
     ///
     /// Returns an error when the buffer is full and cannot reclaim space, or
     /// when the wrapped input returns an error.
-    pub async fn fill_more_async(&mut self) -> io::Result<bool> {
+    pub async fn fill_more_async(&mut self) -> TransferResult<bool> {
         poll_fn(|cx| Pin::new(&mut *self).poll_fill_more(cx)).await
     }
 
@@ -562,7 +592,7 @@ where
     ///
     /// Returns an error when `count` exceeds the buffer capacity or when the
     /// wrapped input returns an error.
-    pub async fn fill_until_async(&mut self, count: usize) -> io::Result<bool> {
+    pub async fn fill_until_async(&mut self, count: usize) -> TransferResult<bool> {
         poll_fn(|cx| Pin::new(&mut *self).poll_fill_until(cx, count)).await
     }
 
@@ -579,11 +609,11 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::UnexpectedEof`] after discarding incomplete
-    /// unread data when the wrapped input ends early,
+    /// Returns [`std::io::ErrorKind::UnexpectedEof`] after discarding
+    /// incomplete unread data when the wrapped input ends early,
     /// [`ErrorKind::InvalidInput`] when `count` exceeds the buffer capacity, or
     /// an error from the wrapped input.
-    pub async fn ensure_available_async(&mut self, count: usize) -> io::Result<()> {
+    pub async fn ensure_available_async(&mut self, count: usize) -> TransferResult<()> {
         poll_fn(|cx| Pin::new(&mut *self).poll_ensure_available(cx, count)).await
     }
 }
@@ -645,7 +675,7 @@ where
         output: &mut [Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -669,22 +699,27 @@ where
             // SAFETY: The pinned wrapper never moves `inner`.
             let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
             return match inner.poll_read(cx, destination) {
-                Poll::Ready(Ok(read)) => Poll::Ready(validate_read_count(read, count).map(|()| read)),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+                Poll::Ready(Ok(read)) => Poll::Ready(
+                    validate_read_count(read, count)
+                        .map(|()| read)
+                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0))),
+                ),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_transfer_error(error))),
                 Poll::Pending => Poll::Pending,
             };
         }
 
+        let requested = count.min(this.buffer.capacity());
         let result = {
             // SAFETY: The pinned wrapper never moves `inner`.
             let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
-            inner.poll_read(cx, this.buffer.data_mut())
+            inner.poll_read(cx, &mut this.buffer.spare_mut()[..requested])
         };
         match result {
             Poll::Ready(Ok(0)) => Poll::Ready(Ok(0)),
             Poll::Ready(Ok(fetched)) => {
-                if let Err(error) = validate_read_count(fetched, this.buffer.capacity()) {
-                    return Poll::Ready(Err(error));
+                if let Err(error) = validate_read_count(fetched, requested) {
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::AtLeast(0))));
                 }
                 // SAFETY: The local check validated `fetched` against the
                 // backing buffer.
@@ -699,7 +734,31 @@ where
                 }
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => count,
+                    _ => {
+                        return Poll::Ready(Err(TransferError::from_io(
+                            Error::new(ErrorKind::InvalidData, error),
+                            TransferProgress::AtLeast(0),
+                        )));
+                    }
+                };
+                // SAFETY: The error confirms an initialized prefix inside the
+                // bounded spare range offered above.
+                unsafe {
+                    this.buffer.advance(confirmed);
+                }
+                let read = confirmed;
+                if read != 0 {
+                    output[index..index + read].clone_from_slice(&this.buffer.readable()[..read]);
+                    // SAFETY: The confirmed prefix was just copied out.
+                    unsafe {
+                        this.buffer.consume(read);
+                    }
+                }
+                Poll::Ready(Err(normalize_async_transfer_error(error)))
+            }
             Poll::Pending => Poll::Pending,
         }
     }

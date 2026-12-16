@@ -8,11 +8,15 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncInput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous input that exposes at most a fixed number of items.
@@ -28,6 +32,7 @@ use crate::traits::validate_read_count;
 /// use std::task::Waker;
 ///
 /// use qubit_io::AsyncLimitInput;
+/// use qubit_io::TransferResult;
 /// use qubit_io::AsyncInput;
 ///
 /// struct SliceInput {
@@ -44,7 +49,7 @@ use crate::traits::validate_read_count;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let count = count.min(this.bytes.len() - this.position);
 ///         output[index..index + count]
@@ -77,6 +82,8 @@ pub struct AsyncLimitInput<I> {
     inner: I,
     /// Number of items still exposed.
     remaining: u64,
+    /// Cause that requires reconciliation before another limited read.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<I> AsyncLimitInput<I> {
@@ -95,6 +102,7 @@ impl<I> AsyncLimitInput<I> {
         Self {
             inner,
             remaining: limit,
+            recovery_error: None,
         }
     }
 
@@ -107,6 +115,32 @@ impl<I> AsyncLimitInput<I> {
     #[must_use]
     pub const fn remaining(&self) -> u64 {
         self.remaining
+    }
+
+    /// Returns the unresolved error that prevents reliable limit accounting.
+    #[inline(always)]
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&Arc<TransferError>> {
+        self.recovery_error.as_ref()
+    }
+
+    /// Reconciles the wrapped input externally and resumes with a new limit.
+    ///
+    /// # Parameters
+    ///
+    /// - `remaining`: Number of items available from the reconciled input
+    ///   position.
+    #[inline(always)]
+    pub fn recover_with_remaining(&mut self, remaining: u64) {
+        self.remaining = remaining;
+        self.recovery_error = None;
+    }
+
+    /// Consumes the wrapper while preserving any unresolved recovery cause.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_parts(self) -> (I, u64, Option<Arc<TransferError>>) {
+        (self.inner, self.remaining, self.recovery_error)
     }
 
     /// Returns a shared reference to the wrapped input.
@@ -197,9 +231,12 @@ where
         output: &mut [Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
+        if let Some(cause) = &this.recovery_error {
+            return Poll::Ready(Err(TransferError::recovery_required(Arc::clone(cause))));
+        }
         if this.remaining == 0 || count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -210,12 +247,39 @@ where
         match inner.poll_read(cx, destination) {
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
                 }
                 this.remaining -= read as u64;
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let error = normalize_async_transfer_error(error);
+                let progress = error.progress();
+                let uncertain = !matches!(progress, TransferProgress::Exact(0))
+                    || matches!(&error, TransferError::RecoveryRequired { .. });
+                let error = if uncertain && !matches!(progress, TransferProgress::Exact(0)) {
+                    TransferError::from_io(
+                        io::Error::new(io::ErrorKind::InvalidData, error),
+                        TransferProgress::Exact(0),
+                    )
+                } else {
+                    error
+                };
+                if uncertain {
+                    let cause = Arc::new(error);
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    if matches!(progress, TransferProgress::Exact(0)) {
+                        Poll::Ready(Err(TransferError::recovery_required(cause)))
+                    } else {
+                        Poll::Ready(Err(TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, cause),
+                            TransferProgress::Exact(0),
+                        )))
+                    }
+                } else {
+                    Poll::Ready(Err(error))
+                }
+            }
             Poll::Pending => Poll::Pending,
         }
     }

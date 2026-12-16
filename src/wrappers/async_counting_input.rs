@@ -13,7 +13,10 @@ use std::task::Poll;
 
 use crate::AsyncByteInput;
 use crate::AsyncInput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous input that counts successfully returned items.
@@ -29,6 +32,7 @@ use crate::traits::validate_read_count;
 /// use std::task::Waker;
 ///
 /// use qubit_io::AsyncCountingInput;
+/// use qubit_io::TransferResult;
 /// use qubit_io::AsyncInput;
 ///
 /// struct SliceInput {
@@ -45,7 +49,7 @@ use crate::traits::validate_read_count;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let count = count.min(this.bytes.len() - this.position);
 ///         output[index..index + count]
@@ -207,7 +211,7 @@ where
         output: &mut [Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -221,13 +225,23 @@ where
         match inner.poll_read(cx, destination) {
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
                 }
                 let read_u64 = u64::try_from(read).unwrap_or(u64::MAX);
                 this.items_read = this.items_read.saturating_add(read_u64);
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let error = normalize_async_transfer_error(error);
+                if matches!(error.progress(), TransferProgress::Exact(0)) {
+                    Poll::Ready(Err(error))
+                } else {
+                    Poll::Ready(Err(TransferError::from_io(
+                        io::Error::new(io::ErrorKind::InvalidData, error),
+                        TransferProgress::Exact(0),
+                    )))
+                }
+            }
             Poll::Pending => Poll::Pending,
         }
     }

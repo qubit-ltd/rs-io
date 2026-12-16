@@ -6,13 +6,14 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Result;
 use std::io::SeekFrom;
 
 use crate::BufferedOutput;
 use crate::Output;
+use crate::SeekError;
 use crate::Seekable;
 use crate::SeekableOutput;
+use crate::TransferResult as Result;
 
 /// Output value that is guaranteed to report itself as buffered.
 ///
@@ -242,7 +243,7 @@ where
     ///
     /// Returns an error reported by the selected output.
     #[inline]
-    fn seek_to(&mut self, position: SeekFrom) -> Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         match self {
             Self::AlreadyBuffered(output) => output.seek_to(position),
             Self::Buffered(output) => output.seek_to(position),

@@ -8,12 +8,16 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncClose;
 use crate::AsyncOutput;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
 /// Asynchronous output that accepts at most a fixed number of items.
@@ -29,6 +33,7 @@ use crate::traits::validate_write_count;
 /// use std::task::Waker;
 ///
 /// use qubit_io::AsyncLimitOutput;
+/// use qubit_io::TransferResult;
 /// use qubit_io::AsyncOutput;
 ///
 /// struct VecOutput {
@@ -44,12 +49,12 @@ use crate::traits::validate_write_count;
 ///         input: &[u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         self.get_mut().bytes.extend_from_slice(&input[index..index + count]);
 ///         Poll::Ready(Ok(count))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -73,6 +78,8 @@ pub struct AsyncLimitOutput<O> {
     inner: O,
     /// Number of items still accepted.
     remaining: u64,
+    /// Cause that requires reconciliation before another limited write.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<O> AsyncClose for AsyncLimitOutput<O>
@@ -95,13 +102,13 @@ where
     /// Returns an error reported by the wrapped output. Invalid asynchronous
     /// error kinds are normalized to [`io::ErrorKind::InvalidData`].
     #[inline(always)]
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
         unsafe { Pin::new_unchecked(&mut this.inner) }
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(normalize_async_transfer_error))
     }
 }
 
@@ -121,6 +128,7 @@ impl<O> AsyncLimitOutput<O> {
         Self {
             inner,
             remaining: limit,
+            recovery_error: None,
         }
     }
 
@@ -133,6 +141,32 @@ impl<O> AsyncLimitOutput<O> {
     #[must_use]
     pub const fn remaining(&self) -> u64 {
         self.remaining
+    }
+
+    /// Returns the unresolved error that prevents reliable limit accounting.
+    #[inline(always)]
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&Arc<TransferError>> {
+        self.recovery_error.as_ref()
+    }
+
+    /// Reconciles the wrapped output externally and resumes with a new limit.
+    ///
+    /// # Parameters
+    ///
+    /// - `remaining`: Number of items available at the reconciled output
+    ///   position.
+    #[inline(always)]
+    pub fn recover_with_remaining(&mut self, remaining: u64) {
+        self.remaining = remaining;
+        self.recovery_error = None;
+    }
+
+    /// Consumes the wrapper while preserving any unresolved recovery cause.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_parts(self) -> (O, u64, Option<Arc<TransferError>>) {
+        (self.inner, self.remaining, self.recovery_error)
     }
 
     /// Returns a shared reference to the wrapped output.
@@ -223,9 +257,12 @@ where
         input: &[Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
+        if let Some(cause) = &this.recovery_error {
+            return Poll::Ready(Err(TransferError::recovery_required(Arc::clone(cause))));
+        }
         if this.remaining == 0 || count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -236,12 +273,39 @@ where
         match inner.poll_write(cx, source) {
             Poll::Ready(Ok(written)) => {
                 if let Err(error) = validate_write_count(written, requested) {
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
                 }
                 this.remaining -= written as u64;
                 Poll::Ready(Ok(written))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let error = normalize_async_transfer_error(error);
+                let progress = error.progress();
+                let uncertain = !matches!(progress, TransferProgress::Exact(0))
+                    || matches!(&error, TransferError::RecoveryRequired { .. });
+                let error = if uncertain && !matches!(progress, TransferProgress::Exact(0)) {
+                    TransferError::from_io(
+                        io::Error::new(io::ErrorKind::InvalidData, error),
+                        TransferProgress::Exact(0),
+                    )
+                } else {
+                    error
+                };
+                if uncertain {
+                    let cause = Arc::new(error);
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    if matches!(progress, TransferProgress::Exact(0)) {
+                        Poll::Ready(Err(TransferError::recovery_required(cause)))
+                    } else {
+                        Poll::Ready(Err(TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, cause),
+                            TransferProgress::Exact(0),
+                        )))
+                    }
+                } else {
+                    Poll::Ready(Err(error))
+                }
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -262,12 +326,12 @@ where
     /// Returns an error reported by the wrapped output. Invalid asynchronous
     /// error kinds are normalized to [`io::ErrorKind::InvalidData`].
     #[inline(always)]
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
         unsafe { Pin::new_unchecked(&mut this.inner) }
             .poll_flush(cx)
-            .map(|result| result.map_err(normalize_async_error))
+            .map(|result| result.map_err(normalize_async_transfer_error))
     }
 }

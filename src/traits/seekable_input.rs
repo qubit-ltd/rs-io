@@ -41,7 +41,7 @@ use super::Seekable;
 /// assert_eq!(1, input.read(&mut byte)?);
 /// assert_eq!([1], byte);
 /// assert_eq!(0, input.seek_to(SeekFrom::Start(0))?);
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait SeekableInput: Input + Seekable<Unit = <Self as Input>::Item> {
     // empty

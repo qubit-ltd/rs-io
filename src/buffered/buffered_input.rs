@@ -9,13 +9,16 @@
 use std::collections::TryReserveError;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 use std::io::SeekFrom;
 
 use crate::Buffer;
 use crate::Input;
+use crate::SeekError;
 use crate::Seekable;
 use crate::SeekableInput;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult as Result;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
 use crate::buffered::EnsuredBufferedInput;
 use crate::util::SliceRange;
@@ -679,7 +682,7 @@ where
     /// and an explicit successful absolute seek is required before continuing
     /// only when unread prefetched items were discarded. A consumed prefix is
     /// discarded on failure without invalidating the logical position.
-    pub fn seek_to(&mut self, position: SeekFrom) -> Result<u64>
+    pub fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError>
     where
         I: SeekableInput,
     {
@@ -693,7 +696,7 @@ where
                     }
                     Err(error) => Err(error),
                 },
-                SeekFrom::Current(_) => Err(self.position_invalid_error()),
+                SeekFrom::Current(_) => Err(SeekError::primary(self.position_invalid_error(), None, None)),
             };
         }
         match position {
@@ -726,9 +729,13 @@ where
                     let Some(logical_position) = physical_position.checked_sub(target_unread as u64) else {
                         self.discard_buffer();
                         self.position_invalid = true;
-                        return Err(Error::new(
-                            ErrorKind::InvalidData,
-                            "buffered unread items exceed wrapped input position",
+                        return Err(SeekError::primary(
+                            Error::new(
+                                ErrorKind::InvalidData,
+                                "buffered unread items exceed wrapped input position",
+                            ),
+                            Some(physical_position),
+                            None,
                         ));
                     };
                     if target_cursor > previous_cursor {
@@ -742,7 +749,9 @@ where
                     }
                     return Ok(logical_position);
                 }
-                let adjusted = self.adjusted_current_offset(offset)?;
+                let adjusted = self
+                    .adjusted_current_offset(offset)
+                    .map_err(|error| SeekError::primary(error, None, None))?;
                 let position = match Seekable::seek_to(&mut self.inner, SeekFrom::Current(adjusted)) {
                     Ok(position) => position,
                     Err(error) => {
@@ -792,11 +801,12 @@ where
     /// if unread prefetched items were discarded. Recover an invalid position
     /// with a successful [`SeekFrom::Start`] or [`SeekFrom::End`] seek.
     #[inline]
-    pub fn stream_position(&mut self) -> Result<u64>
+    pub fn stream_position(&mut self) -> std::result::Result<u64, SeekError>
     where
         I: SeekableInput,
     {
-        self.ensure_position_valid()?;
+        self.ensure_position_valid()
+            .map_err(|error| SeekError::primary(Error::new(error.kind(), error), None, None))?;
         let position = match Seekable::seek_to(&mut self.inner, SeekFrom::Current(0)) {
             Ok(position) => position,
             Err(error) => {
@@ -811,7 +821,7 @@ where
                 "buffered unread items exceed wrapped input position",
             );
             self.invalidate_position_if_window_retained();
-            error
+            SeekError::primary(error, Some(position), None)
         })
     }
 
@@ -819,7 +829,10 @@ where
     /// unknown.
     fn ensure_position_valid(&self) -> Result<()> {
         if self.position_invalid {
-            Err(self.position_invalid_error())
+            Err(TransferError::from_io(
+                self.position_invalid_error(),
+                TransferProgress::Exact(0),
+            ))
         } else {
             Ok(())
         }
@@ -858,7 +871,7 @@ where
     /// the unread buffered item count. This local validation performs no I/O
     /// and does not affect a retained buffer window.
     #[inline]
-    fn adjusted_current_offset(&self, offset: i64) -> Result<i64> {
+    fn adjusted_current_offset(&self, offset: i64) -> std::io::Result<i64> {
         let unread = i64::try_from(self.unread_len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "buffered unread item count exceeds i64"))?;
         offset.checked_sub(unread).ok_or_else(|| {
@@ -1036,7 +1049,7 @@ where
     /// the wrapped position precedes the unread window. Other seek errors are
     /// propagated from the wrapped input.
     #[inline(always)]
-    fn seek_to(&mut self, position: SeekFrom) -> Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         BufferedInput::seek_to(self, position)
     }
 }

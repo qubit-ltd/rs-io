@@ -14,6 +14,9 @@ use tokio::io::AsyncRead;
 use tokio::io::ReadBuf;
 
 use crate::AsyncInput;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
 use crate::traits::normalize_async_error;
 use crate::util::UncheckedSlice;
 
@@ -155,14 +158,17 @@ where
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
         // SAFETY: The caller guarantees that the destination range is valid.
         let target = unsafe { UncheckedSlice::subslice_mut(output, index, count) };
         let mut buffer = ReadBuf::new(target);
-        AsyncRead::poll_read(self.get_pin_mut(), cx, &mut buffer)
-            .map(|result| result.map_err(normalize_async_error).map(|()| buffer.filled().len()))
+        AsyncRead::poll_read(self.get_pin_mut(), cx, &mut buffer).map(|result| {
+            result
+                .map(|()| buffer.filled().len())
+                .map_err(|error| TransferError::from_io(normalize_async_error(error), TransferProgress::Exact(0)))
+        })
     }
 }

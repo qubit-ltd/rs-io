@@ -6,15 +6,14 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::FlushFuture;
+use crate::TransferResult;
 use crate::WriteFullyFuture;
 use crate::WriteFuture;
-use crate::traits::normalize_async_error;
 use crate::traits::validate_write_count;
 
 /// Minimal runtime-independent asynchronous output interface over items.
@@ -29,7 +28,7 @@ use crate::traits::validate_write_count;
 /// behavior through the public API:
 ///
 /// ```
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -51,13 +50,13 @@ use crate::traits::validate_write_count;
 ///         input: &[Self::Item],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         this.items.extend_from_slice(&input[index..index + count]);
 ///         Poll::Ready(Ok(count))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
@@ -123,7 +122,7 @@ pub trait AsyncOutput {
         input: &[Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>>;
+    ) -> Poll<TransferResult<usize>>;
 
     /// Polls one write from the full source slice.
     ///
@@ -145,15 +144,19 @@ pub trait AsyncOutput {
     /// returns `InvalidData` if the implementation reports more items than
     /// requested.
     #[inline]
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, input: &[Self::Item]) -> Poll<Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, input: &[Self::Item]) -> Poll<TransferResult<usize>> {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let requested = input.len();
         // SAFETY: The full input slice is a valid source range.
         match unsafe { self.poll_write_unchecked(cx, input, 0, requested) } {
-            Poll::Ready(Ok(written)) => Poll::Ready(validate_write_count(written, requested).map(|()| written)),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Ok(written)) => Poll::Ready(
+                validate_write_count(written, requested)
+                    .map(|()| written)
+                    .map_err(|error| crate::TransferError::from_io(error, crate::TransferProgress::AtLeast(0))),
+            ),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(crate::async_io::normalize_async_poll_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -176,7 +179,7 @@ pub trait AsyncOutput {
     /// # Errors
     ///
     /// Returns the flush error reported by the implementation.
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>>;
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>>;
 
     /// Creates a future that performs one asynchronous write operation.
     ///

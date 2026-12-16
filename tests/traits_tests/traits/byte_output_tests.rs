@@ -6,8 +6,6 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Write;
-
 use qubit_io::ByteOutput;
 use qubit_io::CountingOutput;
 use qubit_io::Output;
@@ -52,18 +50,20 @@ fn test_unsized_output_automatically_implements_byte_output() {
     let mut bytes = Vec::new();
     let output: &mut dyn Output<Item = u8> = &mut bytes;
     write_byte(output);
-    let output: &mut dyn Write = &mut bytes;
+    let output: &mut dyn ByteOutput = &mut bytes;
     write_byte(output);
     assert_eq!(bytes, b"xx");
 }
 
 #[test]
-fn test_byte_output_trait_object_converts_to_std_write() {
+fn test_byte_output_trait_object_supports_qubit_write_through_output_ref() {
     let mut bytes = Vec::new();
     let mut output: Box<dyn ByteOutput + '_> = Box::new(CountingOutput::new(&mut bytes));
-    let mut writer = OutputRef::new(output.as_mut()).into_std_write();
-    Write::write_all(&mut writer, b"bytes").expect("standard adapter should write all bytes");
-    Write::flush(&mut writer).expect("standard adapter should flush");
+    let mut writer = OutputRef::new(output.as_mut());
+    writer
+        .write_fully(b"bytes")
+        .expect("Qubit output ref should accept the complete buffer");
+    writer.flush().expect("Qubit output ref should flush");
     drop(output);
     assert_eq!(bytes, b"bytes");
 }

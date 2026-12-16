@@ -19,6 +19,7 @@ use qubit_io::DEFAULT_BUFFER_CAPACITY;
 use qubit_io::Input;
 use qubit_io::Output;
 use qubit_io::Streams;
+use qubit_io::TransferResult;
 use qubit_io::std_io::ext::ReadExt;
 
 struct InterruptedOnceReader {
@@ -194,7 +195,7 @@ struct EofThenInput {
 impl Input for EofThenInput {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
@@ -205,7 +206,10 @@ impl Input for EofThenInput {
                 Ok(1)
             }
             2 => Ok(0),
-            _ if self.error_after_eof => Err(Error::other("read after EOF")),
+            _ if self.error_after_eof => Err(qubit_io::TransferError::from_io(
+                Error::other("read after EOF"),
+                qubit_io::TransferProgress::Exact(0),
+            )),
             _ => {
                 output[index] = b'b';
                 Ok(1)
@@ -229,7 +233,7 @@ impl StringItemInput {
 impl Input for StringItemInput {
     type Item = String;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [String], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [String], index: usize, count: usize) -> TransferResult<usize> {
         let read = count.min(self.values.len());
         for destination in &mut output[index..index + read] {
             *destination = self
@@ -252,7 +256,7 @@ impl ChunkInput {
 impl Input for ChunkInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
         let Some(chunk) = self.chunks.pop_front() else {
             return Ok(0);
         };
@@ -279,7 +283,7 @@ struct EventInput {
 impl Input for EventInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
         if count == 0 {
             return Ok(0);
         }
@@ -289,7 +293,10 @@ impl Input for EventInput {
             self.step += 1;
             Ok(1)
         } else if self.fail_tail {
-            Err(Error::other("tail read failed"))
+            Err(qubit_io::TransferError::from_io(
+                Error::other("tail read failed"),
+                qubit_io::TransferProgress::Exact(0),
+            ))
         } else {
             Ok(0)
         }
@@ -304,13 +311,13 @@ struct EventOutput {
 impl Output for EventOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
         self.events.borrow_mut().push("write");
         self.values.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -320,11 +327,11 @@ struct OverreportingSafeReadItemInput;
 impl Input for OverreportingSafeReadItemInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> TransferResult<usize> {
         panic!("the safe read override must be used")
     }
 
-    fn read(&mut self, output: &mut [u16]) -> std::io::Result<usize> {
+    fn read(&mut self, output: &mut [u16]) -> TransferResult<usize> {
         Ok(output.len() + 1)
     }
 }
@@ -341,10 +348,13 @@ impl InterruptedItemInput {
 impl Input for InterruptedItemInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
         if !self.interrupted {
             self.interrupted = true;
-            return Err(Error::new(ErrorKind::Interrupted, "interrupted"));
+            return Err(qubit_io::TransferError::from_io(
+                Error::new(ErrorKind::Interrupted, "interrupted"),
+                qubit_io::TransferProgress::Exact(0),
+            ));
         }
         // SAFETY: The caller supplied the same valid destination range.
         unsafe { self.inner.read_unchecked(output, index, count) }
@@ -356,7 +366,7 @@ struct OverreportingItemInput;
 impl Input for OverreportingItemInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, count: usize) -> TransferResult<usize> {
         Ok(count + 1)
     }
 }
@@ -366,11 +376,11 @@ struct OverreportingFullyItemInput;
 impl Input for OverreportingFullyItemInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> std::io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> TransferResult<usize> {
         Ok(0)
     }
 
-    fn read_fully(&mut self, output: &mut [u16]) -> std::io::Result<usize> {
+    fn read_fully(&mut self, output: &mut [u16]) -> TransferResult<usize> {
         Ok(output.len() + 1)
     }
 
@@ -379,7 +389,7 @@ impl Input for OverreportingFullyItemInput {
         _output: &mut [u16],
         _index: usize,
         count: usize,
-    ) -> std::io::Result<usize> {
+    ) -> TransferResult<usize> {
         Ok(count + 1)
     }
 }
@@ -389,8 +399,11 @@ struct FailingItemInput;
 impl Input for FailingItemInput {
     type Item = u16;
 
-    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> std::io::Result<usize> {
-        Err(Error::other("read failed"))
+    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> TransferResult<usize> {
+        Err(qubit_io::TransferError::from_io(
+            Error::other("read failed"),
+            qubit_io::TransferProgress::Exact(0),
+        ))
     }
 }
 
@@ -407,12 +420,12 @@ struct StringItemOutput {
 impl Output for StringItemOutput {
     type Item = String;
 
-    unsafe fn write_unchecked(&mut self, input: &[String], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[String], index: usize, count: usize) -> TransferResult<usize> {
         self.values.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -420,12 +433,12 @@ impl Output for StringItemOutput {
 impl Output for CollectOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
         self.values.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -438,15 +451,18 @@ struct FailOnWriteItemOutput {
 impl Output for FailOnWriteItemOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
         if self.fail {
-            return Err(Error::other("write failed"));
+            return Err(qubit_io::TransferError::from_io(
+                Error::other("write failed"),
+                qubit_io::TransferProgress::Exact(0),
+            ));
         }
         self.values.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -459,16 +475,19 @@ struct PartialThenFailItemOutput {
 impl Output for PartialThenFailItemOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
         if self.values.len() >= self.fail_after {
-            return Err(Error::other("write failed after prefix"));
+            return Err(qubit_io::TransferError::from_io(
+                Error::other("write failed after prefix"),
+                qubit_io::TransferProgress::Exact(0),
+            ));
         }
         let writable = (self.fail_after - self.values.len()).min(count);
         self.values.extend_from_slice(&input[index..index + writable]);
         Ok(writable)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -944,7 +963,8 @@ fn test_copy_input_to_output_keeps_forwarded_prefix_on_later_read_error() {
     };
     let error = Streams::copy_input_to_output(&mut input, &mut output).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Other);
-    assert_eq!(error.to_string(), "tail read failed");
+    assert_eq!(qubit_io::TransferProgress::Exact(2), error.progress());
+    assert_eq!("tail read failed", error.raw_io_error().unwrap().to_string());
     assert_eq!(output.values, [1, 2]);
 }
 
@@ -962,7 +982,8 @@ fn test_copy_input_to_output_at_most_keeps_forwarded_prefix_on_later_read_error(
     };
     let error = Streams::copy_input_to_output_at_most(&mut input, &mut output, 3).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Other);
-    assert_eq!(error.to_string(), "tail read failed");
+    assert_eq!(qubit_io::TransferProgress::Exact(2), error.progress());
+    assert_eq!("tail read failed", error.raw_io_error().unwrap().to_string());
     assert_eq!(output.values, [1, 2]);
 }
 
@@ -989,7 +1010,8 @@ fn test_copy_input_to_output_returns_read_error() {
         Streams::copy_input_to_output(&mut input, &mut output).expect_err("item read errors should be returned");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("read failed", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("read failed", error.raw_io_error().unwrap().to_string());
     assert!(output.values.is_empty());
 }
 
@@ -1005,7 +1027,8 @@ fn test_copy_input_to_output_returns_write_error() {
         Streams::copy_input_to_output(&mut input, &mut output).expect_err("item write errors should be returned");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("write failed", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("write failed", error.raw_io_error().unwrap().to_string());
     assert!(output.values.is_empty());
 }
 
@@ -1078,7 +1101,8 @@ fn test_copy_input_to_output_at_most_returns_read_error() {
         .expect_err("bounded item copy should propagate read errors");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("read failed", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("read failed", error.raw_io_error().unwrap().to_string());
     assert!(output.values.is_empty());
 }
 
@@ -1094,7 +1118,8 @@ fn test_copy_input_to_output_at_most_returns_write_error() {
         .expect_err("bounded item copy should propagate write errors");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("write failed", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("write failed", error.raw_io_error().unwrap().to_string());
 }
 
 #[test]
@@ -1178,7 +1203,11 @@ fn test_copy_input_to_output_end_limited_rejects_oversized_input() {
         .expect_err("oversized item input should be rejected");
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!("input exceeds maximum length of 3 items", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!(
+        "input exceeds maximum length of 3 items",
+        error.raw_io_error().unwrap().to_string()
+    );
     assert!(output.values.is_empty());
 }
 
@@ -1203,7 +1232,8 @@ fn test_copy_input_to_output_end_limited_returns_read_error() {
         .expect_err("end-limited item copy should propagate read errors");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("read failed", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("read failed", error.raw_io_error().unwrap().to_string());
     assert!(output.values.is_empty());
 }
 
@@ -1219,7 +1249,8 @@ fn test_copy_input_to_output_end_limited_returns_write_error() {
         .expect_err("flush of collected items should propagate errors");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("write failed", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("write failed", error.raw_io_error().unwrap().to_string());
     assert!(output.values.is_empty());
 }
 
@@ -1248,7 +1279,8 @@ fn test_copy_input_to_output_end_limited_write_error_may_leave_partial_output() 
         .expect_err("write errors after EOF should be returned");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("write failed after prefix", error.to_string());
+    assert_eq!(qubit_io::TransferProgress::Exact(1), error.progress());
+    assert_eq!("write failed after prefix", error.raw_io_error().unwrap().to_string());
     assert_eq!(&[1], output.values.as_slice());
 }
 

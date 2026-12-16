@@ -20,7 +20,13 @@ use qubit_io::BufferedOutput;
 use qubit_io::BufferedOutputRecovery;
 use qubit_io::EnsuredBufferedOutput;
 use qubit_io::Output;
+use qubit_io::SeekError;
 use qubit_io::Seekable;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
+
+use super::support_tests::error_chain_contains;
 
 #[test]
 fn test_buffered_output_try_with_capacity_reports_allocation_failure() {
@@ -43,17 +49,22 @@ impl U16SeekOutput {
 impl Output for U16SeekOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
         let end = index
             .checked_add(count)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "write range overflow"))?;
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "write range overflow"))
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if end > input.len() {
-            return Err(Error::new(ErrorKind::InvalidInput, "write range exceeds source buffer"));
+            return Err(TransferError::from_io(
+                Error::new(ErrorKind::InvalidInput, "write range exceeds source buffer"),
+                TransferProgress::Exact(0),
+            ));
         }
         let limit = self
             .position
             .checked_add(count)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "position overflow"))?;
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "position overflow"))
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if limit > self.values.len() {
             self.values.resize(limit, 0);
         }
@@ -62,7 +73,7 @@ impl Output for U16SeekOutput {
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -70,32 +81,59 @@ impl Output for U16SeekOutput {
 impl Seekable for U16SeekOutput {
     type Unit = u16;
 
-    fn seek_to(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         let current = i64::try_from(self.position).expect("position always fits into i64 on current platforms");
         let target = match position {
-            SeekFrom::Start(offset) => {
-                i64::try_from(offset).map_err(|_| Error::new(ErrorKind::InvalidInput, "seek start offset overflow"))?
-            }
-            SeekFrom::Current(offset) => current
-                .checked_add(offset)
-                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "seek position overflows i64"))?,
+            SeekFrom::Start(offset) => i64::try_from(offset).map_err(|_| {
+                SeekError::primary(
+                    Error::new(ErrorKind::InvalidInput, "seek start offset overflow"),
+                    None,
+                    None,
+                )
+            })?,
+            SeekFrom::Current(offset) => current.checked_add(offset).ok_or_else(|| {
+                SeekError::primary(
+                    Error::new(ErrorKind::InvalidInput, "seek position overflows i64"),
+                    None,
+                    None,
+                )
+            })?,
             SeekFrom::End(offset) => {
-                let end = i64::try_from(self.values.len())
-                    .map_err(|_| Error::new(ErrorKind::InvalidInput, "seek position overflow during end-based seek"))?;
-                end.checked_add(offset)
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "seek position underflow or overflow"))?
+                let end = i64::try_from(self.values.len()).map_err(|_| {
+                    SeekError::primary(
+                        Error::new(ErrorKind::InvalidInput, "seek position overflow during end-based seek"),
+                        None,
+                        None,
+                    )
+                })?;
+                end.checked_add(offset).ok_or_else(|| {
+                    SeekError::primary(
+                        Error::new(ErrorKind::InvalidInput, "seek position underflow or overflow"),
+                        None,
+                        None,
+                    )
+                })?
             }
         };
 
         if target < 0 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "seek position cannot be negative for item stream",
+            return Err(SeekError::primary(
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "seek position cannot be negative for item stream",
+                ),
+                None,
+                None,
             ));
         }
 
-        let target =
-            usize::try_from(target).map_err(|_| Error::new(ErrorKind::InvalidInput, "seek position overflow"))?;
+        let target = usize::try_from(target).map_err(|_| {
+            SeekError::primary(
+                Error::new(ErrorKind::InvalidInput, "seek position overflow"),
+                None,
+                None,
+            )
+        })?;
         if target > self.values.len() {
             self.values.resize(target, 0);
         }
@@ -113,12 +151,12 @@ struct U16Output {
 impl Output for U16Output {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
         self.values.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.flushed = true;
         Ok(())
     }
@@ -129,11 +167,11 @@ struct OverreportingOutput;
 impl Output for OverreportingOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, _input: &[u16], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _input: &[u16], _index: usize, count: usize) -> TransferResult<usize> {
         Ok(count + 1)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -147,12 +185,12 @@ struct StringOutput {
 impl Output for StringOutput {
     type Item = String;
 
-    unsafe fn write_unchecked(&mut self, input: &[String], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[String], index: usize, count: usize) -> TransferResult<usize> {
         self.values.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         self.flushed = true;
         Ok(())
     }
@@ -473,7 +511,13 @@ fn test_buffered_output_rejects_overreported_item_count() {
     };
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!("writer reported 5 items for a 4-item buffer", error.to_string());
+    assert_eq!(
+        "writer reported 5 items for a 4-item buffer",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -759,7 +803,13 @@ fn test_write_fully_delegated_large_write_returns_writer_error() {
         .expect_err("delegated writer error should be returned");
 
     assert_eq!(ErrorKind::BrokenPipe, error.kind());
-    assert_eq!("write failed", error.to_string());
+    assert_eq!(
+        "write failed",
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
+    );
 }
 
 #[test]
@@ -917,7 +967,14 @@ fn test_flush_returns_inner_flush_error() {
     let error = output.flush().expect_err("inner flush error should be returned");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("flush failed", error.to_string());
+    assert!(matches!(
+        &error,
+        TransferError::Flush {
+            progress: TransferProgress::Exact(0),
+            ..
+        }
+    ));
+    assert!(error_chain_contains(&error, "flush failed"));
 }
 
 #[test]
@@ -1209,7 +1266,14 @@ fn test_inner_flush_error_keeps_output_owned_by_caller() {
         .expect_err("inner flush error should leave output owned by caller");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("flush failed", error.to_string());
+    assert!(matches!(
+        &error,
+        TransferError::Flush {
+            progress: TransferProgress::Exact(3),
+            ..
+        }
+    ));
+    assert!(error_chain_contains(&error, "flush failed"));
     let (writer, pending) = output.into_parts();
 
     assert!(matches!(pending, BufferedOutputRecovery::Pending(buffer) if buffer.is_empty()));
@@ -1357,12 +1421,12 @@ struct OverflowPositionOutput {
 impl Output for OverflowPositionOutput {
     type Item = u16;
 
-    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
         self.values.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -1370,14 +1434,18 @@ impl Output for OverflowPositionOutput {
 impl Seekable for OverflowPositionOutput {
     type Unit = u16;
 
-    fn seek_to(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         match position {
             SeekFrom::Current(0) => Ok(self.position),
             SeekFrom::Start(offset) => {
                 self.position = offset;
                 Ok(offset)
             }
-            _ => Err(Error::new(ErrorKind::Unsupported, "unsupported seek")),
+            _ => Err(SeekError::primary(
+                Error::new(ErrorKind::Unsupported, "unsupported seek"),
+                None,
+                None,
+            )),
         }
     }
 }
@@ -1406,7 +1474,10 @@ fn test_stream_position_rejects_pending_item_overflow() {
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(
         "buffered pending items overflow wrapped output position",
-        error.to_string()
+        error
+            .raw_io_error()
+            .expect("structured error retains its I/O cause")
+            .to_string()
     );
 }
 

@@ -6,7 +6,6 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io::Result;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -14,7 +13,7 @@ use std::task::Poll;
 use crate::ReadExactFuture;
 use crate::ReadFullyFuture;
 use crate::ReadFuture;
-use crate::traits::normalize_async_error;
+use crate::TransferResult;
 use crate::traits::validate_read_count;
 
 /// Minimal runtime-independent asynchronous input interface over items.
@@ -29,7 +28,7 @@ use crate::traits::validate_read_count;
 /// behavior through the public API:
 ///
 /// ```
-/// use std::io::Result;
+/// use qubit_io::TransferResult;
 /// use std::pin::Pin;
 /// use std::task::Context;
 /// use std::task::Poll;
@@ -51,7 +50,7 @@ use crate::traits::validate_read_count;
 ///         output: &mut [Self::Item],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let available = this.items.len() - this.position;
 ///         let read = available.min(count);
@@ -128,7 +127,7 @@ pub trait AsyncInput {
         output: &mut [Self::Item],
         index: usize,
         count: usize,
-    ) -> Poll<Result<usize>>;
+    ) -> Poll<TransferResult<usize>>;
 
     /// Polls a read into the full destination slice.
     ///
@@ -150,15 +149,19 @@ pub trait AsyncInput {
     /// returns `InvalidData` if the implementation reports more items than
     /// requested.
     #[inline]
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut [Self::Item]) -> Poll<Result<usize>> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut [Self::Item]) -> Poll<TransferResult<usize>> {
         if output.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let requested = output.len();
         // SAFETY: The full output slice is a valid destination range.
         match unsafe { self.poll_read_unchecked(cx, output, 0, requested) } {
-            Poll::Ready(Ok(read)) => Poll::Ready(validate_read_count(read, requested).map(|()| read)),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Ok(read)) => Poll::Ready(
+                validate_read_count(read, requested)
+                    .map(|()| read)
+                    .map_err(|error| crate::TransferError::from_io(error, crate::TransferProgress::AtLeast(0))),
+            ),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(crate::async_io::normalize_async_poll_error(error))),
             Poll::Pending => Poll::Pending,
         }
     }

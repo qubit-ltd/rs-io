@@ -13,6 +13,8 @@ mod box_async_input;
 mod box_async_output;
 mod box_input;
 mod box_output;
+mod exact_read_progress;
+mod exact_write_progress;
 #[cfg(feature = "futures-io")]
 mod futures_async_read;
 #[cfg(feature = "futures-io")]
@@ -38,6 +40,8 @@ pub use box_async_input::BoxAsyncInput;
 pub use box_async_output::BoxAsyncOutput;
 pub use box_input::BoxInput;
 pub use box_output::BoxOutput;
+pub use exact_read_progress::ExactReadProgress;
+pub use exact_write_progress::ExactWriteProgress;
 #[cfg(feature = "futures-io")]
 pub use futures_async_read::FuturesAsyncRead;
 #[cfg(feature = "futures-io")]

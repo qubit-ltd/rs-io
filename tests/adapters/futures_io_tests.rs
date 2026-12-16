@@ -28,6 +28,7 @@ use qubit_io::FuturesAsyncRead;
 use qubit_io::FuturesAsyncWrite;
 use qubit_io::FuturesInput;
 use qubit_io::FuturesOutput;
+use qubit_io::TransferResult;
 
 struct FuturesReader {
     data: Vec<u8>,
@@ -96,7 +97,7 @@ impl AsyncInput for QubitInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         let remaining = &self.data[self.position..];
         let read = remaining.len().min(count);
         output[index..index + read].copy_from_slice(&remaining[..read]);
@@ -112,7 +113,7 @@ struct QubitOutput {
 }
 
 impl AsyncClose for QubitOutput {
-    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.closed = true;
         Poll::Ready(Ok(()))
     }
@@ -127,12 +128,12 @@ impl AsyncOutput for QubitOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         self.data.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -210,7 +211,7 @@ impl AsyncInput for WakeableQubitReader {
         out: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if self.gate.lock().expect("wake gate mutex").poll(cx).is_pending() {
             return Poll::Pending;
         }
@@ -321,7 +322,7 @@ impl AsyncOutput for WakeableQubitWriter {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if self.write_gate.lock().expect("write gate mutex").poll(cx).is_pending() {
             return Poll::Pending;
         }
@@ -329,7 +330,7 @@ impl AsyncOutput for WakeableQubitWriter {
         self.data.extend_from_slice(&input[index..index + n]);
         Poll::Ready(Ok(n))
     }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.flush_gate
             .lock()
             .expect("flush gate mutex")
@@ -339,7 +340,7 @@ impl AsyncOutput for WakeableQubitWriter {
 }
 
 impl AsyncClose for WakeableQubitWriter {
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.close_gate.lock().expect("close gate mutex").poll(cx).is_pending() {
             return Poll::Pending;
         }
@@ -456,7 +457,7 @@ impl AsyncInput for PinnedFuturesInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: only ordinary fields are accessed; the !Unpin inner remains
         // in its pinned box.
         let this = unsafe { self.get_unchecked_mut() };
@@ -515,7 +516,7 @@ impl AsyncOutput for PinnedFuturesOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: only an ordinary Vec field is changed; the pinned value is
         // not moved.
         let this = unsafe { self.get_unchecked_mut() };
@@ -523,7 +524,7 @@ impl AsyncOutput for PinnedFuturesOutput {
         this.data.extend_from_slice(&input[index..index + count]);
         Poll::Ready(Ok(count))
     }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: only an ordinary field is read; the pinned value is not
         // moved.
         unsafe { self.get_unchecked_mut() }.check();
@@ -532,7 +533,7 @@ impl AsyncOutput for PinnedFuturesOutput {
 }
 
 impl AsyncClose for PinnedFuturesOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: only an ordinary field is read; the pinned value is not
         // moved.
         unsafe { self.get_unchecked_mut() }.check();

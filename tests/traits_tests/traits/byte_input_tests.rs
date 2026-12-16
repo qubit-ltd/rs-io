@@ -7,7 +7,6 @@
 // =============================================================================
 
 use std::io::Cursor;
-use std::io::Read;
 
 use qubit_io::ByteInput;
 use qubit_io::CountingInput;
@@ -57,15 +56,17 @@ fn test_unsized_input_automatically_implements_byte_input() {
     let mut cursor = Cursor::new(b"xy");
     let input: &mut dyn Input<Item = u8> = &mut cursor;
     assert_eq!(read_byte(input), b'x');
-    let input: &mut dyn Read = &mut cursor;
+    let input: &mut dyn ByteInput = &mut cursor;
     assert_eq!(read_byte(input), b'y');
 }
 
 #[test]
-fn test_byte_input_trait_object_converts_to_std_read() {
+fn test_byte_input_trait_object_supports_qubit_exact_read_through_input_ref() {
     let mut input: Box<dyn ByteInput> = Box::new(CountingInput::new(Cursor::new(b"bytes")));
-    let mut reader = InputRef::new(input.as_mut()).into_std_read();
-    let mut bytes = Vec::new();
-    Read::read_to_end(&mut reader, &mut bytes).expect("standard adapter should read to EOF");
-    assert_eq!(bytes, b"bytes");
+    let mut reader = InputRef::new(input.as_mut());
+    let mut bytes = [0; 5];
+    reader
+        .read_exactly(&mut bytes)
+        .expect("Qubit input ref should read the complete buffer");
+    assert_eq!(&bytes, b"bytes");
 }

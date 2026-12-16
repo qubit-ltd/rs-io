@@ -6,12 +6,12 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
 use std::io::Cursor;
 
 use qubit_io::BufferedInput;
 use qubit_io::EnsuredBufferedInput;
 use qubit_io::Input;
+use qubit_io::TransferResult;
 
 struct VectoredInput(usize);
 
@@ -22,11 +22,11 @@ impl Input for VectoredInput {
         true
     }
 
-    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> TransferResult<usize> {
         panic!("scalar read called")
     }
 
-    fn read_vectored(&mut self, buffers: &mut [&mut [u8]]) -> io::Result<usize> {
+    fn read_vectored(&mut self, buffers: &mut [&mut [u8]]) -> TransferResult<usize> {
         self.0 += 1;
         if let Some(buffer) = buffers.iter_mut().find(|buffer| !buffer.is_empty()) {
             buffer[0] = b'x';

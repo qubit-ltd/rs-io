@@ -8,24 +8,22 @@
 
 use std::cell::Cell;
 use std::io;
-use std::io::Read;
-use std::io::Seek;
 use std::io::SeekFrom;
 use std::rc::Rc;
 
 use qubit_io::BoxInput;
 use qubit_io::Input;
 use qubit_io::InputRef;
+use qubit_io::Seekable;
 use qubit_io::SeekableByteInput;
-use qubit_io::StdRead;
 
 struct VectorCharInput;
 impl Input for VectorCharInput {
     type Item = char;
-    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar read called")
     }
-    fn read_vectored(&mut self, buffers: &mut [&mut [char]]) -> io::Result<usize> {
+    fn read_vectored(&mut self, buffers: &mut [&mut [char]]) -> qubit_io::TransferResult<usize> {
         let mut chars = ['甲', '乙', '丙', '丁'].into_iter();
         let mut total = 0;
         for buffer in buffers {
@@ -59,13 +57,16 @@ struct EmptyErrorInput(Rc<Cell<usize>>);
 impl Input for EmptyErrorInput {
     type Item = char;
 
-    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(&mut self, _: &mut [char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar read called")
     }
 
-    fn read_vectored(&mut self, _: &mut [&mut [char]]) -> io::Result<usize> {
+    fn read_vectored(&mut self, _: &mut [&mut [char]]) -> qubit_io::TransferResult<usize> {
         self.0.set(self.0.get() + 1);
-        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        Err(qubit_io::TransferError::from_io(
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            qubit_io::TransferProgress::Exact(0),
+        ))
     }
 }
 
@@ -96,7 +97,12 @@ impl Input for CharInput {
         true
     }
 
-    unsafe fn read_unchecked(&mut self, output: &mut [char], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [char],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         let remaining = self.items.len() - self.position;
         let read = remaining.min(count);
         output[index..index + read].copy_from_slice(&self.items[self.position..self.position + read]);
@@ -145,12 +151,11 @@ fn test_box_input_forwards_trait_object_input() {
 }
 
 #[test]
-fn test_box_input_seekable_trait_object_and_std_read_seek() {
+fn test_box_input_seekable_trait_object_and_qubit_seek() {
     let inner: Box<dyn SeekableByteInput> = Box::new(std::io::Cursor::new(b"abcdef".to_vec()));
-    let input = BoxInput::new(inner);
-    let mut reader = StdRead::new(input);
-    assert_eq!(2, reader.seek(SeekFrom::Start(2)).unwrap());
+    let mut input = BoxInput::new(inner);
+    assert_eq!(2, input.seek_to(SeekFrom::Start(2)).unwrap());
     let mut byte = [0];
-    assert_eq!(1, Read::read(&mut reader, &mut byte).unwrap());
+    assert_eq!(1, input.read(&mut byte).unwrap());
     assert_eq!(b'c', byte[0]);
 }

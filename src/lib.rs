@@ -58,8 +58,12 @@ mod adapters;
 mod async_io;
 pub mod buffered;
 mod capacity_const;
+mod seek_error;
+mod seek_error_stage;
 pub mod std_io;
 mod traits;
+mod transfer_error;
+mod transfer_progress;
 mod util;
 mod wrappers;
 
@@ -67,6 +71,8 @@ pub use adapters::BoxAsyncInput;
 pub use adapters::BoxAsyncOutput;
 pub use adapters::BoxInput;
 pub use adapters::BoxOutput;
+pub use adapters::ExactReadProgress;
+pub use adapters::ExactWriteProgress;
 #[cfg(feature = "futures-io")]
 pub use adapters::FuturesAsyncRead;
 #[cfg(feature = "futures-io")]
@@ -107,6 +113,8 @@ pub use buffered::EnsuredBufferedOutput;
 pub use capacity_const::DEFAULT_BUFFER_CAPACITY;
 pub use capacity_const::DEFAULT_COMPARE_BUFFER_SIZE;
 pub use capacity_const::DEFAULT_COPY_BUFFER_SIZE;
+pub use seek_error::SeekError;
+pub use seek_error_stage::SeekErrorStage;
 pub use traits::AsyncByteInput;
 pub use traits::AsyncByteOutput;
 pub use traits::AsyncCharInput;
@@ -129,6 +137,9 @@ pub use traits::SeekableCharInput;
 pub use traits::SeekableCharOutput;
 pub use traits::SeekableInput;
 pub use traits::SeekableOutput;
+pub use transfer_error::TransferError;
+pub use transfer_error::TransferResult;
+pub use transfer_progress::TransferProgress;
 pub use util::Streams;
 #[cfg(coverage)]
 #[doc(hidden)]

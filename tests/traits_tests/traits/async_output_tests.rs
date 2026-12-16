@@ -60,7 +60,7 @@ impl AsyncOutput for ScriptedAsyncOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         // SAFETY: This implementation does not move the pinned value.
         let this = unsafe { self.get_unchecked_mut() };
         this.poll_count += 1;
@@ -70,7 +70,10 @@ impl AsyncOutput for ScriptedAsyncOutput {
                 this.values.extend_from_slice(&input[index..index + written]);
                 Poll::Ready(Ok(written))
             }
-            WriteStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "write failed"))),
+            WriteStep::Error(kind) => Poll::Ready(Err(super::support_tests::transfer_error(Error::new(
+                kind,
+                "write failed",
+            )))),
             WriteStep::Pending => {
                 this.registered_waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -79,7 +82,7 @@ impl AsyncOutput for ScriptedAsyncOutput {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         // SAFETY: This implementation does not move the pinned value.
         let this = unsafe { self.get_unchecked_mut() };
         if this.flush_pending {
@@ -102,11 +105,11 @@ impl AsyncOutput for OverreportingAsyncOutput {
         _input: &[u8],
         _index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         Poll::Ready(Ok(count + 1))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -124,7 +127,7 @@ impl AsyncOutput for OneItemAsyncOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -132,7 +135,7 @@ impl AsyncOutput for OneItemAsyncOutput {
         Poll::Ready(Ok(1))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -160,6 +163,7 @@ fn test_async_output_poll_write_rejects_overreported_count() {
         .expect_ready("overreported write should be ready")
         .expect_err("overreported write should fail");
     assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(qubit_io::TransferProgress::AtLeast(0), error.progress());
 }
 
 #[test]
@@ -184,6 +188,7 @@ fn test_async_output_poll_write_rejects_forbidden_error_kinds() {
             .expect_err("forbidden write error should fail");
 
         assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
         assert!(output.values.is_empty());
     }
 }
@@ -245,6 +250,7 @@ fn test_write_fully_async_reports_write_zero() {
         .expect_err("zero write should fail");
 
     assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
 }
 
 #[test]
@@ -258,6 +264,8 @@ fn test_write_fully_async_returns_non_interrupted_error() {
         .expect_err("write_fully should return the output error");
 
     assert_eq!(ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("write failed", error.raw_io_error().unwrap().to_string());
 }
 
 #[test]
@@ -273,12 +281,12 @@ fn test_write_fully_async_default_method_writes_all_items() {
             input: &[u8],
             index: usize,
             count: usize,
-        ) -> Poll<std::io::Result<usize>> {
+        ) -> Poll<qubit_io::TransferResult<usize>> {
             self.0.extend_from_slice(&input[index..index + count]);
             Poll::Ready(Ok(count))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -348,12 +356,12 @@ fn test_async_output_default_methods_support_write_and_flush() {
             input: &[u8],
             index: usize,
             count: usize,
-        ) -> Poll<std::io::Result<usize>> {
+        ) -> Poll<qubit_io::TransferResult<usize>> {
             self.values.extend_from_slice(&input[index..index + count]);
             Poll::Ready(Ok(count))
         }
 
-        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
             if self.pending_flush {
                 self.pending_flush = false;
                 Poll::Pending

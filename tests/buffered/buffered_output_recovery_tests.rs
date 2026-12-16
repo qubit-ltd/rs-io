@@ -20,7 +20,11 @@ use qubit_io::BoxOutput;
 use qubit_io::BufferedOutput;
 use qubit_io::BufferedOutputRecovery;
 use qubit_io::Output;
+use qubit_io::SeekError;
 use qubit_io::Seekable;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 #[derive(Clone, Default)]
 struct PanicState {
@@ -36,7 +40,7 @@ struct PanicOnceSink(Arc<Mutex<PanicState>>);
 impl Output for PanicOnceSink {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
         let should_panic = {
             let mut state = self.0.lock().expect("panic sink mutex should be available");
             state.calls += 1;
@@ -57,7 +61,7 @@ impl Output for PanicOnceSink {
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         let mut state = self.0.lock().expect("panic sink mutex should be available");
         state.calls += 1;
         let should_panic = state.panic_next_flush;
@@ -115,20 +119,191 @@ struct ErrorAfterPrefixSink {
 impl Output for ErrorAfterPrefixSink {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
         self.calls += 1;
         if self.calls == 1 {
             let written = count.min(1);
             self.bytes.extend_from_slice(&input[index..index + written]);
             Ok(written)
         } else {
-            Err(Error::other("scripted write error"))
+            Err(TransferError::from_io(
+                Error::other("scripted write error"),
+                TransferProgress::AtLeast(0),
+            ))
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
+}
+
+struct ExactFailureOnceSink {
+    calls: usize,
+    bytes: Vec<u8>,
+}
+
+impl Output for ExactFailureOnceSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            let accepted = count.min(2);
+            self.bytes.extend_from_slice(&input[index..index + accepted]);
+            return Err(TransferError::from_io(
+                Error::other("scripted exact-prefix write failure"),
+                TransferProgress::Exact(accepted),
+            ));
+        }
+        self.bytes.extend_from_slice(&input[index..index + count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_exact_failed_progress_removes_prefix_and_retries_only_suffix() {
+    let sink = ExactFailureOnceSink {
+        calls: 0,
+        bytes: Vec::new(),
+    };
+    let mut output = BufferedOutput::with_capacity(sink, 8);
+    output.write_fully(b"abc").expect("input should buffer");
+
+    let error = output.flush().expect_err("first drain should fail after two items");
+
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    let (sink, recovery) = output.into_parts();
+    assert_eq!(b"ab", sink.bytes.as_slice());
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.readable() == b"c"));
+}
+
+#[test]
+fn test_exact_failed_progress_from_direct_large_write_is_returned_to_caller() {
+    let sink = ExactFailureOnceSink {
+        calls: 0,
+        bytes: Vec::new(),
+    };
+    let mut output = BufferedOutput::with_capacity(sink, 2);
+
+    let error = output
+        .write(b"abcd")
+        .expect_err("direct write should fail after two items");
+
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    let (sink, recovery) = output.into_parts();
+    assert_eq!(b"ab", sink.bytes.as_slice());
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.is_empty()));
+}
+
+struct AtLeastFailureOnceSink {
+    state: Arc<Mutex<PanicState>>,
+}
+
+impl Output for AtLeastFailureOnceSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        let mut state = self.state.lock().expect("sink state should be available");
+        state.calls += 1;
+        let accepted = count.min(2);
+        state.bytes.extend_from_slice(&input[index..index + accepted]);
+        Err(TransferError::from_io(
+            Error::other("scripted lower-bound write failure"),
+            TransferProgress::AtLeast(accepted),
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_at_least_failed_progress_is_indeterminate_and_drop_does_not_replay() {
+    let state = Arc::new(Mutex::new(PanicState::default()));
+    let sink = AtLeastFailureOnceSink {
+        state: Arc::clone(&state),
+    };
+    let mut output = BufferedOutput::with_capacity(sink, 8);
+    output.write_fully(b"abcde").expect("input should buffer");
+
+    let error = output.flush().expect_err("scripted write should fail");
+
+    assert_eq!(TransferProgress::AtLeast(2), error.progress());
+    let rejected = output
+        .write(b"z")
+        .expect_err("uncertain output must reject more writes");
+    assert_eq!(TransferProgress::Exact(0), rejected.progress());
+    assert!(matches!(
+        &rejected,
+        TransferError::RecoveryRequired { cause, .. }
+            if cause.progress() == TransferProgress::AtLeast(2)
+    ));
+    let calls_after_error = state.lock().expect("sink state should be available").calls;
+    drop(output);
+    assert_eq!(
+        calls_after_error,
+        state.lock().expect("sink state should be available").calls,
+        "dropping recovered output must not replay the uncertain suffix"
+    );
+    assert_eq!(
+        b"ab",
+        state.lock().expect("sink state should be available").bytes.as_slice()
+    );
+}
+
+#[derive(Default)]
+struct ExactPartialErrorSink {
+    calls: usize,
+    bytes: Vec<u8>,
+}
+
+impl Output for ExactPartialErrorSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            self.bytes.push(input[index]);
+            return Err(TransferError::from_io(
+                Error::other("scripted drain failure after one item"),
+                TransferProgress::Exact(1),
+            ));
+        }
+        self.bytes.extend_from_slice(&input[index..index + count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_new_write_reports_old_buffer_drain_progress_separately() {
+    let sink = ExactPartialErrorSink::default();
+    let mut output = BufferedOutput::with_capacity(sink, 2);
+    assert_eq!(1, output.write(b"a").expect("first item should buffer"));
+    assert_eq!(1, output.write(b"b").expect("second item should buffer"));
+
+    let error = output.write(b"c").expect_err("draining old data should fail");
+
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    match &error {
+        TransferError::Drain { cause, progress } => {
+            assert_eq!(TransferProgress::Exact(0), *progress);
+            assert_eq!(TransferProgress::Exact(1), cause.progress());
+        }
+        _ => panic!("new write should report a structured old-buffer drain failure"),
+    }
+    let (sink, recovery) = output.into_parts();
+    assert_eq!(b"a", sink.bytes.as_slice());
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.readable() == b"b"));
 }
 
 #[test]
@@ -155,20 +330,19 @@ struct KnownZeroBrokenPipeSink {
 impl Output for KnownZeroBrokenPipeSink {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
         self.calls += 1;
         if self.calls == 2 {
-            return Err(Error::new(ErrorKind::BrokenPipe, "scripted zero-progress failure"));
+            return Err(TransferError::from_io(
+                Error::new(ErrorKind::BrokenPipe, "scripted zero-progress failure"),
+                TransferProgress::Exact(0),
+            ));
         }
         self.bytes.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn write_error_progress(&self, error: &Error, _requested: usize) -> Option<usize> {
-        (error.kind() == ErrorKind::BrokenPipe).then_some(0)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -194,7 +368,7 @@ struct ObservableErrorSink(Arc<Mutex<(usize, Vec<u8>)>>);
 impl Output for ObservableErrorSink {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
         let mut state = self.0.lock().expect("observable sink mutex should be available");
         state.0 += 1;
         match state.0 {
@@ -204,7 +378,10 @@ impl Output for ObservableErrorSink {
             }
             2 => {
                 state.1.push(input[index]);
-                Err(Error::other("scripted side-effecting write error"))
+                Err(TransferError::from_io(
+                    Error::other("scripted side-effecting write error"),
+                    TransferProgress::AtLeast(0),
+                ))
             }
             _ => {
                 state.1.extend_from_slice(&input[index..index + count]);
@@ -213,7 +390,7 @@ impl Output for ObservableErrorSink {
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -392,11 +569,11 @@ struct PanicSeekSink(AtomicBool);
 impl Output for PanicSeekSink {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, count: usize) -> TransferResult<usize> {
         Ok(count)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -404,7 +581,7 @@ impl Output for PanicSeekSink {
 impl Seekable for PanicSeekSink {
     type Unit = u8;
 
-    fn seek_to(&mut self, _position: std::io::SeekFrom) -> std::io::Result<u64> {
+    fn seek_to(&mut self, _position: std::io::SeekFrom) -> std::result::Result<u64, SeekError> {
         if self.0.seq_cst().swap(false) {
             panic!("scripted seek panic");
         }
@@ -475,11 +652,11 @@ struct PanicDropSink;
 impl Output for PanicDropSink {
     type Item = DropItem;
 
-    unsafe fn write_unchecked(&mut self, _input: &[DropItem], _index: usize, _count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _input: &[DropItem], _index: usize, _count: usize) -> TransferResult<usize> {
         panic!("scripted non-Copy write panic");
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }
@@ -492,16 +669,19 @@ struct ErrorDropSink {
 impl Output for ErrorDropSink {
     type Item = DropItem;
 
-    unsafe fn write_unchecked(&mut self, _input: &[DropItem], _index: usize, count: usize) -> std::io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _input: &[DropItem], _index: usize, count: usize) -> TransferResult<usize> {
         self.calls += 1;
         if self.calls == 1 {
             Ok(count.min(1))
         } else {
-            Err(Error::other("scripted non-Copy write error"))
+            Err(TransferError::from_io(
+                Error::other("scripted non-Copy write error"),
+                TransferProgress::AtLeast(0),
+            ))
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> TransferResult<()> {
         Ok(())
     }
 }

@@ -24,30 +24,33 @@ use crate::SeekableOutput;
 /// policy:
 ///
 /// ```
-/// use std::io;
 /// use std::io::SeekFrom;
-/// use qubit_io::{Output, Seekable, SeekableCharOutput};
+/// use qubit_io::{Output, SeekError, Seekable, SeekableCharOutput, TransferResult};
 /// struct CharCursor { items: Vec<char>, position: usize }
 /// impl Output for CharCursor {
 ///     type Item = char;
-///     unsafe fn write_unchecked(&mut self, input: &[char], index: usize, count: usize) -> io::Result<usize> {
+///     unsafe fn write_unchecked(&mut self, input: &[char], index: usize, count: usize) -> TransferResult<usize> {
 ///         let n = count.min(self.items.len() - self.position);
 ///         self.items[self.position..self.position + n].copy_from_slice(&input[index..index + n]);
 ///         self.position += n;
 ///         Ok(n)
 ///     }
-///     fn flush(&mut self) -> io::Result<()> { Ok(()) }
+///     fn flush(&mut self) -> TransferResult<()> { Ok(()) }
 /// }
 /// impl Seekable for CharCursor {
 ///     type Unit = char;
-///     fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+///     fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
 ///         let target = match position {
 ///             SeekFrom::Start(offset) => i128::from(offset),
 ///             SeekFrom::Current(offset) => self.position as i128 + i128::from(offset),
 ///             SeekFrom::End(offset) => self.items.len() as i128 + i128::from(offset),
 ///         };
 ///         if target < 0 || target > self.items.len() as i128 {
-///             return Err(io::Error::new(io::ErrorKind::InvalidInput, "outside the example output"));
+///             return Err(SeekError::primary(
+///                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the example output"),
+///                 None,
+///                 None,
+///             ));
 ///         }
 ///         self.position = target as usize;
 ///         Ok(self.position as u64)
@@ -60,7 +63,7 @@ use crate::SeekableOutput;
 /// assert_eq!(stream.seek_to(SeekFrom::Start(0))?, 0);
 /// assert_eq!(cursor.items, ['你', '好']);
 /// assert_eq!(cursor.position, 0);
-/// # Ok::<(), io::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 /// Streams with a different item type do not satisfy this bound:
 ///

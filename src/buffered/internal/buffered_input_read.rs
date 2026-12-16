@@ -9,10 +9,12 @@
 
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Result;
 
 use crate::Buffer;
 use crate::Input;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult as Result;
 use crate::traits::validate_read_count;
 use crate::util::SliceRange;
 
@@ -43,11 +45,46 @@ use crate::util::SliceRange;
 /// # Panics
 ///
 /// Panics in debug builds if `buffer` has no spare capacity.
+///
+/// # Type Parameters
+///
+/// - `T`: Item stored in the input buffer.
+///
+/// # Parameters
+///
+/// - `inner`: Input source whose items are appended to the buffer.
+/// - `buffer`: Buffer receiving successfully read items.
+///
+/// # Returns
+///
+/// `true` when items were appended, or `false` when the source reached EOF.
 pub(super) fn read_more_impl<T>(inner: &mut dyn Input<Item = T>, buffer: &mut Buffer<T>) -> Result<bool>
 where
     T: Clone + Default,
 {
-    let count = buffer.spare_capacity();
+    read_more_limited_impl(inner, buffer, buffer.spare_capacity())
+}
+
+/// Appends at most `count` initialized items from a type-erased input.
+///
+/// # Type Parameters
+///
+/// - `T`: Item stored in the input buffer.
+///
+/// # Parameters
+///
+/// - `inner`: Input source whose items are appended to the buffer.
+/// - `buffer`: Buffer receiving successfully read items.
+/// - `count`: Maximum number of spare items to fill.
+///
+/// # Returns
+///
+/// `true` when items were appended, or `false` when the source reached EOF.
+fn read_more_limited_impl<T>(inner: &mut dyn Input<Item = T>, buffer: &mut Buffer<T>, count: usize) -> Result<bool>
+where
+    T: Clone + Default,
+{
+    debug_assert!(count <= buffer.spare_capacity());
     debug_assert!(count > 0, "buffer has no tail capacity");
     loop {
         let limit = buffer.limit();
@@ -56,15 +93,35 @@ where
         match unsafe { inner.read_unchecked(buffer.data_mut(), limit, count) } {
             Ok(0) => return Ok(false),
             Ok(read) => {
-                validate_read_count(read, count)?;
+                if let Err(error) = validate_read_count(read, count) {
+                    return Err(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+                }
                 // SAFETY: The validated count fits the spare buffer range.
                 unsafe {
                     buffer.advance(read);
                 }
                 return Ok(true);
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) if error.is_retryable_interrupted() => continue,
+            Err(error) => {
+                let confirmed = match error.progress() {
+                    TransferProgress::Exact(confirmed) | TransferProgress::AtLeast(confirmed) if confirmed <= count => {
+                        confirmed
+                    }
+                    _ => {
+                        return Err(TransferError::from_io(
+                            Error::new(ErrorKind::InvalidData, error),
+                            TransferProgress::AtLeast(0),
+                        ));
+                    }
+                };
+                // SAFETY: TransferError reports a confirmed prefix within the
+                // initialized spare range, which is exposed before returning.
+                unsafe {
+                    buffer.advance(confirmed);
+                }
+                return Err(error);
+            }
         }
     }
 }
@@ -100,9 +157,12 @@ where
     } else if buffer.spare_capacity() == 0 {
         buffer.compact();
         if buffer.spare_capacity() == 0 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "buffered input is full; consume buffered items before refilling",
+            return Err(TransferError::from_io(
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "buffered input is full; consume buffered items before refilling",
+                ),
+                TransferProgress::Exact(0),
             ));
         }
     }
@@ -140,9 +200,12 @@ where
     T: Clone + Default,
 {
     if count > buffer.capacity() {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "requested available items exceed buffered input capacity",
+        return Err(TransferError::from_io(
+            Error::new(
+                ErrorKind::InvalidInput,
+                "requested available items exceed buffered input capacity",
+            ),
+            TransferProgress::Exact(0),
         ));
     }
     while buffer.available() < count {
@@ -200,7 +263,10 @@ where
     unsafe {
         buffer.consume(available);
     }
-    Err(Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"))
+    Err(TransferError::from_io(
+        Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"),
+        TransferProgress::Exact(available),
+    ))
 }
 
 /// Reads an indexed range through a type-erased input and retained buffer.
@@ -256,11 +322,25 @@ where
         if count >= buffer.capacity() {
             // SAFETY: Forwarded from the caller.
             let read = unsafe { inner.read_unchecked(output, output_index, count) }?;
-            validate_read_count(read, count)?;
+            if let Err(error) = validate_read_count(read, count) {
+                return Err(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            }
             return Ok(read);
         }
-        if !read_more_impl(inner, buffer)? {
-            return Ok(0);
+        match read_more_limited_impl(inner, buffer, count) {
+            Ok(false) => return Ok(0),
+            Ok(true) => {}
+            Err(error) => {
+                let copied = count.min(buffer.available());
+                if copied != 0 {
+                    // SAFETY: The confirmed initialized prefix fits the
+                    // caller's requested output range.
+                    unsafe {
+                        buffer.copy_to(output, output_index, copied);
+                    }
+                }
+                return Err(error);
+            }
         }
     }
     let read_count = count.min(buffer.available());
@@ -345,10 +425,12 @@ unsafe fn read_direct_fully<T>(
         // SAFETY: Forwarded from the caller.
         match unsafe { inner.read_fully_unchecked(output, output_index, count) } {
             Ok(read) => {
-                validate_read_count(read, count)?;
+                if let Err(error) = validate_read_count(read, count) {
+                    return Err(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+                }
                 return Ok(read);
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.is_retryable_interrupted() => continue,
             Err(error) => return Err(error),
         }
     }
@@ -397,7 +479,7 @@ where
         match unsafe { read_unchecked_impl(inner, buffer, output, output_index + total, remaining) } {
             Ok(0) => break,
             Ok(read) => total += read,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.with_accumulated_progress(total, remaining)),
         }
     }
     Ok(total)
@@ -463,11 +545,13 @@ where
     if remaining >= buffer.capacity() {
         buffer.clear();
         // SAFETY: The remaining suffix is inside the caller's output range.
-        let read = unsafe { read_direct_fully(inner, output, output_index + total, remaining) }?;
+        let read = unsafe { read_direct_fully(inner, output, output_index + total, remaining) }
+            .map_err(|error| error.with_accumulated_progress(total, remaining))?;
         return Ok(total + read);
     }
 
     // SAFETY: The remaining suffix is inside the caller's output range.
-    let read = unsafe { read_buffered_remainder(inner, buffer, output, output_index + total, remaining) }?;
+    let read = unsafe { read_buffered_remainder(inner, buffer, output, output_index + total, remaining) }
+        .map_err(|error| error.with_accumulated_progress(total, remaining))?;
     Ok(total + read)
 }

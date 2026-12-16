@@ -14,6 +14,9 @@ use std::task::Waker;
 
 use qubit_io::AsyncInput;
 use qubit_io::BoxAsyncInput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 /// Non-`Unpin` byte input used to exercise pinned trait-object forwarding.
 struct PinnedByteInput {
@@ -35,7 +38,7 @@ impl AsyncInput for PinnedByteInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: The pinned field is not moved while accessing the other
         // fields.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
@@ -121,7 +124,7 @@ struct SafeOverrideInput;
 impl AsyncInput for SafeOverrideInput {
     type Item = u8;
 
-    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, output: &mut [u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         output[0] = 42;
         Poll::Ready(Ok(1))
     }
@@ -132,7 +135,7 @@ impl AsyncInput for SafeOverrideInput {
         _: &mut [u8],
         _: usize,
         _: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("boxed input must preserve the safe poll_read override")
     }
 }
@@ -159,8 +162,11 @@ struct ErrorInput(std::io::ErrorKind);
 impl AsyncInput for ErrorInput {
     type Item = u8;
 
-    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut [u8]) -> Poll<std::io::Result<usize>> {
-        Poll::Ready(Err(std::io::Error::new(self.0, "scripted read error")))
+    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut [u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            std::io::Error::new(self.0, "scripted read error"),
+            TransferProgress::Exact(0),
+        )))
     }
 
     unsafe fn poll_read_unchecked(
@@ -169,7 +175,7 @@ impl AsyncInput for ErrorInput {
         _: &mut [u8],
         _: usize,
         _: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("safe override must be forwarded")
     }
 }
@@ -180,7 +186,9 @@ fn test_box_async_input_normalizes_errors_and_validates_safe_counts() {
         let mut input = BoxAsyncInput::new(Box::new(ErrorInput(kind)));
         let mut cx = context();
         let result = AsyncInput::poll_read(Pin::new(&mut input), &mut cx, &mut [0]);
-        assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+        assert!(
+            matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::Exact(0))
+        );
     }
 
     let mut input = BoxAsyncInput::new(Box::new(SafeOverrideInput));
@@ -200,8 +208,11 @@ impl AsyncInput for UncheckedErrorInput {
         _: &mut [u8],
         _: usize,
         _: usize,
-    ) -> Poll<std::io::Result<usize>> {
-        Poll::Ready(Err(std::io::Error::new(self.0, "unchecked read error")))
+    ) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            std::io::Error::new(self.0, "unchecked read error"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
@@ -212,7 +223,9 @@ fn test_box_async_input_unchecked_normalizes_and_validates_counts() {
         let mut input = BoxAsyncInput::new(Box::new(UncheckedErrorInput(kind)));
         // SAFETY: The one-item range is valid.
         let result = unsafe { AsyncInput::poll_read_unchecked(Pin::new(&mut input), &mut cx, &mut [0], 0, 1) };
-        assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+        assert!(
+            matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::Exact(0))
+        );
     }
 }
 
@@ -221,7 +234,7 @@ struct OverreportSafeInput;
 impl AsyncInput for OverreportSafeInput {
     type Item = u8;
 
-    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, output: &mut [u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(output.len() + 1))
     }
 
@@ -231,7 +244,7 @@ impl AsyncInput for OverreportSafeInput {
         _: &mut [u8],
         _: usize,
         _: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("safe override must be forwarded")
     }
 }
@@ -241,5 +254,7 @@ fn test_box_async_input_rejects_safe_overreported_count() {
     let mut input = BoxAsyncInput::new(Box::new(OverreportSafeInput));
     let mut cx = context();
     let result = AsyncInput::poll_read(Pin::new(&mut input), &mut cx, &mut [0]);
-    assert!(matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+    assert!(
+        matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::AtLeast(0))
+    );
 }

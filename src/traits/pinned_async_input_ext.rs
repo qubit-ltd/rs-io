@@ -24,7 +24,6 @@ use crate::ReadFuture;
 /// ```
 /// use qubit_io::{AsyncInput, PinnedAsyncInputExt};
 /// use std::future::Future;
-/// use std::io;
 /// use std::pin::Pin;
 /// use std::sync::Arc;
 /// use std::task::{Context, Poll, Wake, Waker};
@@ -43,7 +42,7 @@ use crate::ReadFuture;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<qubit_io::TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let available = this.bytes.len().saturating_sub(this.position);
 ///         let read = count.min(available);
@@ -70,7 +69,7 @@ use crate::ReadFuture;
 ///     let mut pinned = input.as_mut();
 ///     pinned.read_exactly_async(&mut bytes).await?;
 ///     assert_eq!(&bytes, b"abc");
-///     io::Result::Ok(())
+///     Ok::<(), qubit_io::TransferError>(())
 /// };
 /// let mut operation = std::pin::pin!(operation);
 /// match operation.as_mut().poll(&mut cx) {

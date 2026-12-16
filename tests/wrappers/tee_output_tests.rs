@@ -20,22 +20,46 @@ use qubit_io::BufferedOutput;
 use qubit_io::CountingOutput;
 use qubit_io::LimitOutput;
 use qubit_io::Output;
+use qubit_io::SeekErrorStage;
 use qubit_io::Seekable;
 use qubit_io::TeeOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
 
 use super::support_tests::ErrorBranch;
 use super::support_tests::SafeOverreportOutput;
 use super::support_tests::ScriptedOutput;
 use super::support_tests::SeekFailOnceOutput;
-use super::support_tests::assert_original_os_error;
+
+fn assert_original_os_error(error: &TransferError) {
+    fn find_os_error(error: &(dyn Error + 'static)) -> Option<i32> {
+        if let Some(error) = error.downcast_ref::<io::Error>()
+            && let Some(code) = error.raw_os_error()
+        {
+            return Some(code);
+        }
+        Error::source(error).and_then(find_os_error)
+    }
+    assert_eq!(Some(2), find_os_error(error));
+}
 
 #[test]
 fn test_tee_output_repeated_error_retains_original_source() {
     let mut output = TeeOutput::new(Cursor::new(Vec::new()), ErrorBranch::os_error());
-    assert_eq!(3, output.write(b"abc").unwrap());
-    assert_original_os_error(&output.write(b"d").unwrap_err());
-    assert_original_os_error(&output.flush().unwrap_err());
-    assert_original_os_error(&output.seek_to(SeekFrom::Start(0)).unwrap_err());
+    let first_error = output.write(b"abc").unwrap_err();
+    assert_eq!(TransferProgress::Exact(3), first_error.progress());
+    assert_original_os_error(&first_error);
+    let rejected_write = output.write(b"d").unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), rejected_write.progress());
+    assert!(rejected_write.recovery_cause().unwrap().branch_error().is_some());
+    assert_original_os_error(&rejected_write);
+    let rejected_flush = output.flush().unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), rejected_flush.progress());
+    assert_original_os_error(&rejected_flush);
+    let seek_error = output.seek_to(SeekFrom::Current(0)).unwrap_err();
+    assert_eq!(SeekErrorStage::Drain, seek_error.stage());
+    let transfer_error = seek_error.transfer_error().expect("seek must retain transfer error");
+    assert_original_os_error(transfer_error);
     assert_eq!(b"abc", output.inner().get_ref().as_slice());
     assert_eq!(3, output.inner().position());
     assert_eq!(1, output.branch().write_calls);
@@ -45,8 +69,7 @@ fn test_tee_output_repeated_error_retains_original_source() {
 #[test]
 fn test_tee_output_shared_into_parts_retains_original_source() {
     let mut output = TeeOutput::new(Cursor::new(Vec::new()), ErrorBranch::os_error());
-    output.write(b"a").unwrap();
-    let report = output.write(b"b").unwrap_err();
+    let report = output.write(b"a").unwrap_err();
     let (_, _, error) = output.into_parts();
     let error = error.unwrap();
     assert_original_os_error(&report);
@@ -56,9 +79,9 @@ fn test_tee_output_shared_into_parts_retains_original_source() {
 #[test]
 fn test_tee_output_unique_into_parts_returns_original_error() {
     let mut output = TeeOutput::new(Cursor::new(Vec::new()), ErrorBranch::os_error());
-    output.write(b"a").unwrap();
+    output.write(b"a").unwrap_err();
     let (_, _, error) = output.into_parts();
-    assert_eq!(Some(2), error.unwrap().raw_os_error());
+    assert_original_os_error(&error.unwrap());
 }
 
 #[test]
@@ -79,12 +102,71 @@ fn test_tee_output_custom_payload_survives_shared_report() {
         position: 0,
     };
     let mut output = TeeOutput::new(Cursor::new(Vec::new()), branch);
-    output.write(b"a").unwrap();
-    let report = output.write(b"b").unwrap_err();
-    let original = Error::source(&report)
-        .and_then(|error| error.downcast_ref::<io::Error>())
-        .unwrap();
-    assert!(original.get_ref().unwrap().is::<TestCause>());
+    let report = output.write(b"a").unwrap_err();
+    fn contains_test_cause(error: &(dyn Error + 'static)) -> bool {
+        if error.is::<TestCause>() {
+            return true;
+        }
+        if let Some(io_error) = error.downcast_ref::<io::Error>()
+            && io_error.get_ref().is_some_and(|cause| contains_test_cause(cause))
+        {
+            return true;
+        }
+        Error::source(error).is_some_and(contains_test_cause)
+    }
+    assert!(contains_test_cause(&report));
+}
+
+#[test]
+fn test_tee_output_returns_both_route_errors_and_progress_immediately() {
+    let primary = PrefixThenErrorOutput::new(2, "primary rejected suffix");
+    let branch = PrefixThenErrorOutput::new(1, "branch rejected suffix");
+    let mut output = TeeOutput::new(primary, branch);
+
+    let error = output.write(b"ABC").expect_err("both route errors are immediate");
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    assert_eq!(Some(TransferProgress::Exact(1)), error.mirrored_progress());
+    assert_eq!(Some(ErrorKind::Other), error.primary_error().map(TransferError::kind));
+    assert_eq!(Some(ErrorKind::Other), error.branch_error().map(TransferError::kind));
+    assert_eq!(b"AB", output.inner().items.as_slice());
+    assert_eq!(b"A", output.branch().items.as_slice());
+    let rejected = output.write(b"D").expect_err("the unresolved mirror state is latched");
+    assert_eq!(TransferProgress::Exact(0), rejected.progress());
+    assert!(rejected.recovery_cause().unwrap().primary_error().is_some());
+    assert!(rejected.recovery_cause().unwrap().branch_error().is_some());
+}
+
+struct PrefixThenErrorOutput {
+    items: Vec<u8>,
+    accepted: usize,
+    message: &'static str,
+}
+
+impl PrefixThenErrorOutput {
+    fn new(accepted: usize, message: &'static str) -> Self {
+        Self {
+            items: Vec::new(),
+            accepted,
+            message,
+        }
+    }
+}
+
+impl Output for PrefixThenErrorOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
+        let accepted = self.accepted.min(count);
+        self.items.extend_from_slice(&input[index..index + accepted]);
+        Err(TransferError::from_io(
+            io::Error::other(self.message),
+            TransferProgress::Exact(accepted),
+        ))
+    }
+
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -158,12 +240,12 @@ fn test_tee_output_reports_branch_error_after_primary_progress() {
         ScriptedOutput::accepting(),
         ScriptedOutput::<u16>::failing_write("branch failed"),
     );
+    let first_error = output.write(&[1_u16, 2]).unwrap_err();
+    assert_eq!(TransferProgress::Exact(2), first_error.progress());
     assert_eq!(
-        2,
-        output.write(&[1_u16, 2]).expect("primary progress should be returned")
+        Some(ErrorKind::Other),
+        first_error.branch_error().map(|error| error.kind())
     );
-
-    assert_eq!(ErrorKind::Other, output.branch_error().unwrap().kind());
     assert_eq!(vec![1, 2], output.inner().items);
     output.inner_mut().write_error = Some("empty write touched primary");
     let primary_position = output.inner().position;
@@ -172,17 +254,19 @@ fn test_tee_output_reports_branch_error_after_primary_progress() {
     assert_eq!(primary_position, output.inner().position);
     assert_eq!(branch_position, output.branch().position);
     assert_eq!(
-        ErrorKind::Other,
+        SeekErrorStage::Drain,
         output
-            .seek_to(SeekFrom::Start(42))
+            .seek_to(SeekFrom::Current(42))
             .expect_err("seek after branch failure should be rejected")
-            .kind()
+            .stage()
     );
     assert_eq!(primary_position, output.inner().position);
     assert_eq!(branch_position, output.branch().position);
-    assert_eq!(ErrorKind::Other, output.write(&[3]).unwrap_err().kind());
+    let rejected_write = output.write(&[3]).unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), rejected_write.progress());
+    assert!(rejected_write.recovery_cause().is_some());
     assert_eq!(vec![1, 2], output.inner().items);
-    assert_eq!(ErrorKind::Other, output.flush().unwrap_err().kind());
+    assert_eq!(TransferProgress::Exact(0), output.flush().unwrap_err().progress());
     assert_eq!(0, output.inner().flush_calls);
     let (_, _, error) = output.into_parts();
     assert!(error.is_some());
@@ -192,43 +276,58 @@ fn test_tee_output_reports_branch_error_after_primary_progress() {
 fn test_tee_output_composes_with_counting_and_buffering() {
     let tee = TeeOutput::new(Vec::<u8>::new(), LimitOutput::new(Vec::<u8>::new(), 2));
     let mut counted = CountingOutput::new(tee);
-    assert_eq!(3, counted.write(b"abc").expect("primary write should succeed"));
+    let error = counted
+        .write(b"abc")
+        .expect_err("tee reports mirror failures immediately");
     assert_eq!(3, counted.items_written());
     assert_eq!(
         Some(ErrorKind::WriteZero),
-        counted.inner().branch_error().map(|error| error.kind())
+        error.branch_error().map(TransferError::kind)
     );
 
     let tee = TeeOutput::new(Vec::<u8>::new(), LimitOutput::new(Vec::<u8>::new(), 2));
-    let mut buffered = BufferedOutput::with_capacity(tee, 3);
+    let mut buffered = BufferedOutput::with_capacity(tee, 4);
     buffered.write_fully(b"abc").expect("buffer should accept input");
-    assert_eq!(ErrorKind::WriteZero, buffered.flush().unwrap_err().kind());
+    let mirror = buffered.flush().unwrap_err();
+    assert_eq!(TransferProgress::Exact(3), mirror.progress());
+    assert_eq!(Some(TransferProgress::Exact(2)), mirror.mirrored_progress());
     assert_eq!(b"abc", buffered.inner_mut().inner().as_slice());
-    assert_eq!(ErrorKind::WriteZero, buffered.flush().unwrap_err().kind());
+    let recovery = buffered.flush().unwrap_err();
+    assert_eq!(TransferProgress::Exact(0), recovery.progress());
+    let tee_recovery = recovery
+        .raw_io_error()
+        .and_then(|error| error.get_ref())
+        .and_then(|cause| cause.downcast_ref::<TransferError>())
+        .and_then(TransferError::recovery_cause);
+    assert_eq!(
+        Some(TransferProgress::Exact(3)),
+        tee_recovery.map(TransferError::progress)
+    );
+    assert!(recovery.recovery_cause().is_none());
+    // The buffered wrapper drained the confirmed primary prefix once; the
+    // repeated flush reports the tee latch without replaying the accepted data.
     assert_eq!(b"abc", buffered.inner_mut().inner().as_slice());
 }
 
 #[test]
 fn test_tee_output_write_fully_latches_interrupted_without_retrying() {
     let mut output = TeeOutput::new(Vec::<u8>::new(), InterruptedFullyOutput);
-    assert_eq!(3, output.write(b"abc").expect("primary progress should be returned"));
-    assert_eq!(
-        Some(ErrorKind::Interrupted),
-        output.branch_error().map(|error| error.kind())
-    );
-    assert_eq!(ErrorKind::Other, output.write(b"d").unwrap_err().kind());
+    let error = output
+        .write(b"abc")
+        .expect_err("interrupted mirror failure is returned");
+    assert_eq!(ErrorKind::Interrupted, error.kind());
+    assert_eq!(TransferProgress::Exact(0), output.write(b"d").unwrap_err().progress());
     assert_eq!(b"abc", output.inner().as_slice());
 }
 
 #[test]
-fn test_tee_output_write_fully_success_still_exposes_branch_failure() {
+fn test_tee_output_write_fully_returns_branch_failure_immediately() {
     let mut output = TeeOutput::new(Vec::<u8>::new(), LimitOutput::new(Vec::<u8>::new(), 2));
-    output.write_fully(b"abc").expect("primary full write should succeed");
+    let error = output
+        .write_fully(b"abc")
+        .expect_err("mirror failure is returned immediately");
     assert_eq!(b"abc", output.inner().as_slice());
-    assert_eq!(
-        Some(ErrorKind::WriteZero),
-        output.branch_error().map(|error| error.kind())
-    );
+    assert_eq!(Some(TransferProgress::Exact(2)), error.mirrored_progress());
 }
 
 struct InterruptedFullyOutput;
@@ -236,15 +335,19 @@ struct InterruptedFullyOutput;
 impl Output for InterruptedFullyOutput {
     type Item = u8;
 
-    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, count: usize) -> io::Result<usize> {
-        Ok(count)
+    unsafe fn write_unchecked(
+        &mut self,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> qubit_io::TransferResult<usize> {
+        Err(TransferError::from_io(
+            io::Error::from(ErrorKind::Interrupted),
+            TransferProgress::Exact(0),
+        ))
     }
 
-    fn write_fully(&mut self, _input: &[u8]) -> io::Result<()> {
-        Err(ErrorKind::Interrupted.into())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -301,6 +404,8 @@ fn test_tee_output_seeks_primary_then_aligns_branch() {
         .seek_to(SeekFrom::Start(9))
         .expect_err("primary seek error should be returned");
     assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(None, error.primary_position());
+    assert_eq!(Some(7), error.branch_position());
     assert_eq!(7, output.branch().position);
 
     output.inner_mut().seek_error = None;
@@ -309,6 +414,8 @@ fn test_tee_output_seeks_primary_then_aligns_branch() {
         .seek_to(SeekFrom::Start(11))
         .expect_err("branch seek error should be returned");
     assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(Some(11), error.primary_position());
+    assert_eq!(None, error.branch_position());
     assert_eq!(11, output.inner().position);
     assert_eq!(7, output.branch().position);
 }
@@ -320,16 +427,16 @@ fn test_tee_output_seek_failure_recovery_contract() {
         fail_next_seek: true,
     };
     let mut output = TeeOutput::new(Cursor::new(vec![b'.'; 6]), branch);
-    assert_eq!(ErrorKind::Other, output.seek_to(SeekFrom::Start(2)).unwrap_err().kind());
-    assert!(output.branch_error().is_none());
+    let error = output.seek_to(SeekFrom::Start(2)).unwrap_err();
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(Some(2), error.primary_position());
+    assert_eq!(Some(0), error.branch_position());
     assert_eq!(2, output.inner().position());
     assert_eq!(0, output.branch().inner.position());
-    output
-        .write_fully(b"x")
-        .expect("existing behavior allows continued writes");
-    assert_eq!(b"..x...", output.inner().get_ref().as_slice());
-    assert_eq!(b"x.....", output.branch().inner.get_ref().as_slice());
-    assert!(output.branch_error().is_none());
+    let rejected = output
+        .write(b"x")
+        .expect_err("seek mismatch latches transfer rejection");
+    assert_eq!(TransferProgress::Exact(0), rejected.progress());
     assert_eq!(
         4,
         output.seek_to(SeekFrom::Start(4)).expect("resynchronization succeeds")
@@ -337,9 +444,8 @@ fn test_tee_output_seek_failure_recovery_contract() {
     assert_eq!(4, output.inner().position());
     assert_eq!(4, output.branch().inner.position());
     output.write_fully(b"y").expect("aligned write succeeds");
-    assert_eq!(b"..x.y.", output.inner().get_ref().as_slice());
-    assert_eq!(b"x...y.", output.branch().inner.get_ref().as_slice());
-    assert!(output.branch_error().is_none());
+    assert_eq!(b"....y.", output.inner().get_ref().as_slice());
+    assert_eq!(b"....y.", output.branch().inner.get_ref().as_slice());
 }
 
 #[test]

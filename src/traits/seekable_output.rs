@@ -39,7 +39,7 @@ use super::Seekable;
 ///
 /// assert_eq!(1, output.write(&[1_u8])?);
 /// assert_eq!(0, output.seek_to(SeekFrom::Start(0))?);
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait SeekableOutput: Output + Seekable<Unit = <Self as Output>::Item> {
     // empty

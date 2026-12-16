@@ -1,73 +1,73 @@
 // =============================================================================
-//    Copyright (c) 2026 Haixing Hu.
+//    Copyright (c) 2025 - 2026 Haixing Hu.
 //
 //    SPDX-License-Identifier: Apache-2.0
 //
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::error::Error;
-use std::fmt::Display;
-use std::fmt::Formatter;
-use std::fmt::Result as FmtResult;
 use std::io;
 use std::sync::Arc;
 
-/// Keeps a latched tee error available to repeated reports.
-#[must_use = "the shared tee error must be reported or retained"]
-#[derive(Debug)]
-pub(super) struct SharedTeeError {
-    /// Original branch error shared with the tee failure state.
-    original: Arc<io::Error>,
+use crate::SeekError;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::wrappers::internal::shared_seek_cause::SharedSeekCause;
+use crate::wrappers::internal::shared_transfer_cause::SharedTransferCause;
+
+/// Makes an independently owned reporting node that points to `cause`.
+///
+/// `TransferError` intentionally owns `io::Error`, which is not cloneable.
+/// This node preserves the original structured value through the standard
+/// error source chain while keeping the operation's progress and error kind
+/// available directly.
+///
+/// # Parameters
+///
+/// - `cause`: Shared original error to retain in the source chain.
+#[inline]
+pub(super) fn shared_transfer_error(cause: Arc<TransferError>) -> TransferError {
+    let kind = cause.kind();
+    let progress = cause.progress();
+    TransferError::from_io(io::Error::new(kind, SharedTransferCause::new(cause)), progress)
 }
 
-impl SharedTeeError {
-    /// Shares the original branch error without changing its diagnostics.
-    ///
-    /// # Parameters
-    ///
-    /// * `original` — the I/O error whose identity and diagnostic chain remain
-    ///   available through this wrapper.
-    ///
-    /// # Returns
-    ///
-    /// A wrapper that shares the original I/O error.
-    #[inline]
-    pub(super) fn new(original: Arc<io::Error>) -> Self {
-        Self { original }
-    }
-}
-
-impl Display for SharedTeeError {
-    /// Formats the original branch error without adding a second message.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` — the shared branch error being formatted.
-    /// * `formatter` — the destination formatter supplied by the formatting
-    ///   caller.
-    ///
-    /// # Returns
-    ///
-    /// The result of writing the original error's display representation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the formatting error if writing to the formatter fails.
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        Display::fmt(self.original.as_ref(), formatter)
-    }
-}
-
-impl Error for SharedTeeError {
-    /// Exposes the original I/O error as the next diagnostic node.
-    ///
-    /// # Returns
-    ///
-    /// `Some` containing the original I/O error as the next source, or `None`
-    /// if no source is available.
-    #[inline]
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.original.as_ref())
+/// Builds an independent seek report whose source is the original report.
+///
+/// # Parameters
+///
+/// - `cause`: Shared seek error to retain as the original source.
+pub(super) fn shared_seek_error(cause: Arc<SeekError>) -> SeekError {
+    match cause.as_ref() {
+        SeekError::Drain {
+            primary_position,
+            branch_position,
+            ..
+        } => SeekError::drain(
+            TransferError::from_io(
+                io::Error::new(cause.kind(), SharedSeekCause(Arc::clone(&cause))),
+                TransferProgress::Exact(0),
+            ),
+            *primary_position,
+            *branch_position,
+        ),
+        SeekError::Primary {
+            primary_position,
+            branch_position,
+            ..
+        } => SeekError::primary(
+            io::Error::new(cause.kind(), SharedSeekCause(Arc::clone(&cause))),
+            *primary_position,
+            *branch_position,
+        ),
+        SeekError::Branch {
+            primary_position,
+            branch_position,
+            ..
+        } => SeekError::branch(
+            io::Error::new(cause.kind(), SharedSeekCause(Arc::clone(&cause))),
+            *primary_position,
+            *branch_position,
+        ),
     }
 }

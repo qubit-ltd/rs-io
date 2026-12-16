@@ -19,11 +19,11 @@ struct VectorCharOutput(Rc<RefCell<Vec<char>>>);
 impl Output for VectorCharOutput {
     type Item = char;
 
-    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar write called")
     }
 
-    fn write_vectored(&mut self, buffers: &[&[char]]) -> io::Result<usize> {
+    fn write_vectored(&mut self, buffers: &[&[char]]) -> qubit_io::TransferResult<usize> {
         let mut total = 0;
         for buffer in buffers {
             self.0.borrow_mut().extend_from_slice(buffer);
@@ -32,7 +32,7 @@ impl Output for VectorCharOutput {
         Ok(total)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -55,16 +55,19 @@ struct EmptyErrorOutput(Rc<Cell<usize>>);
 impl Output for EmptyErrorOutput {
     type Item = char;
 
-    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(&mut self, _: &[char], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
         panic!("scalar write called")
     }
 
-    fn write_vectored(&mut self, _: &[&[char]]) -> io::Result<usize> {
+    fn write_vectored(&mut self, _: &[&[char]]) -> qubit_io::TransferResult<usize> {
         self.0.set(self.0.get() + 1);
-        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        Err(qubit_io::TransferError::from_io(
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            qubit_io::TransferProgress::Exact(0),
+        ))
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         Ok(())
     }
 }
@@ -105,12 +108,17 @@ impl Output for CharOutput {
         self.buffered
     }
 
-    unsafe fn write_unchecked(&mut self, input: &[char], index: usize, count: usize) -> io::Result<usize> {
+    unsafe fn write_unchecked(
+        &mut self,
+        input: &[char],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         self.items.extend_from_slice(&input[index..index + count]);
         Ok(count)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
         self.flushed = true;
         Ok(())
     }

@@ -16,6 +16,7 @@ use std::task::Waker;
 
 use qubit_io::AsyncInput;
 use qubit_io::TokioInput;
+use qubit_io::TransferProgress;
 use tokio::io::AsyncRead;
 use tokio::io::ReadBuf;
 
@@ -51,5 +52,8 @@ fn test_tokio_input_rejects_forbidden_error_kinds() {
             panic!("forbidden Tokio read error should be ready");
         };
         assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(TransferProgress::Exact(0), error.progress());
+        assert_eq!(Some(ErrorKind::InvalidData), error.raw_io_error().map(Error::kind));
+        assert!(super::support_tests::error_chain_has_io_kind(&error, kind));
     }
 }

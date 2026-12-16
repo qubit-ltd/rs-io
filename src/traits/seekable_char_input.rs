@@ -26,12 +26,13 @@ use crate::SeekableInput;
 /// This memory stream checks seek bounds as an example policy; the trait does
 /// not impose that restriction:
 /// ```
-/// use std::io;
 /// use std::io::SeekFrom;
 ///
 /// use qubit_io::Input;
+/// use qubit_io::SeekError;
 /// use qubit_io::Seekable;
 /// use qubit_io::SeekableCharInput;
+/// use qubit_io::TransferResult;
 ///
 /// struct CharCursor<'a> {
 ///     items: &'a [char],
@@ -46,7 +47,7 @@ use crate::SeekableInput;
 ///         output: &mut [char],
 ///         index: usize,
 ///         count: usize,
-///     ) -> io::Result<usize> {
+///     ) -> TransferResult<usize> {
 ///         let read = count.min(self.items.len() - self.position);
 ///         output[index..index + read]
 ///             .copy_from_slice(&self.items[self.position..self.position + read]);
@@ -58,21 +59,25 @@ use crate::SeekableInput;
 /// impl Seekable for CharCursor<'_> {
 ///     type Unit = char;
 ///
-///     fn seek_to(&mut self, position: SeekFrom) -> io::Result<u64> {
+///     fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
 ///         let target = match position {
 ///             SeekFrom::Start(offset) => i128::from(offset),
 ///             SeekFrom::Current(offset) => self.position as i128 + i128::from(offset),
 ///             SeekFrom::End(offset) => self.items.len() as i128 + i128::from(offset),
 ///         };
 ///         if target < 0 || target > self.items.len() as i128 {
-///             return Err(io::Error::new(io::ErrorKind::InvalidInput, "outside the example input"));
+///             return Err(SeekError::primary(
+///                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the example input"),
+///                 None,
+///                 None,
+///             ));
 ///         }
 ///         self.position = target as usize;
 ///         Ok(self.position as u64)
 ///     }
 /// }
 ///
-/// fn rewind(stream: &mut dyn SeekableCharInput) -> io::Result<u64> {
+/// fn rewind(stream: &mut dyn SeekableCharInput) -> Result<u64, SeekError> {
 ///     stream.seek_to(SeekFrom::Start(0))
 /// }
 ///

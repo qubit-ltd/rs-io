@@ -10,7 +10,6 @@
 
 use std::future::Future;
 use std::future::poll_fn;
-use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
@@ -27,6 +26,10 @@ use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::BufferedOutputRecovery;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 /// Runs every bounded asynchronous I/O scenario for one fuzz input.
 pub(super) fn run(data: &[u8]) {
@@ -53,7 +56,7 @@ impl AsyncInput for ChunkedInput<'_> {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -90,7 +93,7 @@ impl AsyncOutput for ChunkedOutput {
         input: &[u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -105,7 +108,7 @@ impl AsyncOutput for ChunkedOutput {
         Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.enable_pending && !self.flush_pending {
             self.flush_pending = true;
             cx.waker().wake_by_ref();
@@ -118,7 +121,7 @@ impl AsyncOutput for ChunkedOutput {
 }
 
 impl AsyncClose for ChunkedOutput {
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         if self.enable_pending && !self.close_pending {
             self.close_pending = true;
             cx.waker().wake_by_ref();
@@ -143,18 +146,24 @@ impl AsyncOutput for ForbiddenOutput {
         _input: &[u8],
         _index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Err(Error::new(self.kind, "forbidden flush error")))
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(self.kind, "forbidden flush error"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
 impl AsyncClose for ForbiddenOutput {
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Err(Error::new(self.kind, "forbidden close error")))
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(self.kind, "forbidden close error"),
+            TransferProgress::Exact(0),
+        )))
     }
 }
 
@@ -469,7 +478,12 @@ fn fuzz_buffered_state_sequence(data: &[u8]) {
 
     let (output_inner, pending) = output.into_parts();
     let mut recovered = output_inner.bytes;
-    recovered.extend_from_slice(pending.readable());
+    match pending {
+        BufferedOutputRecovery::Pending(buffer) => recovered.extend_from_slice(buffer.readable()),
+        BufferedOutputRecovery::Indeterminate(_) => {
+            panic!("scripted writes must always report determinate outcomes");
+        }
+    }
     assert_eq!(accepted, recovered);
 
     let (input_inner, unread) = input.into_parts();

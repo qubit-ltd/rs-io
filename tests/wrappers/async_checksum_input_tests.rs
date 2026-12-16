@@ -8,7 +8,6 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
-use std::io;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::Context;
@@ -17,6 +16,7 @@ use std::task::Waker;
 
 use qubit_io::AsyncChecksumInput;
 use qubit_io::AsyncInput;
+use qubit_io::TransferResult;
 
 use super::support_tests::TestStream;
 
@@ -50,7 +50,7 @@ impl AsyncInput for SliceInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         // SAFETY: Accessing fields through this mutable reference does not move
         // the pinned value, and `SliceInput` has no address-sensitive fields.
         let this = unsafe { self.get_unchecked_mut() };

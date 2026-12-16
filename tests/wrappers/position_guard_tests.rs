@@ -14,6 +14,7 @@ use std::io::Seek;
 use std::io::SeekFrom;
 
 use qubit_io::PositionGuard;
+use qubit_io::SeekError;
 use qubit_io::Seekable;
 
 /// Seekable stream that does not implement `std::io::Seek`.
@@ -25,15 +26,22 @@ struct SeekableOnly {
 impl Seekable for SeekableOnly {
     type Unit = u8;
 
-    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, Error> {
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.position = match position {
             SeekFrom::Start(position) => position,
-            SeekFrom::Current(offset) => self
-                .position
-                .checked_add_signed(offset)
-                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "seek position out of range"))?,
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset).ok_or_else(|| {
+                SeekError::primary(
+                    Error::new(ErrorKind::InvalidInput, "seek position out of range"),
+                    None,
+                    None,
+                )
+            })?,
             SeekFrom::End(_) => {
-                return Err(Error::new(ErrorKind::Unsupported, "end-relative seeks are unsupported"));
+                return Err(SeekError::primary(
+                    Error::new(ErrorKind::Unsupported, "end-relative seeks are unsupported"),
+                    None,
+                    None,
+                ));
             }
         };
         Ok(self.position)
@@ -188,7 +196,7 @@ fn test_position_guard_returns_position_error() {
     };
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("position failed", error.to_string());
+    assert_eq!("position failed", error.raw_io_error().unwrap().to_string());
 }
 
 #[test]
@@ -199,7 +207,7 @@ fn test_position_guard_restore_returns_restore_error() {
     let error = guard.restore().expect_err("restore error should be returned");
 
     assert_eq!(ErrorKind::Other, error.kind());
-    assert_eq!("restore failed", error.to_string());
+    assert_eq!("restore failed", error.raw_io_error().unwrap().to_string());
 }
 
 #[test]
@@ -229,7 +237,7 @@ fn test_position_guard_drop_retries_failed_explicit_restore_at_original_position
 
         let error = guard.restore().expect_err("first restore should fail");
         assert_eq!(ErrorKind::Other, error.kind());
-        assert_eq!("restore failed", error.to_string());
+        assert_eq!("restore failed", error.raw_io_error().unwrap().to_string());
     }
 
     assert_eq!(

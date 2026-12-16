@@ -8,6 +8,8 @@
 
 //! Adapter from a Qubit synchronous output to the standard library writer.
 
+use std::io::Error;
+use std::io::ErrorKind;
 use std::io::IoSlice;
 use std::io::Result;
 use std::io::Seek;
@@ -16,28 +18,27 @@ use std::io::Write;
 
 use crate::ByteOutput;
 use crate::Output;
+use crate::SeekError;
+use crate::Seekable;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::adapters::ExactWriteProgress;
 use crate::traits::validate_write_count;
 
-/// Adapts an [`Output`] of bytes to [`std::io::Write`].
+/// Adapts an exact-progress [`ByteOutput`] to [`std::io::Write`].
 ///
-/// Vectored writes forward the inner [`Output::write_vectored`] override when
-/// their combined capacity is nonzero; actual scatter/gather behavior depends
-/// on that implementation and the platform. Constructing the adapter does not
-/// allocate. Exactly one descriptor uses stack storage; multiple descriptors
-/// may allocate temporary descriptor storage, and the inner output may allocate
-/// independently. Length overflow returns `InvalidInput` and descriptor
-/// allocation failure returns `OutOfMemory` before the inner call. A count
-/// larger than the total capacity returns `InvalidData` after the inner call;
-/// its side effects are not undone. Short progress and inner errors are
-/// returned as reported, and interrupted writes are not retried.
+/// When an output fails after accepting a confirmed positive prefix,
+/// `Write::write` returns that count as success and stores the error. The next
+/// non-empty write, `flush`, seek, or `into_parts` reports the failure without
+/// another call to the output. Empty writes do not consume it. `write_all`
+/// inherits this behavior from the standard library's repeated calls to
+/// `write`.
 ///
-/// A wrapped tee reports successful primary progress even if its mirror branch
-/// fails. Check `flush` after finite writes; a later non-empty write and flush
-/// return the latched error.
+/// Vectored methods count the logical concatenation of the supplied buffers.
 ///
 /// # Type Parameters
 ///
-/// - `O`: Output that accepts bytes.
+/// - `O`: Byte output that promises exact error progress.
 ///
 /// # Examples
 ///
@@ -47,53 +48,40 @@ use crate::traits::validate_write_count;
 ///
 /// let mut writer = StdWrite::new(std::io::Cursor::new(Vec::new()));
 /// writer.write_all(b"hello").expect("writing should succeed");
-/// assert_eq!(writer.into_inner().into_inner(), b"hello");
+/// assert_eq!(writer.into_inner().0.into_inner(), b"hello");
 /// ```
 ///
-/// A write-only output implements `Write` without providing seek capability:
+/// An output without the exact-progress capability cannot be exposed as a
+/// standard writer:
 ///
-/// ```
-/// use qubit_io::{Output, StdWrite};
-/// use std::io::{Result, Write};
+/// ```compile_fail
+/// use qubit_io::Output;
+/// use qubit_io::StdWrite;
+/// use qubit_io::TransferResult;
+/// use std::io::Write;
 ///
-/// struct WriteOnly;
-/// impl Output for WriteOnly {
+/// struct UnknownOutput;
+/// impl Output for UnknownOutput {
 ///     type Item = u8;
-///     unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, count: usize) -> Result<usize> {
+///     unsafe fn write_unchecked(
+///         &mut self,
+///         _input: &[u8],
+///         _index: usize,
+///         count: usize,
+///     ) -> TransferResult<usize> {
 ///         Ok(count)
 ///     }
-///     fn flush(&mut self) -> Result<()> {
-///         Ok(())
-///     }
+///     fn flush(&mut self) -> TransferResult<()> { Ok(()) }
 /// }
-/// fn require_write<T: Write>(_: &T) {}
-/// require_write(&StdWrite::new(WriteOnly));
-/// ```
-///
-/// It does not provide `Seek` unless its output is seekable:
-///
-/// ```compile_fail,E0277
-/// use qubit_io::{Output, StdWrite};
-/// use std::io::{Result, Seek};
-///
-/// struct WriteOnly;
-/// impl Output for WriteOnly {
-///     type Item = u8;
-///     unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, count: usize) -> Result<usize> {
-///         Ok(count)
-///     }
-///     fn flush(&mut self) -> Result<()> {
-///         Ok(())
-///     }
-/// }
-/// fn require_seek<T: Seek>() {}
-/// require_seek::<StdWrite<WriteOnly>>();
+/// fn require_write(writer: impl Write) {}
+/// require_write(StdWrite::new(UnknownOutput));
 /// ```
 #[must_use]
-#[repr(transparent)]
 pub struct StdWrite<O> {
     /// Wrapped byte output.
     inner: O,
+    /// A failure whose exact positive prefix has already been returned as `Ok`.
+    pending_error: Option<TransferError>,
 }
 
 impl<O> StdWrite<O> {
@@ -105,17 +93,20 @@ impl<O> StdWrite<O> {
     ///
     /// # Returns
     ///
-    /// A writer adapter that owns `inner` without performing I/O.
+    /// A writer with no pending failure and no I/O performed.
     #[inline]
     pub const fn new(inner: O) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            pending_error: None,
+        }
     }
 
     /// Returns a shared reference to the wrapped output.
     ///
     /// # Returns
     ///
-    /// A reference tied to the borrow of this adapter.
+    /// The inner output borrowed for the lifetime of `self`.
     #[must_use = "inspect the wrapped output"]
     #[inline]
     pub const fn get_ref(&self) -> &O {
@@ -124,29 +115,46 @@ impl<O> StdWrite<O> {
 
     /// Returns mutable access to the wrapped output.
     ///
+    /// Any deferred error remains stored and is reported before a later
+    /// non-empty standard write invokes the inner output.
+    ///
     /// # Returns
     ///
-    /// A mutable reference tied to the mutable borrow of this adapter.
+    /// The inner output mutably borrowed for the lifetime of `self`.
     #[must_use = "use the mutable access to the wrapped output"]
     #[inline]
     pub fn get_mut(&mut self) -> &mut O {
         &mut self.inner
     }
 
-    /// Unwraps and returns the wrapped output.
+    /// Returns the inner output and any error not yet reported to `Write`.
+    ///
+    /// This operation performs no I/O. The caller can reconcile the output
+    /// before retrying it or pass the deferred error to its own error path.
     ///
     /// # Returns
     ///
-    /// The original output, with ownership transferred to the caller.
+    /// The owned output together with its unreported structured failure, if
+    /// any.
     #[inline]
-    pub fn into_inner(self) -> O {
-        self.inner
+    pub fn into_inner(self) -> (O, Option<TransferError>) {
+        (self.inner, self.pending_error)
+    }
+
+    /// Returns the inner output and any error not yet reported to `Write`.
+    ///
+    /// # Returns
+    ///
+    /// The same object/error pair returned by [`into_inner`](Self::into_inner).
+    #[inline]
+    pub fn into_parts(self) -> (O, Option<TransferError>) {
+        self.into_inner()
     }
 }
 
 impl<O> Write for StdWrite<O>
 where
-    O: ByteOutput,
+    O: ByteOutput + ExactWriteProgress,
 {
     /// Writes a prefix of `input` through the wrapped byte output.
     ///
@@ -156,23 +164,35 @@ where
     ///
     /// # Returns
     ///
-    /// The number of bytes accepted, which may be less than `input.len()`.
+    /// The number of bytes accepted. A confirmed positive prefix from a failed
+    /// output operation is returned first and its error is deferred.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the wrapped output. If it reports more
-    /// bytes than `input` contains, returns `InvalidData` after the inner call;
-    /// validation does not undo side effects. Interrupted writes are returned
-    /// without retrying.
+    /// Returns a zero-progress output failure immediately, a deferred failure
+    /// from a prior operation, or `InvalidData` for invalid progress.
     #[inline]
     fn write(&mut self, input: &[u8]) -> Result<usize> {
-        let written = Output::write(&mut self.inner, input)?;
-        validate_write_count(written, input.len())?;
-        Ok(written)
+        if input.is_empty() {
+            return Ok(0);
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(transfer_error_to_io(error));
+        }
+        match Output::write(&mut self.inner, input) {
+            Ok(written) => {
+                validate_write_count(written, input.len())?;
+                Ok(written)
+            }
+            Err(error) => report_or_defer(error, input.len(), &mut self.pending_error),
+        }
     }
 
     /// Writes from the supplied buffers in order, forwarding the inner
     /// vectored override.
+    ///
+    /// Progress is measured across the concatenated buffers, including a
+    /// prefix that crosses a buffer boundary.
     ///
     /// # Parameters
     ///
@@ -180,46 +200,57 @@ where
     ///
     /// # Returns
     ///
-    /// The number of bytes accepted, which may be less than their combined
-    /// length.
+    /// The number of bytes accepted. Empty buffers return zero without
+    /// consuming a deferred error.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if the combined length overflows, `OutOfMemory`
-    /// if descriptor preparation fails, or an error from the wrapped output.
-    /// If the output reports more bytes than the combined capacity, returns
-    /// `InvalidData` after the inner call; its side effects are not undone.
+    /// Returns sizing/allocation errors before I/O, a zero-progress output
+    /// failure, or a prior deferred failure. Invalid progress is reported as
+    /// `InvalidData`.
     #[inline]
     fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
-        let capacity = crate::util::requested_items(buffers.iter().map(|buffer| buffer.len()))?;
-        if capacity == 0 {
+        if buffers.iter().all(|buffer| buffer.is_empty()) {
             return Ok(0);
         }
+        if let Some(error) = self.pending_error.take() {
+            return Err(transfer_error_to_io(error));
+        }
+        let capacity = crate::util::requested_items(buffers.iter().map(|buffer| buffer.len()))?;
         let count = if let [buffer] = buffers {
             let slices = [&buffer[..]];
-            Output::write_vectored(&mut self.inner, &slices)?
+            Output::write_vectored(&mut self.inner, &slices)
         } else {
             let slices = crate::util::byte_slices(buffers)?;
-            Output::write_vectored(&mut self.inner, &slices)?
+            Output::write_vectored(&mut self.inner, &slices)
         };
-        crate::traits::validate_write_count(count, capacity)?;
-        Ok(count)
+        match count {
+            Ok(written) => {
+                validate_write_count(written, capacity)?;
+                Ok(written)
+            }
+            Err(error) => report_or_defer(error, capacity, &mut self.pending_error),
+        }
     }
 
     /// Flushes the wrapped byte output.
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the wrapped output.
+    /// Returns a deferred write error before calling the inner flush, or the
+    /// structured flush failure from the inner output.
     #[inline]
     fn flush(&mut self) -> Result<()> {
-        Output::flush(&mut self.inner)
+        if let Some(error) = self.pending_error.take() {
+            return Err(transfer_error_to_io(error));
+        }
+        Output::flush(&mut self.inner).map_err(transfer_error_to_io)
     }
 }
 
 impl<O> Seek for StdWrite<O>
 where
-    O: ByteOutput + crate::Seekable<Unit = u8>,
+    O: ByteOutput + ExactWriteProgress + Seekable<Unit = u8>,
 {
     /// Changes the wrapped output's position.
     ///
@@ -233,9 +264,50 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the error reported by the wrapped seekable output.
+    /// Returns a deferred write failure before performing a seek, or the
+    /// structured seek failure wrapped as a standard I/O error.
     #[inline]
     fn seek(&mut self, position: SeekFrom) -> Result<u64> {
-        crate::Seekable::seek_to(&mut self.inner, position)
+        if let Some(error) = self.pending_error.take() {
+            return Err(transfer_error_to_io(error));
+        }
+        Seekable::seek_to(&mut self.inner, position).map_err(seek_error_to_io)
     }
+}
+
+/// Reports an error with no confirmed progress or defers it after a prefix.
+///
+/// # Parameters
+///
+/// - `error`: Structured transfer failure to report or defer.
+/// - `requested`: Item count offered by the current standard I/O call.
+/// - `pending_error`: Slot that retains an error after returning its confirmed
+///   prefix.
+fn report_or_defer(error: TransferError, requested: usize, pending_error: &mut Option<TransferError>) -> Result<usize> {
+    match error.progress() {
+        TransferProgress::Exact(0) => Err(transfer_error_to_io(error)),
+        TransferProgress::Exact(count) if count <= requested => {
+            *pending_error = Some(error);
+            Ok(count)
+        }
+        TransferProgress::Exact(_) | TransferProgress::AtLeast(_) => Err(Error::new(ErrorKind::InvalidData, error)),
+    }
+}
+
+/// Wraps a structured transfer failure as a standard I/O error.
+///
+/// # Parameters
+///
+/// - `error`: Transfer failure to preserve as the cause.
+fn transfer_error_to_io(error: TransferError) -> Error {
+    Error::new(error.kind(), error)
+}
+
+/// Wraps a structured seek failure as a standard I/O error.
+///
+/// # Parameters
+///
+/// - `error`: Seek failure to preserve as the cause.
+fn seek_error_to_io(error: SeekError) -> Error {
+    Error::new(error.kind(), error)
 }

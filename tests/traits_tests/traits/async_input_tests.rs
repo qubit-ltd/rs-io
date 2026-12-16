@@ -58,7 +58,7 @@ impl AsyncInput for ScriptedAsyncInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -74,7 +74,10 @@ impl AsyncInput for ScriptedAsyncInput {
                 }
                 Poll::Ready(Ok(read))
             }
-            ReadStep::Error(kind) => Poll::Ready(Err(Error::new(kind, "read failed"))),
+            ReadStep::Error(kind) => Poll::Ready(Err(super::support_tests::transfer_error(Error::new(
+                kind,
+                "read failed",
+            )))),
             ReadStep::Pending => {
                 this.registered_waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -167,7 +170,7 @@ impl AsyncInput for OverreportingAsyncInput {
         _output: &mut [u8],
         _index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         Poll::Ready(Ok(count + 1))
     }
 }
@@ -185,7 +188,7 @@ impl AsyncInput for OneItemAsyncInput {
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<qubit_io::TransferResult<usize>> {
         if self.remaining == 0 || count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -219,6 +222,7 @@ fn test_async_input_poll_read_rejects_overreported_count() {
         .expect_ready("overreported read should be ready")
         .expect_err("overreported read should fail");
     assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(qubit_io::TransferProgress::AtLeast(0), error.progress());
 }
 
 #[test]
@@ -245,6 +249,7 @@ fn test_async_input_poll_read_rejects_forbidden_error_kinds() {
             .expect_err("forbidden read error should fail");
 
         assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
         assert_eq!([0], output);
     }
 }
@@ -330,6 +335,7 @@ fn test_read_exact_async_reports_unexpected_eof_with_progress() {
         .expect_err("short exact read should fail");
 
     assert_eq!(ErrorKind::UnexpectedEof, error.kind());
+    assert_eq!(qubit_io::TransferProgress::Exact(2), error.progress());
     assert_eq!(2, future.items_read());
 }
 
@@ -348,6 +354,8 @@ fn test_read_exact_async_preserves_pending_and_input_errors() {
         .expect_ready("input error should complete")
         .expect_err("input error should be preserved");
     assert_eq!(ErrorKind::PermissionDenied, error.kind());
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert_eq!("read failed", error.raw_io_error().unwrap().to_string());
     assert_eq!(0, future.items_read());
 }
 
@@ -378,7 +386,7 @@ fn test_read_exactly_async_default_method_fills_destination() {
             output: &mut [u8],
             index: usize,
             count: usize,
-        ) -> Poll<std::io::Result<usize>> {
+        ) -> Poll<qubit_io::TransferResult<usize>> {
             output[index..index + count].fill(7);
             Poll::Ready(Ok(count))
         }
@@ -409,7 +417,7 @@ fn test_read_fully_async_default_method_reads_unpin_input() {
             output: &mut [u8],
             index: usize,
             count: usize,
-        ) -> Poll<std::io::Result<usize>> {
+        ) -> Poll<qubit_io::TransferResult<usize>> {
             if self.0 {
                 Poll::Ready(Ok(0))
             } else {
@@ -445,7 +453,7 @@ fn test_read_async_default_method_performs_one_read() {
             output: &mut [u8],
             index: usize,
             count: usize,
-        ) -> Poll<std::io::Result<usize>> {
+        ) -> Poll<qubit_io::TransferResult<usize>> {
             let read = count.min(1);
             output[index..index + read].fill(9);
             Poll::Ready(Ok(read))

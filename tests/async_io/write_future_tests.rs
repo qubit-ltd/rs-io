@@ -69,7 +69,9 @@ fn test_write_future_normalizes_both_forbidden_errors_and_preserves_ordinary_err
         let mut future = WriteFuture::new(Pin::new(&mut output), &input);
         let mut cx = Context::from_waker(Waker::noop());
         match Future::poll(Pin::new(&mut future), &mut cx) {
-            Poll::Ready(Err(error)) => assert_normalized_error(&error, kind, "write marker"),
+            Poll::Ready(Err(error)) => {
+                assert_normalized_error(&error, kind, "write marker", qubit_io::TransferProgress::Exact(0))
+            }
             other => panic!("expected normalized error, got {other:?}"),
         }
     }
@@ -84,7 +86,7 @@ fn test_write_future_normalizes_both_forbidden_errors_and_preserves_ordinary_err
     match Future::poll(Pin::new(&mut future), &mut cx) {
         Poll::Ready(Err(error)) => {
             assert_eq!(ErrorKind::PermissionDenied, error.kind());
-            assert_eq!("write payload", error.to_string());
+            assert_eq!("write payload", error.raw_io_error().unwrap().to_string());
         }
         other => panic!("expected original error, got {other:?}"),
     }

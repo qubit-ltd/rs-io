@@ -21,8 +21,8 @@ use crate::Buffer;
 /// underlying call that directly returns an error with kind `WriteZero` is
 /// passed through. Recovery is `Pending` only when the output implementation
 /// explicitly reports an exact accepted prefix through
-/// [`crate::Output::write_error_progress`]; otherwise it is `Indeterminate`,
-/// like any other error with unknown effects.
+/// the structured progress attached to a failed write; otherwise it is
+/// `Indeterminate`, like any other error with unknown effects.
 ///
 /// `Indeterminate` means an underlying write, flush, position query, or seek
 /// unwound; a write returned an error without reporting its exact accepted
@@ -41,8 +41,7 @@ use crate::Buffer;
 /// # Examples
 ///
 /// ```
-/// use qubit_io::BufferedOutput;
-/// use qubit_io::BufferedOutputRecovery;
+/// use qubit_io::{BufferedOutput, BufferedOutputRecovery};
 /// use std::io::Cursor;
 ///
 /// let mut output = BufferedOutput::with_capacity(Cursor::new(Vec::new()), 8);
@@ -53,7 +52,7 @@ use crate::Buffer;
 ///     BufferedOutputRecovery::Indeterminate(_) => unreachable!(),
 /// }
 /// drop(inner);
-/// # Ok::<(), std::io::Error>(())
+/// # Ok::<(), qubit_io::TransferError>(())
 /// ```
 #[must_use]
 #[derive(Debug)]

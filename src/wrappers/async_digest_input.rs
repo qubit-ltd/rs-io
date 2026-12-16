@@ -8,6 +8,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -17,7 +18,10 @@ use digest::Output;
 use crate::AsyncByteInput;
 use crate::AsyncInput;
 use crate::DigestAllFuture;
-use crate::traits::normalize_async_error;
+use crate::TransferError;
+use crate::TransferProgress;
+use crate::TransferResult;
+use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
 /// Asynchronous byte input that computes a digest of successfully returned
@@ -40,6 +44,7 @@ use crate::traits::validate_read_count;
 /// use std::task::Waker;
 ///
 /// use qubit_io::AsyncDigestInput;
+/// use qubit_io::TransferResult;
 /// use qubit_io::AsyncInput;
 /// use sha2::Digest;
 /// use sha2::Sha256;
@@ -58,7 +63,7 @@ use crate::traits::validate_read_count;
 ///         output: &mut [u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<io::Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         let this = self.get_mut();
 ///         let count = count.min(this.bytes.len() - this.position);
 ///         output[index..index + count]
@@ -96,6 +101,8 @@ pub struct AsyncDigestInput<I, D> {
     // Only `inner` is structurally pinned; `hasher` is never projected as Pin.
     /// Digest state tracking returned bytes.
     hasher: D,
+    /// Cause that requires reconciliation before another digest read.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<I, D> AsyncDigestInput<I, D>
@@ -114,7 +121,30 @@ where
     /// Returns an input with the supplied initial hasher state.
     #[inline(always)]
     pub const fn new(inner: I, hasher: D) -> Self {
-        Self { inner, hasher }
+        Self {
+            inner,
+            hasher,
+            recovery_error: None,
+        }
+    }
+
+    /// Returns the unresolved error that prevents reliable digest state.
+    #[inline(always)]
+    #[must_use]
+    pub fn recovery_error(&self) -> Option<&Arc<TransferError>> {
+        self.recovery_error.as_ref()
+    }
+
+    /// Reconciles the wrapped input externally and resumes with a new hasher.
+    ///
+    /// # Parameters
+    ///
+    /// - `hasher`: Replacement digest state corresponding to the reconciled
+    ///   input position.
+    #[inline(always)]
+    pub fn recover_with_hasher(&mut self, hasher: D) {
+        self.hasher = hasher;
+        self.recovery_error = None;
     }
 
     /// Creates a future that reads to EOF and computes a fresh digest.
@@ -239,6 +269,13 @@ where
     pub fn into_parts(self) -> (I, D) {
         (self.inner, self.hasher)
     }
+
+    /// Consumes this wrapper while preserving any unresolved poll failure.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_parts_with_recovery(self) -> (I, D, Option<Arc<TransferError>>) {
+        (self.inner, self.hasher, self.recovery_error)
+    }
 }
 
 impl<I, D> AsyncInput for AsyncDigestInput<I, D>
@@ -290,7 +327,7 @@ where
         output: &mut [u8],
         index: usize,
         count: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -298,6 +335,9 @@ where
         // SAFETY: Only `inner` is structurally pinned and it is never moved.
         // `hasher` is not structurally pinned and is accessed without Pin.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
+        if let Some(cause) = &this.recovery_error {
+            return Poll::Ready(Err(TransferError::recovery_required(Arc::clone(cause))));
+        }
         let destination = &mut output[index..index + count];
         let requested = destination.len();
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
@@ -305,14 +345,41 @@ where
         match inner.poll_read(cx, destination) {
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(error));
+                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
                 }
                 if read != 0 {
                     this.hasher.update(&output[index..index + read]);
                 }
                 Poll::Ready(Ok(read))
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_error(error))),
+            Poll::Ready(Err(error)) => {
+                let error = normalize_async_transfer_error(error);
+                let progress = error.progress();
+                let uncertain = !matches!(progress, TransferProgress::Exact(0))
+                    || matches!(&error, TransferError::RecoveryRequired { .. });
+                if uncertain {
+                    let error = if matches!(progress, TransferProgress::Exact(0)) {
+                        error
+                    } else {
+                        TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, error),
+                            TransferProgress::Exact(0),
+                        )
+                    };
+                    let cause = Arc::new(error);
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    if matches!(progress, TransferProgress::Exact(0)) {
+                        Poll::Ready(Err(TransferError::recovery_required(cause)))
+                    } else {
+                        Poll::Ready(Err(TransferError::from_io(
+                            io::Error::new(io::ErrorKind::InvalidData, cause),
+                            TransferProgress::Exact(0),
+                        )))
+                    }
+                } else {
+                    Poll::Ready(Err(error))
+                }
+            }
             Poll::Pending => Poll::Pending,
         }
     }

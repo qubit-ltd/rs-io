@@ -14,6 +14,20 @@ use std::task::Poll;
 
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
+
+pub(super) fn error_chain_contains(error: &(dyn std::error::Error + 'static), expected: &str) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if cause.to_string().contains(expected) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
 
 pub(super) struct PrefixThenForbiddenInput {
     kind: ErrorKind,
@@ -37,13 +51,16 @@ impl AsyncInput for PrefixThenForbiddenInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_read override must be used")
     }
 
-    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         if self.emitted {
-            Poll::Ready(Err(Error::new(self.kind, "buffered input prefix marker")))
+            Poll::Ready(Err(TransferError::from_io(
+                Error::new(self.kind, "buffered input prefix marker"),
+                TransferProgress::Exact(0),
+            )))
         } else {
             self.emitted = true;
             output[0] = b'x';
@@ -83,20 +100,23 @@ impl AsyncOutput for PrefixThenForbiddenOutput {
         _input: &[u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         panic!("the safe poll_write override must be used")
     }
 
-    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<TransferResult<usize>> {
         if self.accepted.is_empty() {
             self.accepted.push(input[0]);
             Poll::Ready(Ok(1))
         } else {
-            Poll::Ready(Err(Error::new(self.kind, "buffered output prefix marker")))
+            Poll::Ready(Err(TransferError::from_io(
+                Error::new(self.kind, "buffered output prefix marker"),
+                TransferProgress::Exact(0),
+            )))
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -112,7 +132,7 @@ impl AsyncInput for TestInput {
         _output: &mut [u8],
         _index: usize,
         _count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(0))
     }
 }
@@ -128,11 +148,11 @@ impl AsyncOutput for TestOutput {
         _input: &[u8],
         _index: usize,
         count: usize,
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<TransferResult<usize>> {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
 }

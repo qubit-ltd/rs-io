@@ -26,13 +26,13 @@ use crate::WriteFuture;
 /// Create a write future from an already pinned output:
 ///
 /// ```
-/// use std::io::Result;
 /// use std::future::Future;
 /// use std::pin::Pin;
 /// use std::task::{Context, Poll, Waker};
 ///
 /// use qubit_io::AsyncOutput;
 /// use qubit_io::PinnedAsyncOutputExt;
+/// use qubit_io::TransferResult;
 ///
 /// struct VecOutput(Vec<u8>);
 ///
@@ -45,12 +45,12 @@ use crate::WriteFuture;
 ///         input: &[u8],
 ///         index: usize,
 ///         count: usize,
-///     ) -> Poll<Result<usize>> {
+///     ) -> Poll<TransferResult<usize>> {
 ///         self.get_mut().0.extend_from_slice(&input[index..index + count]);
 ///         Poll::Ready(Ok(count))
 ///     }
 ///
-///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+///     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
 ///         Poll::Ready(Ok(()))
 ///     }
 /// }
