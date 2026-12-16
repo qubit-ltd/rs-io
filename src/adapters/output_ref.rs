@@ -111,6 +111,22 @@ where
         self.inner.is_buffered()
     }
 
+    /// Forwards error progress classification to the borrowed output.
+    ///
+    /// # Parameters
+    ///
+    /// - `error`: Error from the immediately preceding write.
+    /// - `requested`: Number of items offered by that write.
+    ///
+    /// # Returns
+    ///
+    /// Returns the exact accepted prefix when the wrapped output can establish
+    /// it, or `None` when its effects are unknown.
+    #[inline(always)]
+    fn write_error_progress(&self, error: &io::Error, requested: usize) -> Option<usize> {
+        self.inner.write_error_progress(error, requested)
+    }
+
     /// Forwards an unchecked write to the wrapped output.
     ///
     /// # Parameters

@@ -2,7 +2,7 @@
 
 [简体中文](user_guide.zh_CN.md) | [Project overview](../README.md) | [API documentation](https://docs.rs/qubit-io)
 
-This guide is for Rust developers processing streams of bytes, characters, or business objects, and library authors implementing new streams. It covers the `qubit-io 0.20` series and requires Rust 1.100.1 or later, using the Rust 2024 edition. API links open the latest published documentation; select the matching version on docs.rs when using another release.
+This guide is for Rust developers processing streams of bytes, characters, or business objects, and library authors implementing new streams. It covers the `qubit-io 0.21` series and requires Rust 1.100.1 or later, using the Rust 2024 edition. API links open the latest published documentation; select the matching version on docs.rs when using another release.
 
 ## Contents
 
@@ -45,7 +45,7 @@ Create a Rust 2024 binary project and add this dependency to `Cargo.toml`:
 
 ```toml
 [dependencies]
-qubit-io = "0.20.0"
+qubit-io = "0.21.0"
 ```
 
 The default feature set is empty; no async runtime is needed. Save the complete program below as `src/main.rs` and run `cargo run`. Its in-memory source and sink are an introductory exercise. Passing assertions and exit code 0 indicate success; the program prints nothing.
@@ -549,7 +549,7 @@ For fixed-output digests such as SHA-256, enable `digest` and add a compatible a
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.20.0", features = ["digest"] }
+qubit-io = { version = "0.21.0", features = ["digest"] }
 sha2 = "0.11"
 ```
 
@@ -766,7 +766,7 @@ Use these dependencies in an independent project's `Cargo.toml`. The application
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.20.0", features = ["tokio"] }
+qubit-io = { version = "0.21.0", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "macros", "io-util"] }
 ```
 
@@ -834,7 +834,7 @@ In another independent project, use:
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.20.0", features = ["futures-io"] }
+qubit-io = { version = "0.21.0", features = ["futures-io"] }
 futures = "0.3"
 ```
 

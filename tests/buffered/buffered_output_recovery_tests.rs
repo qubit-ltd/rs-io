@@ -16,6 +16,7 @@ use std::sync::Mutex;
 
 use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_atomic::atomic::primitive::AtomicUsize;
+use qubit_io::BoxOutput;
 use qubit_io::BufferedOutput;
 use qubit_io::BufferedOutputRecovery;
 use qubit_io::Output;
@@ -143,6 +144,48 @@ fn test_regular_write_error_recovers_pending_suffix() {
         BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(b"bc", buffer.readable()),
         BufferedOutputRecovery::Pending(_) => panic!("ordinary write errors may have side effects"),
     }
+}
+
+#[derive(Default)]
+struct KnownZeroBrokenPipeSink {
+    calls: usize,
+    bytes: Vec<u8>,
+}
+
+impl Output for KnownZeroBrokenPipeSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> std::io::Result<usize> {
+        self.calls += 1;
+        if self.calls == 2 {
+            return Err(Error::new(ErrorKind::BrokenPipe, "scripted zero-progress failure"));
+        }
+        self.bytes.extend_from_slice(&input[index..index + count]);
+        Ok(count)
+    }
+
+    fn write_error_progress(&self, error: &Error, _requested: usize) -> Option<usize> {
+        (error.kind() == ErrorKind::BrokenPipe).then_some(0)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_known_zero_error_keeps_suffix_pending_and_retry_does_not_duplicate() {
+    let mut output = BufferedOutput::with_capacity(BoxOutput::new(Box::new(KnownZeroBrokenPipeSink::default())), 8);
+    output.write_fully(b"^").expect("first byte should buffer");
+    output.flush().expect("first write should deliver the prefix");
+    output.write_fully(b"A!").expect("remaining bytes should buffer");
+
+    let error = output.flush().expect_err("second write should fail");
+    assert_eq!(ErrorKind::BrokenPipe, error.kind());
+    output.flush().expect("retry should drain the confirmed suffix");
+    let (sink, recovery) = output.into_parts();
+    assert_eq!(b"^A!", sink.get_ref().bytes.as_slice());
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.is_empty()));
 }
 
 #[derive(Clone, Default)]

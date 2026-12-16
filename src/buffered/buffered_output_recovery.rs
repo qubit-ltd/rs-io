@@ -19,17 +19,20 @@ use crate::Buffer;
 /// the inner output remains owned by the caller. A large single `write`
 /// delegated directly to the inner output instead passes through `Ok(0)`. An
 /// underlying call that directly returns an error with kind `WriteZero` is
-/// passed through and leaves recovery indeterminate, like any other
-/// non-`Interrupted` write error.
+/// passed through. Recovery is `Pending` only when the output implementation
+/// explicitly reports an exact accepted prefix through
+/// [`crate::Output::write_error_progress`]; otherwise it is `Indeterminate`,
+/// like any other error with unknown effects.
 ///
 /// `Indeterminate` means an underlying write, flush, position query, or seek
-/// unwound; a write returned a non-`Interrupted` error; or a write reported an
-/// impossible count. The call may have produced external effects that cannot
-/// be matched to the retained buffer. A normally returned flush, position
-/// query, or seek error does not itself change this status, though an ordinary
-/// seek first drains pending items. `Current(0)` queries position without
-/// draining. Use `into_parts()` and reconcile external effects before deciding
-/// whether any retained items can be replayed, even when the buffer is empty.
+/// unwound; a write returned an error without reporting its exact accepted
+/// prefix; or a write reported an impossible count. The call may have produced
+/// external effects that cannot be matched to the retained buffer. A normally
+/// returned flush, position query, or seek error does not itself change this
+/// status, though an ordinary seek first drains pending items. `Current(0)`
+/// queries position without draining. Use `into_parts()` and reconcile external
+/// effects before deciding whether any retained items can be replayed, even
+/// when the buffer is empty.
 ///
 /// # Type Parameters
 ///
@@ -67,15 +70,16 @@ where
         #[doc = "The retained items in logical write order; they may be retried after accounting for direct changes made through `inner_mut`."]
          Buffer<T>,
     ),
-    /// Items retained after an underlying I/O call unwound, a write returned a
-    /// non-`Interrupted` error, or a write reported an impossible count.
+    /// Items retained after an underlying I/O call unwound, a write returned
+    /// an error without exact accepted-prefix information, or a write
+    /// reported an impossible count.
     ///
     /// The underlying call may have committed an unknown prefix, so replaying
     /// the buffer could duplicate output. An empty buffer does not prove that
     /// the call had no effects. Use `into_parts()` and reconcile external
     /// effects before deciding whether replay is safe.
     Indeterminate(
-        #[doc = "The retained items whose committed prefix is unknown after an underlying I/O unwind, non-Interrupted write error, or impossible write count; replay may duplicate output."]
+        #[doc = "The retained items whose committed prefix is unknown after an underlying I/O unwind, an unclassified write error, or impossible write count; replay may duplicate output."]
          Buffer<T>,
     ),
 }

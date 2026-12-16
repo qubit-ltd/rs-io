@@ -38,7 +38,7 @@ Rust 类型。库和应用开发者可以直接围绕这些元素编写处理算
 
 ```toml
 [dependencies]
-qubit-io = "0.20"
+qubit-io = "0.21"
 ```
 
 ## 快速开始：处理业务记录流
@@ -289,7 +289,7 @@ tee 会保留主路已经报告的进度。`Ok(n)` 只表示主路传输了 n �
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.20", features = ["digest"] }
+qubit-io = { version = "0.21", features = ["digest"] }
 sha2 = "0.11"
 ```
 
@@ -340,7 +340,7 @@ fn main() -> io::Result<()> {
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.20", features = ["tokio"] }
+qubit-io = { version = "0.21", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 ```
 

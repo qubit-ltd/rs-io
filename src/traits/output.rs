@@ -95,6 +95,41 @@ pub trait Output {
     /// The item type written to this output.
     type Item;
 
+    /// Reports how many items were accepted when a write returned `error`.
+    ///
+    /// The default treats every error except `Interrupted` as having unknown
+    /// effects, preserving the recovery behavior of existing implementations.
+    /// Override this only when the implementation can prove that the returned
+    /// count is the exact accepted prefix for this failed call. In particular,
+    /// returning `Some(0)` promises that no item was accepted. Adapters that
+    /// forward writes should forward this result when their own write path
+    /// preserves the underlying error and requested range.
+    ///
+    /// For example, an implementation may return
+    /// `(error.kind() == ErrorKind::BrokenPipe).then_some(0)` only when its
+    /// `BrokenPipe` path guarantees that the call accepted no items. An
+    /// implementation that cannot make that guarantee should use the default
+    /// or return `None`.
+    ///
+    /// # Parameters
+    ///
+    /// * `error` - Error returned by the immediately preceding write call.
+    /// * `requested` - Number of items offered by that call.
+    ///
+    /// # Returns
+    ///
+    /// `Some(n)` when exactly `n` leading items were accepted, where
+    /// `n <= requested`; `None` when the effects are unknown.
+    #[inline]
+    fn write_error_progress(&self, error: &Error, requested: usize) -> Option<usize> {
+        let _ = requested;
+        if error.kind() == ErrorKind::Interrupted {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
     /// Converts this byte output into a standard library writer.
     ///
     /// The conversion only wraps `self`; it performs no I/O, flush, or
@@ -173,8 +208,10 @@ pub trait Output {
     /// prefix was accepted, return `Ok(n)` for it and report a later error on a
     /// subsequent call. A later aggregate error does not undo successful
     /// earlier calls. Errors with applied or uncertain side effects must not
-    /// be represented as retryable `Interrupted` solely to request a retry;
-    /// the adapter or caller must choose a policy for those effects.
+    /// be represented as retryable `Interrupted` solely to request a retry.
+    /// Implementations that can establish exact progress for other errors may
+    /// report it through [`Output::write_error_progress`]; otherwise callers
+    /// must treat the effects as unknown.
     ///
     /// # Safety
     ///

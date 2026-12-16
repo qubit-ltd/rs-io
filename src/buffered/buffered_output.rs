@@ -777,20 +777,33 @@ where
             // range maintained by `Buffer`.
             self.recovery_indeterminate = true;
             let result = unsafe { self.inner.write_unchecked(self.buffer.data(), position, available) };
-            let result = self.finish_inner_write(result, available);
             match result {
                 Ok(0) => {
+                    self.recovery_indeterminate = false;
                     self.buffer.compact();
                     return Err(Error::new(ErrorKind::WriteZero, "failed to write buffered data"));
                 }
                 Ok(written) => {
+                    validate_write_count(written, available)?;
+                    self.recovery_indeterminate = false;
                     // SAFETY: The validated count is in `0..=available`.
                     unsafe {
                         self.buffer.consume(written);
                     }
                 }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    self.recovery_indeterminate = false;
+                }
                 Err(error) => {
+                    let accepted = self.inner.write_error_progress(&error, available);
+                    if let Some(written) = accepted.filter(|written| *written <= available) {
+                        // SAFETY: The implementation confirmed this accepted
+                        // prefix and the count is within the offered range.
+                        unsafe {
+                            self.buffer.consume(written);
+                        }
+                        self.recovery_indeterminate = false;
+                    }
                     self.buffer.compact();
                     return Err(error);
                 }
@@ -887,7 +900,16 @@ where
                 self.recovery_indeterminate = false;
                 Err(error)
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                if self
+                    .inner
+                    .write_error_progress(&error, count)
+                    .is_some_and(|written| written <= count)
+                {
+                    self.recovery_indeterminate = false;
+                }
+                Err(error)
+            }
         }
     }
 

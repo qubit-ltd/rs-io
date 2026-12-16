@@ -42,7 +42,7 @@ adapter or digest dependency.
 
 ```toml
 [dependencies]
-qubit-io = "0.20"
+qubit-io = "0.21"
 ```
 
 ## Quick start: process business records
@@ -319,7 +319,7 @@ For a SHA-256 fingerprint, enable `digest` and add a compatible algorithm:
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.20", features = ["digest"] }
+qubit-io = { version = "0.21", features = ["digest"] }
 sha2 = "0.11"
 ```
 
@@ -376,7 +376,7 @@ Tokio:
 
 ```toml
 [dependencies]
-qubit-io = { version = "0.20", features = ["tokio"] }
+qubit-io = { version = "0.21", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 ```
 

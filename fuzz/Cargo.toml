@@ -13,7 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "^0.4"
 qubit-atomic = "^0.19"
-qubit-io = { version = "^0.20", path = "../" }
+qubit-io = { version = "^0.21", path = "../" }
 
 [[bin]]
 name = "buffer_state"
