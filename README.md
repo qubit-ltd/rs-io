@@ -305,14 +305,18 @@ draining buffered items or `write_fully` converts `Ok(0)` to `WriteZero` only
 when more progress is required. When `write_fully` bypasses the buffer, its
 request remains with the caller; the same applies to a direct large `write`,
 whose source slice is not stored in recovery state. When draining buffered
-items, the unwritten suffix remains `Pending`. A directly returned non-`Interrupted` write error,
-including `WriteZero`, an impossible count, or an unwind during write, flush,
-position query, or seek makes recovery indeterminate. Normally returned flush,
-position, and seek errors do not themselves change recovery status. Ordinary
+items, the unwritten suffix remains `Pending`. A normally returned write
+error with valid `Exact` progress, including a direct `WriteZero/Exact(0)` or
+partial `Exact` report, leaves the exact unsent window `Pending`; `AtLeast`, an impossible count, or an unwind during
+write, flush, position query, or seek makes recovery indeterminate. If draining
+returns `Ok(0)`, the wrapper-generated `WriteZero` records known progress and
+keeps the suffix `Pending`. The zero-progress rule applies to one transfer;
+the flush stage follows its own progress contract, and an ordinary returned
+flush, position, or seek error does not itself change recovery status. Ordinary
 seeking drains first; `Current(0)` does not. Reconcile external effects before
 replaying retained items, even when the buffer is empty. Async `into_parts()`
-returns `(inner, BufferedOutputRecovery<item>)`; only `Pending` establishes that
-the window is the exact unsent suffix, and an empty `Pending` needs no replay.
+returns `(inner, BufferedOutputRecovery<item>)`; only `Pending` establishes that the window is the exact unsent suffix, and an
+empty `Pending` needs no replay and permits continuing with later writes.
 `Indeterminate` requires reconciliation even when empty. Async buffering does
 not latch panic poisoning: if an inner I/O call panics and the application
 catches it, reconcile external effects regardless of the returned window.
