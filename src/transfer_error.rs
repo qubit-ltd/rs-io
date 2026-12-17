@@ -625,11 +625,8 @@ impl TransferError {
                 .and_then(|source| source.downcast_ref::<FlushDiagnostic>()),
             Self::Drain { cause, .. } => return cause.flush_delegate_progress(),
             Self::RecoveryRequired { cause, .. } => return cause.flush_delegate_progress(),
-            Self::Mirror { primary, branch, .. } => {
-                return primary
-                    .as_deref()
-                    .and_then(Self::flush_delegate_progress)
-                    .or_else(|| branch.as_deref().and_then(Self::flush_delegate_progress));
+            Self::Mirror { primary, .. } => {
+                return primary.as_deref().and_then(Self::flush_delegate_progress);
             }
         }?;
         diagnostic
@@ -953,10 +950,39 @@ impl Error for TransferError {
 mod tests {
     use std::error::Error as StdError;
     use std::io::Error;
+    use std::io::ErrorKind;
     use std::sync::Arc;
 
+    use super::flush_diagnostic::FlushDiagnostic;
     use super::TransferError;
     use crate::TransferProgress;
+
+    #[test]
+    fn test_mirror_flush_progress_ignores_branch_overlap_diagnostic() {
+        let primary = TransferError::from_io(Error::other("primary failure"), TransferProgress::Exact(4));
+        let branch = TransferError::from_io(
+            Error::new(
+                ErrorKind::Other,
+                FlushDiagnostic {
+                    cause: Box::new(TransferError::from_io(
+                        Error::other("branch delegate failure"),
+                        TransferProgress::Exact(2),
+                    )),
+                    overlaps_delivered: true,
+                },
+            ),
+            TransferProgress::Exact(2),
+        );
+        let mirror = TransferError::mirror(
+            Some(primary),
+            Some(branch),
+            TransferProgress::Exact(4),
+            TransferProgress::Exact(2),
+        )
+        .expect("both mirror causes are present");
+
+        assert_eq!(TransferProgress::Exact(8), mirror.flush_progress_after_drain(4));
+    }
 
     #[test]
     fn test_close_details_reads_drain_progress_from_shared_cause() {
