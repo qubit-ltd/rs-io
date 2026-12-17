@@ -187,6 +187,64 @@ struct ChunkInput {
     chunks: VecDeque<Vec<u16>>,
 }
 
+struct ProgressFailureInput {
+    chunks: VecDeque<Vec<u16>>,
+    failed: bool,
+}
+
+#[derive(Debug)]
+struct CustomReadPayload;
+
+impl std::fmt::Display for CustomReadPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("custom read payload")
+    }
+}
+
+impl std::error::Error for CustomReadPayload {}
+
+struct CustomFailureInput;
+
+impl Input for CustomFailureInput {
+    type Item = u16;
+
+    unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> TransferResult<usize> {
+        Err(qubit_io::TransferError::from_io(
+            Error::new(ErrorKind::Other, CustomReadPayload),
+            qubit_io::TransferProgress::Exact(0),
+        ))
+    }
+}
+
+impl ProgressFailureInput {
+    fn new(chunks: Vec<Vec<u16>>) -> Self {
+        Self { chunks: VecDeque::from(chunks), failed: false }
+    }
+}
+
+impl Input for ProgressFailureInput {
+    type Item = u16;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u16], index: usize, count: usize) -> TransferResult<usize> {
+        if let Some(chunk) = self.chunks.pop_front() {
+            let read = count.min(chunk.len());
+            output[index..index + read].copy_from_slice(&chunk[..read]);
+            if read < chunk.len() {
+                self.chunks.push_front(chunk[read..].to_vec());
+            }
+            return Ok(read);
+        }
+        if !self.failed {
+            self.failed = true;
+            return Err(qubit_io::TransferError::from_io(
+                Error::from_raw_os_error(5),
+                qubit_io::TransferProgress::Exact(2),
+            ));
+        }
+        Ok(0)
+    }
+}
+
 struct EofThenInput {
     calls: usize,
     error_after_eof: bool,
@@ -306,6 +364,27 @@ impl Input for EventInput {
 struct EventOutput {
     values: Vec<u16>,
     events: Rc<RefCell<Vec<&'static str>>>,
+}
+
+#[derive(Default)]
+struct PartialAcceptOutput {
+    values: Vec<u16>,
+    accepted_once: bool,
+}
+
+impl Output for PartialAcceptOutput {
+    type Item = u16;
+
+    unsafe fn write_unchecked(&mut self, input: &[u16], index: usize, count: usize) -> TransferResult<usize> {
+        let accepted = if self.accepted_once { count } else { count.min(2) };
+        self.values.extend_from_slice(&input[index..index + accepted]);
+        self.accepted_once = true;
+        Ok(accepted)
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
 }
 
 impl Output for EventOutput {
@@ -985,6 +1064,63 @@ fn test_copy_input_to_output_at_most_keeps_forwarded_prefix_on_later_read_error(
     assert_eq!(qubit_io::TransferProgress::Exact(2), error.progress());
     assert_eq!("tail read failed", error.raw_io_error().unwrap().to_string());
     assert_eq!(output.values, [1, 2]);
+}
+
+#[test]
+fn test_copy_source_error_keeps_source_progress_in_cause_chain() {
+    let mut input = ProgressFailureInput::new(vec![vec![1, 2, 3, 4]]);
+    let mut output = CollectOutput::default();
+
+    let error = Streams::copy_input_to_output(&mut input, &mut output).unwrap_err();
+
+    assert_eq!(qubit_io::TransferProgress::Exact(4), error.progress());
+    assert_eq!([1, 2, 3, 4], output.values.as_slice());
+    let source = std::error::Error::source(&error).unwrap().source().unwrap();
+    let original = source.downcast_ref::<qubit_io::TransferError>().unwrap();
+    assert_eq!(qubit_io::TransferProgress::Exact(2), original.progress());
+    assert_eq!(Some(5), original.raw_io_error().unwrap().raw_os_error());
+}
+
+#[test]
+fn test_copy_end_limited_source_error_reports_no_destination_progress() {
+    let mut input = ProgressFailureInput::new(vec![vec![1, 2, 3, 4]]);
+    let mut output = CollectOutput::default();
+
+    let error = Streams::copy_input_to_output_end_limited(&mut input, &mut output, 8).unwrap_err();
+
+    assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
+    assert!(output.values.is_empty());
+    let source = std::error::Error::source(&error).unwrap().source().unwrap();
+    let original = source.downcast_ref::<qubit_io::TransferError>().unwrap();
+    assert_eq!(qubit_io::TransferProgress::Exact(6), original.progress());
+}
+
+#[test]
+fn test_copy_source_error_preserves_custom_cause_payload() {
+    let mut input = CustomFailureInput;
+    let mut output = CollectOutput::default();
+
+    let error = Streams::copy_input_to_output(&mut input, &mut output).unwrap_err();
+    let payload = error
+        .raw_io_error()
+        .and_then(Error::get_ref)
+        .and_then(|cause| cause.downcast_ref::<CustomReadPayload>());
+
+    assert!(payload.is_some());
+}
+
+#[test]
+fn test_copy_partial_target_acceptance_then_source_failure_reports_delivered_prefix() {
+    let mut input = ProgressFailureInput::new(vec![vec![1, 2, 3, 4]]);
+    let mut output = PartialAcceptOutput::default();
+
+    let error = Streams::copy_input_to_output_at_most(&mut input, &mut output, 8).unwrap_err();
+
+    assert_eq!(qubit_io::TransferProgress::Exact(4), error.progress());
+    assert_eq!([1, 2, 3, 4], output.values.as_slice());
+    let source = std::error::Error::source(&error).unwrap().source().unwrap();
+    let original = source.downcast_ref::<qubit_io::TransferError>().unwrap();
+    assert_eq!(qubit_io::TransferProgress::Exact(2), original.progress());
 }
 
 #[test]
