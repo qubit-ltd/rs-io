@@ -254,8 +254,11 @@ where
     /// Returns the wrapped output and a [`BufferedOutputRecovery`] value.
     ///
     /// `Pending(buffer)` contains exactly the unsent suffix; an empty `Pending`
-    /// window may be retried or needs no replay. `Indeterminate(buffer)` means
-    /// delivery must be reconciled before replay, even when the buffer is
+    /// window may be retried or needs no replay. A large write that bypasses
+    /// the buffer remains caller-owned: use its reported progress to identify
+    /// any unsent suffix, which is not stored in this buffer.
+    /// `Indeterminate(buffer)` means delivery must be reconciled before replay,
+    /// even when the buffer is
     /// empty. Async buffering does not latch panic poisoning: if an inner I/O
     /// call panicked and the panic was caught, reconcile external effects
     /// regardless of the returned window. The returned wrapper state is
