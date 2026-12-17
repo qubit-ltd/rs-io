@@ -16,7 +16,7 @@ use std::task::Poll;
 use super::read_fully_future::MAX_READY_OPERATIONS_PER_POLL;
 use crate::AsyncOutput;
 use crate::TransferResult;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_write_count;
 
 /// Future that writes every item from its source slice.
@@ -191,7 +191,7 @@ where
                 Poll::Ready(Err(error)) => {
                     this.completed = true;
                     return Poll::Ready(Err(
-                        normalize_async_transfer_error(error).with_accumulated_progress(this.written, requested)
+                        normalize_async_poll_error(error).with_accumulated_progress(this.written, requested)
                     ));
                 }
                 Poll::Pending => return Poll::Pending,

@@ -13,7 +13,7 @@ use std::task::Poll;
 
 use crate::AsyncInput;
 use crate::TransferResult;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_read_count;
 
 /// Future for one [`AsyncInput`] read operation.
@@ -140,7 +140,7 @@ where
         let requested = this.output.len();
         let result = this.input.as_mut().poll_read(cx, this.output);
         let result = result.map(|result| {
-            result.map_err(normalize_async_transfer_error).and_then(|read| {
+            result.map_err(normalize_async_poll_error).and_then(|read| {
                 validate_read_count(read, requested)
                     .map_err(|error| crate::TransferError::from_io(error, crate::TransferProgress::AtLeast(0)))?;
                 Ok(read)
