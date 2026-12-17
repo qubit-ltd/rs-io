@@ -11,6 +11,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncClose;
+use crate::AsyncDrainState;
 use crate::AsyncOutput;
 use crate::TransferError;
 use crate::TransferProgress;
@@ -304,6 +305,24 @@ where
         delivered: &mut usize,
     ) -> Poll<TransferResult<()>> {
         self.get_pin_mut().poll_drain_buffer(cx, delivered)
+    }
+
+    /// Forwards layered buffered delivery with per-layer operation state.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `state`: Operation-owned progress for this output and wrapped layers.
+    ///
+    /// # Returns
+    ///
+    /// Returns the wrapped output's drain result and deepest-layer progress.
+    fn poll_drain_buffer_with_state(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        state: &mut AsyncDrainState,
+    ) -> Poll<TransferResult<()>> {
+        self.get_pin_mut().poll_drain_buffer_with_state(cx, state)
     }
 }
 

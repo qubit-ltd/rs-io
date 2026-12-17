@@ -14,6 +14,7 @@ use std::task::Poll;
 
 use crate::AsyncByteOutput;
 use crate::AsyncClose;
+use crate::AsyncDrainState;
 use crate::AsyncOutput;
 use crate::TransferError;
 use crate::TransferProgress;
@@ -382,5 +383,51 @@ where
         unsafe { Pin::new_unchecked(&mut this.inner) }
             .poll_flush(cx)
             .map(|result| result.map_err(normalize_async_transfer_error))
+    }
+
+    /// Forwards the legacy buffered-delivery hook and operation counter.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `delivered`: Count of items already confirmed by this operation.
+    ///
+    /// # Returns
+    ///
+    /// Returns the wrapped output's drain result without resetting its count.
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        // SAFETY: `inner` is never moved while projecting this pinned wrapper.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: The pinned wrapper keeps `inner` at a stable address.
+        unsafe { Pin::new_unchecked(&mut this.inner) }.poll_drain_buffer(cx, delivered)
+    }
+
+    /// Forwards layered buffered delivery with per-layer operation state.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `state`: Operation-owned progress for this output and wrapped layers.
+    ///
+    /// # Returns
+    ///
+    /// Returns the wrapped output's drain result and deepest-layer progress.
+    fn poll_drain_buffer_with_state(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        state: &mut AsyncDrainState,
+    ) -> Poll<TransferResult<()>> {
+        // SAFETY: The pinned wrapper keeps `inner` at a stable address.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `inner` is never moved while projecting this pinned wrapper.
+        let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
+        let inner_state = state.inner();
+        let result = inner.poll_drain_buffer_with_state(cx, inner_state);
+        state.deepest_delivered = inner_state.deepest_delivered;
+        result
     }
 }
