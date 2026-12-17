@@ -120,12 +120,6 @@ where
     inner: O,
     /// Storage retaining accepted but undelivered items.
     buffer: Buffer<O::Item>,
-    /// Confirmed buffered items written during a drain spanning `Pending`
-    /// polls.
-    drain_progress: usize,
-    /// Confirmed buffered items written before the active flush reaches inner
-    /// flush.
-    flush_progress: usize,
     /// Whether uncertain write effects require explicit reconciliation.
     recovery_indeterminate: bool,
     /// Failure explaining the indeterminate output state.
@@ -184,8 +178,6 @@ where
         Self {
             inner,
             buffer: Buffer::with_capacity(capacity),
-            drain_progress: 0,
-            flush_progress: 0,
             recovery_indeterminate: false,
             recovery_cause: None,
         }
@@ -216,8 +208,6 @@ where
         Ok(Self {
             inner,
             buffer: Buffer::try_with_capacity(capacity)?,
-            drain_progress: 0,
-            flush_progress: 0,
             recovery_indeterminate: false,
             recovery_cause: None,
         })
@@ -486,7 +476,11 @@ where
             )));
         }
         if self.as_ref().get_ref().buffer.spare_capacity() < count {
-            return self.as_mut().poll_drain_buffer(cx).map(|result| result.map(|_| ()));
+            let mut delivered = 0;
+            return self
+                .as_mut()
+                .poll_drain_pending(cx, &mut delivered)
+                .map(|result| result.map(|_| ()));
         }
         Poll::Ready(Ok(()))
     }
@@ -508,7 +502,11 @@ where
     /// pending item. `WouldBlock` and `Interrupted` from the inner output are
     /// normalized to [`io::ErrorKind::InvalidData`] with the original error in
     /// the cause chain. Other errors are returned unchanged.
-    fn poll_drain_buffer(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<usize>> {
+    fn poll_drain_pending(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
         if let Some(error) = self.as_ref().get_ref().recovery_error() {
             return Poll::Ready(Err(error));
         }
@@ -525,16 +523,14 @@ where
             };
             match result {
                 Poll::Ready(Ok(0)) => {
-                    let delivered = this.drain_progress;
-                    this.drain_progress = 0;
                     return Poll::Ready(Err(TransferError::from_io(
                         io::ErrorKind::WriteZero.into(),
-                        TransferProgress::Exact(delivered),
+                        TransferProgress::Exact(*delivered),
                     )));
                 }
                 Poll::Ready(Ok(written)) => {
                     if let Err(error) = validate_write_count(written, this.buffer.available()) {
-                        let cause = TransferError::from_io(error, TransferProgress::AtLeast(this.drain_progress));
+                        let cause = TransferError::from_io(error, TransferProgress::AtLeast(*delivered));
                         this.mark_recovery_indeterminate(&cause);
                         return Poll::Ready(Err(cause));
                     }
@@ -543,7 +539,7 @@ where
                     unsafe {
                         this.buffer.consume(written);
                     }
-                    this.drain_progress += written;
+                    *delivered = delivered.saturating_add(written);
                     ready_operations += 1;
                     if !this.buffer.is_empty() && ready_operations >= MAX_READY_OPERATIONS_PER_POLL {
                         cx.waker().wake_by_ref();
@@ -560,7 +556,7 @@ where
                         _ => {
                             let cause = TransferError::from_io(
                                 Error::new(ErrorKind::InvalidData, error),
-                                TransferProgress::AtLeast(this.drain_progress),
+                                TransferProgress::AtLeast(*delivered),
                             );
                             this.mark_recovery_indeterminate(&cause);
                             return Poll::Ready(Err(cause));
@@ -572,8 +568,10 @@ where
                             this.buffer.consume(progress);
                         }
                     }
-                    let error = error.with_accumulated_progress(this.drain_progress, requested);
-                    this.drain_progress = 0;
+                    let error = error.with_accumulated_progress(*delivered, requested);
+                    *delivered = match error.progress() {
+                        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                    };
                     if !async_error_is_determinate(&error) {
                         this.mark_recovery_indeterminate(&error);
                         return Poll::Ready(Err(error));
@@ -584,8 +582,7 @@ where
             }
         }
         this.buffer.clear();
-        let drained = std::mem::take(&mut this.drain_progress);
-        Poll::Ready(Ok(drained))
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -731,6 +728,15 @@ where
         true
     }
 
+    /// Drains pending buffered items into an operation-owned progress count.
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        self.poll_drain_pending(cx, delivered)
+    }
+
     /// Polls one write through the retained item buffer.
     ///
     /// A zero-length request completes immediately. The method first uses
@@ -795,8 +801,9 @@ where
             return Poll::Ready(Ok(count));
         }
 
-        match self.as_mut().poll_drain_buffer(cx) {
-            Poll::Ready(Ok(_)) => {}
+        let mut delivered = 0;
+        match self.as_mut().poll_drain_pending(cx, &mut delivered) {
+            Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(error)) => {
                 return Poll::Ready(Err(TransferError::drain(error, TransferProgress::Exact(0))));
             }
@@ -862,12 +869,9 @@ where
         if let Some(error) = self.as_ref().get_ref().recovery_error() {
             return Poll::Ready(Err(error));
         }
-        match self.as_mut().poll_drain_buffer(cx) {
-            Poll::Ready(Ok(delivered)) => {
-                // SAFETY: Only the non-pinned progress counter is modified.
-                let this = unsafe { self.as_mut().get_unchecked_mut() };
-                this.flush_progress = this.flush_progress.saturating_add(delivered);
-            }
+        let mut delivered = 0;
+        match self.as_mut().poll_drain_pending(cx, &mut delivered) {
+            Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         }
@@ -876,11 +880,9 @@ where
         // SAFETY: `inner` remains pinned in place for this call.
         match unsafe { Pin::new_unchecked(&mut this.inner) }.poll_flush(cx) {
             Poll::Ready(Ok(())) => {
-                this.flush_progress = 0;
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
-                let delivered = std::mem::take(&mut this.flush_progress);
                 let error = normalize_async_transfer_error(error);
                 Poll::Ready(Err(TransferError::flush(
                     Error::new(error.kind(), error),
@@ -919,12 +921,9 @@ where
         if let Some(error) = self.as_ref().get_ref().recovery_error() {
             return Poll::Ready(Err(error));
         }
-        match self.as_mut().poll_drain_buffer(cx) {
-            Poll::Ready(Ok(delivered)) => {
-                // SAFETY: Only the non-pinned progress counter is modified.
-                let this = unsafe { self.as_mut().get_unchecked_mut() };
-                this.flush_progress = this.flush_progress.saturating_add(delivered);
-            }
+        let mut delivered = 0;
+        match self.as_mut().poll_drain_pending(cx, &mut delivered) {
+            Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         }
@@ -933,11 +932,9 @@ where
         // SAFETY: `inner` remains pinned in place for this call.
         match unsafe { Pin::new_unchecked(&mut this.inner) }.poll_close(cx) {
             Poll::Ready(Ok(())) => {
-                this.flush_progress = 0;
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
-                let delivered = std::mem::take(&mut this.flush_progress);
                 let error = normalize_async_transfer_error(error);
                 Poll::Ready(Err(TransferError::from_io(
                     Error::new(error.kind(), error),
