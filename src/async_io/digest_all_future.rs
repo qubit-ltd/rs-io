@@ -18,19 +18,37 @@ use digest::Output;
 
 use crate::AsyncByteInput;
 use crate::DEFAULT_COPY_BUFFER_SIZE;
+use crate::TransferProgress;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
 use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_read_count;
-use crate::TransferProgress;
 
 /// Adds newly confirmed digest input bytes without wrapping the progress count.
+///
+/// # Parameters
+///
+/// - `progress`: Confirmed count and its current certainty.
+/// - `read`: Newly confirmed byte count.
+///
+/// # Returns
+///
+/// The safely accumulated progress, saturating at `AtLeast(usize::MAX)`.
 fn add_confirmed_bytes(progress: TransferProgress, read: usize) -> TransferProgress {
     progress
         .checked_add(TransferProgress::Exact(read))
         .unwrap_or(TransferProgress::AtLeast(usize::MAX))
 }
 
-/// Converts confirmed digest progress into the lower bound for an uncertain step.
+/// Converts confirmed digest progress into the lower bound for an uncertain
+/// step.
+///
+/// # Parameters
+///
+/// - `progress`: Confirmed digest byte count.
+///
+/// # Returns
+///
+/// The same count with lower-bound certainty.
 fn lower_bound(progress: TransferProgress) -> TransferProgress {
     match progress {
         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => TransferProgress::AtLeast(count),
@@ -187,10 +205,7 @@ where
                 Poll::Ready(Ok(read)) => {
                     if let Err(error) = validate_read_count(read, this.buffer.len()) {
                         this.hasher = None;
-                        return Poll::Ready(Err(crate::TransferError::from_io(
-                            error,
-                            lower_bound(this.bytes_read),
-                        )));
+                        return Poll::Ready(Err(crate::TransferError::from_io(error, lower_bound(this.bytes_read))));
                     }
                     this.hasher
                         .as_mut()
@@ -235,7 +250,7 @@ mod tests {
     use crate::TransferProgress;
 
     #[test]
-    fn digest_progress_saturates_and_retains_uncertainty() {
+    fn test_digest_progress_saturates_and_retains_uncertainty() {
         assert_eq!(
             add_confirmed_bytes(TransferProgress::Exact(usize::MAX - 1), 1),
             TransferProgress::Exact(usize::MAX),
@@ -270,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_future_preserves_saturated_prefix_on_later_error() {
+    fn test_digest_future_preserves_saturated_prefix_on_later_error() {
         let mut input = FailingInput;
         let mut future = DigestAllFuture::<_, Sha256>::new(Pin::new(&mut input));
         future.bytes_read = TransferProgress::AtLeast(usize::MAX);
@@ -303,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_future_preserves_saturated_prefix_on_later_overreport() {
+    fn test_digest_future_preserves_saturated_prefix_on_later_overreport() {
         let mut input = OverreportInput;
         let mut future = DigestAllFuture::<_, Sha256>::new(Pin::new(&mut input));
         future.bytes_read = TransferProgress::AtLeast(usize::MAX);

@@ -13,9 +13,14 @@ use std::task::Poll;
 
 use crate::AsyncClose;
 use crate::TransferResult;
+use crate::async_io::normalize_async_drain_error;
 use crate::async_io::normalize_async_poll_error;
 
-/// Future that closes an [`AsyncClose`] output.
+/// Future that drains buffered items and closes an [`AsyncClose`] output.
+///
+/// Confirmed buffered delivery is retained across polls in this Future. If the
+/// Future is cancelled, its operation count is discarded with it. A close
+/// failure keeps the close poll's own progress coordinate.
 ///
 /// # Panics
 ///
@@ -92,6 +97,8 @@ where
 {
     /// Output being closed.
     output: Pin<&'a mut O>,
+    /// Number of buffered items delivered by this close operation.
+    delivered: usize,
     /// Whether the close operation has completed.
     completed: bool,
 }
@@ -113,6 +120,7 @@ where
     pub const fn new(output: Pin<&'a mut O>) -> Self {
         Self {
             output,
+            delivered: 0,
             completed: false,
         }
     }
@@ -148,6 +156,14 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         assert!(!this.completed, "CloseFuture polled after completion");
+        match this.output.as_mut().poll_drain_buffer(cx, &mut this.delivered) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                this.completed = true;
+                return Poll::Ready(Err(normalize_async_drain_error(error, this.delivered)));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
         let result = this
             .output
             .as_mut()

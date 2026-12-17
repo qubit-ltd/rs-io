@@ -161,6 +161,46 @@ pub trait AsyncOutput {
         }
     }
 
+    /// Polls delivery of buffered items without performing the final flush.
+    ///
+    /// `delivered` is owned by the operation driving this method. An
+    /// implementation that drains buffered items adds each newly confirmed
+    /// item to it exactly once, including before returning [`Poll::Pending`].
+    /// The caller may retain the count across polls and discard it when the
+    /// operation is cancelled. Implementations must not retain this reference
+    /// or operation count after returning.
+    ///
+    /// The default is for outputs without an internal drain phase: it resets
+    /// `delivered` to zero and completes immediately.
+    /// Overrides preserve the incoming count and add only newly confirmed
+    /// deliveries to it.
+    ///
+    /// # Parameters
+    ///
+    /// * `cx` - Task context used to register interest when delivery is
+    ///   pending.
+    /// * `delivered` - Operation-owned count of items confirmed delivered while
+    ///   draining.
+    ///
+    /// # Returns
+    ///
+    /// [`Poll::Pending`] while buffered delivery is incomplete, or a ready
+    /// result after delivery finishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured error if buffered delivery fails.
+    #[inline]
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        let _ = cx;
+        *delivered = 0;
+        Poll::Ready(Ok(()))
+    }
+
     /// Polls the flushing of internally buffered items.
     ///
     /// # Parameters
