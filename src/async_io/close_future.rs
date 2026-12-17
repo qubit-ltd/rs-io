@@ -195,21 +195,30 @@ where
         }
         let result = this.output.as_mut().poll_close(cx).map(|result| {
             result.map_err(|error| {
-                let close_error = normalize_async_poll_error(error);
-                if close_error.is_pre_close_failure() {
-                    return TransferError::drain(close_error, TransferProgress::Exact(this.drain_state.delivered));
+                if error.is_pre_close_failure() {
+                    let error = normalize_async_poll_error(error);
+                    return TransferError::drain(error, TransferProgress::Exact(this.drain_state.delivered));
                 }
-                let close_progress = close_error.progress();
+                let close_kind = error.kind();
                 let mut deliveries = Vec::new();
                 collect_completed_buffer_deliveries(&this.drain_state, &mut deliveries);
-                let mut close_error = close_error;
-                close_error.restore_close_buffer_deliveries(&deliveries);
+                let normalized_error = normalize_async_poll_error(error);
+                let normalized_progress = normalized_error.progress();
+                let normalized_kind = normalized_error.kind();
+                let mut close_error = normalized_error;
+                if normalized_progress != TransferProgress::Exact(0) || normalized_kind != close_kind {
+                    for delivered in deliveries.iter().rev() {
+                        close_error = TransferError::close_failure(TransferProgress::Exact(*delivered), close_error);
+                    }
+                } else {
+                    close_error.restore_close_buffer_deliveries(&deliveries);
+                }
                 let delivered = deliveries.first().copied().unwrap_or(this.drain_state.delivered);
                 let details = TransferError::close_failure(TransferProgress::Exact(delivered), close_error);
-                if close_progress == TransferProgress::Exact(0) {
+                if normalized_progress == TransferProgress::Exact(0) {
                     details
                 } else {
-                    TransferError::from_shared_cause(Arc::new(details), close_progress)
+                    TransferError::from_shared_cause(Arc::new(details), normalized_progress)
                 }
             })
         });

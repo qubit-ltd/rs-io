@@ -1849,6 +1849,52 @@ fn test_named_nested_close_reports_completed_inner_drain() {
 }
 
 #[test]
+fn test_named_nested_close_preserves_details_after_invalid_terminal_report() {
+    let (inner, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Pending, DrainStep::Accept(1)],
+        false,
+        false,
+    );
+    let inner_output = *Pin::into_inner(inner);
+    let mut output = std::pin::pin!(AsyncBufferedOutput::with_capacity(inner_output, 8));
+    assert!(matches!(
+        unsafe {
+            Pin::new(output.as_mut().get_unchecked_mut().inner_mut())
+                .poll_write_unchecked(&mut context(), b"ab", 0, 2)
+        },
+        Poll::Ready(Ok(2))
+    ));
+    state.borrow_mut().unknown_close_report = true;
+
+    assert!(output.as_ref().get_ref().pending().is_empty());
+    assert_eq!(b"ab", output.as_ref().get_ref().inner().pending());
+    let error = {
+        let future = output.as_mut().get_mut().close_async();
+        let mut future = std::pin::pin!(future);
+        assert!(matches!(Future::poll(future.as_mut(), &mut context()), Poll::Pending));
+        match Future::poll(future.as_mut(), &mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("nested close should reject the invalid terminal report: {other:?}"),
+        }
+    };
+
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    let (summary_delivered, outer_error) = error.close_details().expect("operation close summary");
+    assert_eq!(TransferProgress::Exact(0), summary_delivered);
+    let (outer_delivered, inner_error) = outer_error.close_details().expect("outer buffer close details");
+    assert_eq!(TransferProgress::Exact(0), outer_delivered);
+    let (inner_delivered, close_error) = inner_error.close_details().expect("inner buffer close details");
+    assert_eq!(TransferProgress::Exact(2), inner_delivered);
+    assert_eq!(io::ErrorKind::InvalidData, close_error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), close_error.progress());
+    assert!(error_chain_contains(close_error, "scripted invalid close report"));
+    assert!(error_chain_contains(&error, "scripted invalid close report"));
+    assert_eq!(b"ab", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
 fn test_named_nested_close_counts_outer_pending_data_before_close_failure() {
     let (inner, state) = drain_accounting_output(vec![DrainStep::Pending, DrainStep::Accept(usize::MAX)], false, true);
     let mut inner_output = Box::pin(*Pin::into_inner(inner));
