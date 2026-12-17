@@ -384,7 +384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 
-输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。`Pending` 表示依据正常返回的写入结果尚未报告写出的窗口；`Indeterminate` 表示底层写入返回非 `Interrupted` 错误或不可能的计数，或写入、flush、位置查询、seek 调用 unwind。此类调用可能已产生外部副作用，因此不能盲目重放。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
+输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。底层写入正常返回且带有有效 `Exact` 进度的错误后，`Pending` 恰好包含未发送的后缀：例如直接返回 `WriteZero/Exact(0)` 会保留整个窗口；`Exact(2)` 会移除已确认的前两个元素，并保留其余后缀。若报告为 `AtLeast`、底层计数不可能，或写入、flush、位置查询、seek 调用 unwind，则状态为 `Indeterminate`；重放前应核对外部副作用。正常返回的 flush、位置查询或 seek 错误本身不会使恢复状态变为不确定。若 seek 前先排空待写数据，排空错误遵循上述写入进度规则。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
 
 ```rust
 use std::io::{self, Cursor};
