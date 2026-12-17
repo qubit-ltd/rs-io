@@ -322,9 +322,19 @@ not latch panic poisoning: if an inner I/O call panics and the application
 catches it, reconcile external effects regardless of the returned window.
 Async drain errors preserve confirmed prefixes: `Exact` leaves a determinate
 suffix, while `AtLeast` requires reconciling the destination before replay. In
-async operations, `Exact(n)` can include earlier successful polls; a compliant
-failing poll itself contributes `Exact(0)`, while an invalid positive error
-report is normalized to `InvalidData`/`AtLeast(0)`. `Pending` adds no progress.
+For a single async read or write primitive request, `Pending` transfers no
+items, a compliant error reports `Exact(0)`, and an invalid positive or
+uncertain error report is normalized to `InvalidData`/`AtLeast(0)`. This rule
+does not reset progress from earlier polls in a drain operation: confirmed
+drain progress is retained across `Pending`. A bare `poll_flush` error reports
+the final flush stage and may count this layer's handoff while keeping a
+delegate's progress in its cause. For example, a buffered flush that writes
+`b`, then gets `WriteZero`, reports `Exact(1)` with `cd` still pending. A close
+failure is measured for the actual close call separately from earlier drain
+progress; a named `CloseFuture` retains that drain progress across `Pending`.
+An aggregate async operation's `Exact(n)` can include earlier successful
+polls; an invalid positive error report from a single primitive is normalized
+as described above.
 Sync trackers likewise account for confirmed error prefixes; an `AtLeast` suffix
 remains unknown. Counting wrappers' `into_inner()` returns only the stream.
 Checksum and digest `into_parts()` returns `(inner, hasher)` without a latched

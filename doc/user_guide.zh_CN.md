@@ -953,7 +953,7 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 `InputRef`/`OutputRef` 用于同步借用；拥有的异步 boxed 边界可使用 `BoxAsyncInput`、`BoxAsyncOutput`。已经固定的值应继续保持其固定状态，不应为取得所有权而移动底层 `!Unpin` 值。
 
-符合合同的单次底层 poll 错误进度为 `Exact(0)`；`Pending` 也不传输元素。若安全 poll 覆写在错误时报告正进度，库会将无效报告规范化为 `InvalidData` 和 `AtLeast(0)`，因为失败 poll 的副作用不确定。聚合 future 报错前可能已经有过成功 poll，因此整体进度会包含此前确认的前缀；若失败 poll 不确定，则为 `AtLeast(n)`。`Exact(n)` 表示完整前缀已确认；`AtLeast(n)` 只确认一个下界，剩余效果未知。轮询期间可保留具名 future，并在取消前查看 `items_read()` 或 `items_written()`；错误后再检查 `progress()`，存在未知后缀时先核对外部状态再重试。库提供的 future 和缓冲 refill/drain 辅助入口会将安全 poll 覆写返回的 `WouldBlock`、`Interrupted` 规范化为 `InvalidData`，并在原因链中保留原错误；它们不会重试，也不会撤销已有副作用。自定义覆写仍须正确处理就绪状态和中断。需要取消并恢复时，先保留具名 future，在丢弃前读取 `items_read()` 或 `items_written()`；读取进度不是协议解析状态，应用仍要维护消息或批次状态，不能从头重试并假设没有副作用。
+对单次异步读写 primitive 请求，符合合同的错误进度为 `Exact(0)`；`Pending` 不传输该请求中的元素。若安全 poll 覆写在错误时报告正进度或不确定进度，库会将无效报告规范化为 `InvalidData` 和 `AtLeast(0)`，因为失败 poll 的副作用不确定。这些规则只针对单次 primitive 请求，不适用于整个排空或刷新操作：已确认的排空进度会跨 `Pending` 保留。裸 `poll_flush` 的错误报告最终刷新阶段的进度，可能计入本层交接量，而底层委托进度保留在结构化原因中。例如，缓冲刷新写出 `b` 后遇到 `WriteZero`，报告 `Exact(1)`，`cd` 仍待发送。关闭失败只计量实际关闭调用，先前排空进度另行记录；具名 `CloseFuture` 会跨 `Pending` 保留排空进度。聚合 future 报错前可能已经有过成功 poll，因此整体进度会包含此前确认的前缀；若失败 poll 不确定，则为 `AtLeast(n)`。`Exact(n)` 表示完整前缀已确认；`AtLeast(n)` 只确认一个下界，剩余效果未知。轮询期间可保留具名 future，并在取消前查看 `items_read()` 或 `items_written()`；错误后再检查 `progress()`，存在未知后缀时先核对外部状态再重试。库提供的 future 和缓冲 refill/drain 辅助入口会将安全 poll 覆写返回的 `WouldBlock`、`Interrupted` 规范化为 `InvalidData`，并在原因链中保留原错误；它们不会重试，也不会撤销已有副作用。自定义覆写仍须正确处理就绪状态和中断。需要取消并恢复时，先保留具名 future，在丢弃前读取 `items_read()` 或 `items_written()`；读取进度不是协议解析状态，应用仍要维护消息或批次状态，不能从头重试并假设没有副作用。
 
 异步摘要还提供 `AsyncDigestInput::<_, D>::digest_all(input.as_mut())`，接收 `Pin<&mut I>`，返回 `DigestAllFuture`。它在多次 poll 间保留状态，每次 poll 最多进行 64 次成功读取后让出执行机会；取消会丢弃部分摘要，输入位置保留。完成后再次 poll 会 panic。异步摘要包装器支持底层 `!Unpin`；获取快照可通过共享引用，消费型 `finalize()` 则需要包装器所有权。
 
@@ -981,7 +981,7 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 - 空读写请求立即返回 `Ready(Ok(0))`。
 - 尚不能推进时，先注册当前 waker 的通知机制，再返回 `Pending`；不能只返回 `Pending` 而无人唤醒。
-- 单次 poll 的 `Pending` 和错误不传输元素，部分成功应返回 `Ready(Ok(n))`。
+- 单次读写 primitive poll 返回 `Pending` 或错误时，该请求不传输元素。部分成功应返回 `Ready(Ok(n))`；排空和刷新操作遵循各自的进度规则。
 - `WouldBlock` 应转成就绪等待，`Interrupted` 在实现内部处理，不能穿过异步边界；安全入口和相关包装器会把这两类契约违规错误转为 `InvalidData`，保留原错误作为原因。
 - 尊重 pinning，不移动已固定的内部值。支持 `!Unpin` 时必须正确处理字段投影。
 
