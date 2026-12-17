@@ -319,8 +319,9 @@ fn main() -> TransferResult<()> {
 `digest_all` 使用固定大小的缓冲，从当前位置读到 EOF。只有从输入起点开始读取，
 得到的才是完整原始输入的指纹。同步摘要和校验和包装器会在返回错误前累计 `Exact` 或
 `AtLeast` 确认的前缀；未知后缀须先核对再重试。符合合同的单次异步 poll 错误为
-`Exact(0)`；无效正进度报告规范化为 `InvalidData`/`AtLeast(0)`。多轮操作可包含此前成功 poll
-确认的前缀，而 `Pending` 不增加字节。需要边传输边计算时，可使用 `DigestInput::new`
+`Exact(0)`；无效正进度报告规范化为 `InvalidData`/`AtLeast(0)`。这里的 `Pending` 和错误规则
+只针对单次读写 primitive 请求。多轮操作可包含此前成功 poll 确认的前缀；排空进度会跨
+`Pending` 保留。裸 `poll_flush` 报告最终刷新阶段的进度，可能包括本层交接量，委托层进度则在原因中；例如缓冲刷新写出 `b` 后遇到 `WriteZero`，报告 `Exact(1)`，`cd` 仍待发送。关闭失败只计量实际关闭调用，先前排空进度单独保留；具名 `CloseFuture` 会跨 `Pending` 累计排空进度。需要边传输边计算时，可使用 `DigestInput::new`
 或 `DigestOutput::new` 包装字节流。算法需要兼容 `digest` 0.11 接口，具体选择由应用决定。
 读取遇到 `Interrupted` 时会重试，并保留此前已累计的摘要；其他读取错误会直接返回，
 不提供部分摘要，输入位置也不会回退。
