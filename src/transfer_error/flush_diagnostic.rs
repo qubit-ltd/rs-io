@@ -20,6 +20,8 @@ pub(super) struct FlushDiagnostic {
     pub(super) cause: Box<TransferError>,
     /// Whether this progress overlaps the caller's drain-hook count.
     pub(super) overlaps_delivered: bool,
+    /// Whether the overlap was explicitly reported by a drain stage.
+    pub(super) actual_overlap: bool,
 }
 
 impl Display for FlushDiagnostic {

@@ -948,10 +948,12 @@ where
                         progress,
                         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count > 0
                     );
+                let actual_overlap = error.flush_has_actual_overlap() || delivered > 0;
                 Poll::Ready(Err(TransferError::flush_with_diagnostic(
                     error,
                     progress,
                     overlaps_delivered,
+                    actual_overlap,
                 )))
             }
             Poll::Pending => Poll::Pending,

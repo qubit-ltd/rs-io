@@ -89,6 +89,17 @@ impl AsyncDrainState {
             || self.inner.as_deref().is_some_and(Self::has_legacy_terminal)
     }
 
+    /// Returns confirmed delivery from the legacy terminal hook, if any.
+    pub(crate) fn legacy_terminal_delivery(&self) -> Option<usize> {
+        self.inner
+            .as_deref()
+            .and_then(Self::legacy_terminal_delivery)
+            .or_else(|| {
+                (self.layer_kind == DrainLayerKind::TerminalLegacy && self.delivered > 0)
+                    .then_some(self.delivered)
+            })
+    }
+
     /// Returns uncertainty recorded by the deepest failed drain layer.
     pub(crate) fn deepest_failure_uncertain(&self) -> bool {
         self.failure_uncertain || self.inner.as_deref().is_some_and(Self::deepest_failure_uncertain)

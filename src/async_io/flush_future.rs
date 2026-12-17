@@ -15,6 +15,7 @@ use std::task::Poll;
 use crate::AsyncDrainState;
 use crate::AsyncOutput;
 use crate::TransferError;
+use crate::TransferProgress;
 use crate::TransferResult;
 use crate::async_io::normalize_async_drain_error;
 use crate::async_io::normalize_async_transfer_error;
@@ -178,12 +179,27 @@ where
             result.map_err(|error| {
                 let error = normalize_async_transfer_error(error);
                 let terminal_hook = this.drain_state.has_default_terminal() || this.drain_state.has_legacy_terminal();
+                let independent_legacy_delivery = (this.drain_state.delivered == 0)
+                    .then(|| this.drain_state.legacy_terminal_delivery())
+                    .flatten()
+                    .filter(|_| !error.flush_has_actual_overlap());
                 let progress = if terminal_hook
+                    && independent_legacy_delivery.is_some()
+                {
+                    let delivered = independent_legacy_delivery.expect("checked above");
+                    let combined = TransferProgress::Exact(delivered)
+                        .checked_add(error.progress())
+                        .unwrap_or(TransferProgress::AtLeast(usize::MAX));
+                    match (this.drain_state.deepest_failure_uncertain(), combined) {
+                        (true, TransferProgress::Exact(count)) => TransferProgress::AtLeast(count),
+                        (_, progress) => progress,
+                    }
+                } else if terminal_hook
                     && matches!(
                         error.progress(),
                         crate::TransferProgress::Exact(0) | crate::TransferProgress::AtLeast(0)
                     )
-                    && !error.flush_overlaps_delivered()
+                    && !error.flush_has_actual_overlap()
                 {
                     this.drain_state
                         .deepest_buffer_delivery()
