@@ -30,6 +30,7 @@ use qubit_io::AsyncChecksumOutput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncCountingInput;
 use qubit_io::AsyncCountingOutput;
+#[cfg(feature = "digest")]
 use qubit_io::AsyncDigestOutput;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncLimitInput;
@@ -39,6 +40,7 @@ use qubit_io::BoxAsyncOutput;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::TransferResult;
+#[cfg(feature = "digest")]
 use sha2::Digest;
 
 fn transfer_error(error: Error) -> TransferError {
@@ -379,6 +381,7 @@ fn test_limit_checksum_and_digest_outputs_forward_legacy_drain_hook() {
         AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], [], false), 8),
         DefaultHasher::new(),
     );
+    #[cfg(feature = "digest")]
     let mut digest = AsyncDigestOutput::new(
         AsyncBufferedOutput::with_capacity(ScriptedOutput::new([], [], false), 8),
         sha2::Sha256::new(),
@@ -387,6 +390,7 @@ fn test_limit_checksum_and_digest_outputs_forward_legacy_drain_hook() {
 
     assert_legacy_drain_for_three(&mut limit, &mut cx);
     assert_legacy_drain_for_three(&mut checksum, &mut cx);
+    #[cfg(feature = "digest")]
     assert_legacy_drain_for_three(&mut digest, &mut cx);
 }
 
@@ -480,25 +484,28 @@ fn test_limit_checksum_and_digest_named_flush_and_close_drain_failures() {
             assert!(!output.inner().inner().closed);
         });
 
-        let inner = AsyncBufferedOutput::with_capacity(
-            ScriptedOutput::new(
-                [
-                    WriteStep::Pending,
-                    WriteStep::Accept(1),
-                    WriteStep::Error(ErrorKind::BrokenPipe),
-                ],
-                [],
-                false,
-            ),
-            8,
-        );
-        let mut output = AsyncDigestOutput::new(inner, sha2::Sha256::new());
-        assert_named_drain_failure(Pin::new(&mut output), close, |output| {
-            assert_eq!(sha2::Sha256::digest(b"abc"), output.digest());
-            assert_eq!(b"bc", output.inner().pending());
-            assert_eq!(b"a", output.inner().inner().bytes.as_slice());
-            assert!(!output.inner().inner().closed);
-        });
+        #[cfg(feature = "digest")]
+        {
+            let inner = AsyncBufferedOutput::with_capacity(
+                ScriptedOutput::new(
+                    [
+                        WriteStep::Pending,
+                        WriteStep::Accept(1),
+                        WriteStep::Error(ErrorKind::BrokenPipe),
+                    ],
+                    [],
+                    false,
+                ),
+                8,
+            );
+            let mut output = AsyncDigestOutput::new(inner, sha2::Sha256::new());
+            assert_named_drain_failure(Pin::new(&mut output), close, |output| {
+                assert_eq!(sha2::Sha256::digest(b"abc"), output.digest());
+                assert_eq!(b"bc", output.inner().pending());
+                assert_eq!(b"a", output.inner().inner().bytes.as_slice());
+                assert!(!output.inner().inner().closed);
+            });
+        }
     }
 }
 
