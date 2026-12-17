@@ -568,7 +568,10 @@ impl Error for TransferError {
     /// accessor.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => Some(cause),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                .get_ref()
+                .map(|source| source as &(dyn Error + 'static))
+                .or(Some(cause)),
             Self::Drain { cause, .. } => Some(cause.as_ref()),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()
