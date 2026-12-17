@@ -309,7 +309,7 @@ fn poll_bytes<O: AsyncByteOutput + ?Sized>(
 现有适配器接入；仅实现运行时自己的异步接口，不会自动实现 `AsyncByteInput`、
 `AsyncByteOutput`。
 
-### 转换为标准库接口
+## 4. 连接标准库字节流
 
 反方向使用 `input.into_std_read()`、`output.into_std_write()`，得到 `StdRead`、`StdWrite`。转换消费原值；通过 `InputRef`、`OutputRef` 包装借用后再转换，可以保留原对象的所有权。下面的独立程序演示双向接入，并使用限定调用解决方法同名问题：
 
@@ -418,7 +418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-这些输出状态和中毒行为描述的是同步 `BufferedOutput`。已确认写出的前缀会从待写窗口移除，不要重发整批数据。委托给底层的大块单次 `write` 会原样透传底层的 `Ok(0)`。排空缓冲或 `write_fully` 仍需进度时，底层 `Ok(0)` 才会使包装器在记录已知零进度后生成 `WriteZero`。排空已有缓冲时，未写后缀会保留在 `Pending`；`write_fully` 的大块请求若绕过缓冲，则仍由调用者持有，不会存入恢复缓冲。若底层直接返回错误且错误类型为 `WriteZero`，该错误会原样透传，恢复状态为 `Indeterminate`，与其他非 `Interrupted` 写入错误相同。报告超出请求数量的写入也会使恢复状态无法确定。底层写入、flush、位置查询或 seek 调用 unwind 时，同样会使恢复状态无法确定。
+这些输出状态和中毒行为描述的是同步 `BufferedOutput`。已确认写出的前缀会从待写窗口移除，不要重发整批数据。缓冲输出嵌套时，外层排空可能收到内层包装器产生的 `Drain` 错误；应同时检查累计进度和嵌套原因，区分外层已接纳数量与内层失败位置。同步计数器、摘要和校验和跟踪器也会在返回错误前累计 `Exact` 或 `AtLeast` 所确认的前缀。`AtLeast` 表示该操作后续效果仍不明；包装器若无法安全继续，会锁存故障并要求先取回所有权。若类型提供 `into_parts` 或 `into_parts_with_recovery`，应检查返回状态，并在重放前核对底层流。委托给底层的大块单次 `write` 会原样透传底层的 `Ok(0)`。排空缓冲或 `write_fully` 仍需进度时，底层 `Ok(0)` 才会使包装器在记录已知零进度后生成 `WriteZero`。排空已有缓冲时，未写后缀会保留在 `Pending`；`write_fully` 的大块请求若绕过缓冲，则仍由调用者持有，不会存入恢复缓冲。若底层直接返回错误且错误类型为 `WriteZero`，该错误会原样透传，恢复状态为 `Indeterminate`，与其他非 `Interrupted` 写入错误相同。报告超出请求数量的写入也会使恢复状态无法确定。底层写入、flush、位置查询或 seek 调用 unwind 时，同样会使恢复状态无法确定。
 
 底层 flush、位置查询或 seek 正常返回的错误会原样透传，单独看不会使恢复状态无法确定。普通定位会先排空待写数据；`Current(0)` 查询位置但不排空。排空待写数据时的失败则不同：底层直接返回非 `Interrupted` 写入错误或报告超量会使恢复状态无法确定；底层返回 `Ok(0)` 后由包装器生成的 `WriteZero` 则保留待写后缀。恢复状态为 `Indeterminate` 时，使用 `into_parts()`，并在决定是否安全重放前核对外部副作用。即使返回的缓冲为空，也必须核对，因为无法从缓冲推断已完成的副作用。正常完成时应显式调用 `flush` 并检查结果。
 
@@ -434,7 +434,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `LimitInput` 和 `LimitOutput` 的限额是 `u64` 元素数。`remaining()` 查看剩余额度，成功传输后扣减。输入额度耗尽返回 0，即使底层还有元素；输出额度耗尽也返回 0，因此超额的 `write_fully` 最终返回 `WriteZero`，已写前缀保留。
 
-`CountingInput`、`CountingOutput` 对成功返回的传输量进行饱和计数，不会因 `u64` 溢出回绕。对象流使用 `items_read()`、`items_written()`；字节流另有 `bytes_read()`、`bytes_written()`。计数器不能恢复内部操作在返回错误前已经产生、却未报告为成功的副作用。
+`CountingInput`、`CountingOutput` 对已确认的传输量进行饱和计数，不会因 `u64` 溢出回绕。内部操作以错误结束时，若进度为 `Exact(n)` 或 `AtLeast(n)`，计数器会先计入已确认前缀，再返回错误；`AtLeast` 同时表示后续效果未知，不能直接重放。遇到超报数量等无法确定效果的错误时，有状态包装器会锁存故障，后续操作需先通过对应的所有权恢复方法处理。对象流使用 `items_read()`、`items_written()`；字节流另有 `bytes_read()`、`bytes_written()`。计数值无法揭示底层未报告的副作用。
 
 下面的独立程序比较两个观测位置，并检查额度耗尽后的结果：
 
@@ -669,7 +669,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 最多复制 N 个元素或字节 | `copy_input_to_output_at_most` | `copy_at_most` |
 | 要求整个剩余输入不超过 N | `copy_input_to_output_end_limited` | `copy_to_end_limited` |
 
-普通泛型复制方法每次成功读到一个前缀后就先写出，再继续读取；后续读取报错不会撤销之前的输出。它们不自动刷新，写入失败时也不返回恢复缓冲。完整输入限长版本仍先收集并确认 EOF，随后才写出。
+普通泛型复制方法每次成功读到一个前缀后就先写出，再继续读取。之后来源读取失败时，顶层进度只表示已交付给目标端的确切前缀；来源错误本身（包括失败读取内的进度）保留在错误原因中，失败读取的内容不会转发。目标写入失败时，进度则会累计先前批次和当前写操作报告的进度。两种情况都不会回滚已消费的输入或此前的输出；复制也不会自动刷新，或为失败写入返回恢复缓冲。完整输入限长版本仍先收集并确认 EOF，随后才写出。
 
 泛型复制要求 `Clone + Default`。两种完整输入限长方法都可能消费一个额外元素来检测超限，但输出行为不同：泛型版本先收集，超限或读入阶段失败时不写输出，临时内存可增长到上限对应的元素规模；确认 EOF 后写出仍可能部分失败。标准字节版本边读边写，超限时输出可能已有 N 字节。第 6 章的 `LimitInput` 只截断可见范围，不提供这种完整输入验证。
 
@@ -953,7 +953,7 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 `InputRef`/`OutputRef` 用于同步借用；拥有的异步 boxed 边界可使用 `BoxAsyncInput`、`BoxAsyncOutput`。已经固定的值应继续保持其固定状态，不应为取得所有权而移动底层 `!Unpin` 值。
 
-一次底层 poll 返回 `Pending` 或错误时不能传输新元素；但 `ReadFullyFuture`、`ReadExactFuture`、`WriteFullyFuture` 等聚合 future 可能已在此前的底层调用中取得进度。库提供的 future 和缓冲 refill/drain 辅助入口会将安全 poll 覆写返回的 `WouldBlock`、`Interrupted` 规范化为 `InvalidData`，并在原因链中保留原错误；它们不会重试，也不会撤销已有副作用。自定义覆写仍须正确处理就绪状态和中断。需要取消并恢复时，先保留具名 future，在丢弃前读取 `items_read()` 或 `items_written()`；读取进度不是协议解析状态，应用仍要维护消息或批次状态，不能从头重试并假设没有副作用。
+单次底层 poll 返回 `Pending` 或错误时不能传输新元素。聚合 future 报错前可能已经有过成功 poll，因此错误进度会包含此前确认的前缀。`Exact(n)` 表示完整前缀已确认；`AtLeast(n)` 只确认一个下界，剩余效果未知。轮询期间可保留具名 future，并在取消前查看 `items_read()` 或 `items_written()`；错误后再检查 `progress()`，存在未知后缀时先核对外部状态再重试。库提供的 future 和缓冲 refill/drain 辅助入口会将安全 poll 覆写返回的 `WouldBlock`、`Interrupted` 规范化为 `InvalidData`，并在原因链中保留原错误；它们不会重试，也不会撤销已有副作用。自定义覆写仍须正确处理就绪状态和中断。需要取消并恢复时，先保留具名 future，在丢弃前读取 `items_read()` 或 `items_written()`；读取进度不是协议解析状态，应用仍要维护消息或批次状态，不能从头重试并假设没有副作用。
 
 异步摘要还提供 `AsyncDigestInput::<_, D>::digest_all(input.as_mut())`，接收 `Pin<&mut I>`，返回 `DigestAllFuture`。它在多次 poll 间保留状态，每次 poll 最多进行 64 次成功读取后让出执行机会；取消会丢弃部分摘要，输入位置保留。完成后再次 poll 会 panic。异步摘要包装器支持底层 `!Unpin`；获取快照可通过共享引用，消费型 `finalize()` 则需要包装器所有权。
 
@@ -963,7 +963,7 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 ### 从同步适配器开始
 
-同步流的聚合读写方法会重试 `Interrupted`，因此该错误表示本次 primitive 调用没有已确认的传输。如果 primitive 已传输了合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作后来返回错误，不会撤销之前成功调用的效果。领域错误若已有副作用或副作用不确定，不应仅为触发重试而映射成可重试的 `Interrupted`；适配层或应用应根据副作用选择策略。此同步规则不适用于异步 trait；异步边界要求在内部处理 `Interrupted`，不能向外返回该错误。
+同步流的聚合读写方法会重试 `Interrupted`，缓冲 refill 和 drain 路径也一样。因此每次返回 `Interrupted` 的 primitive 调用都不能有已确认传输；过去依靠上层捕获并重试的适配器，应改为在内部重试。若 primitive 已传输合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作之后即使返回错误，也不会撤销此前成功调用的效果。领域错误若已有副作用或副作用不确定，不应为了触发重试而映射成可重试的 `Interrupted`；适配层或应用应根据副作用决定策略。此同步规则不适用于异步 trait；异步实现必须内部处理 `Interrupted`，不能向外返回。
 
 第 2 章给出了完整的 `Records<T>`、`Collected<T>` 实现。它们使用 `T: Clone` 是自身的复制策略，不是核心 trait 的统一要求。实现输入需要 `type Item` 与 `read_unchecked`；实现输出需要 `type Item`、`write_unchecked` 和 `flush`。
 
