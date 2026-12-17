@@ -1425,7 +1425,8 @@ fn test_counted_named_close_skips_close_after_zero_progress_drain() {
         false,
         false,
     );
-    let buffered = AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8);
+    let inner_buffered = AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8);
+    let buffered = AsyncBufferedOutput::with_capacity(inner_buffered, 8);
     let mut output = Box::pin(AsyncCountingOutput::new(buffered));
     assert!(matches!(
         unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
@@ -1443,7 +1444,10 @@ fn test_counted_named_close_skips_close_after_zero_progress_drain() {
     assert_eq!(3, output.as_ref().get_ref().items_written());
     assert!(error.close_details().is_none());
     assert_eq!(b"a", state.borrow().written.as_slice());
-    assert_eq!(b"bc", output.as_ref().get_ref().inner().inner().pending());
+    assert_eq!(
+        b"bc",
+        output.as_ref().get_ref().inner().inner().inner().pending()
+    );
     assert_eq!(2, state.borrow().write_calls);
     assert_eq!(0, state.borrow().close_calls);
 }
