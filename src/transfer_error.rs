@@ -116,6 +116,52 @@ pub enum TransferError {
 pub type TransferResult<T> = Result<T, TransferError>;
 
 impl TransferError {
+    /// Rebuilds the error tree with I/O leaves linked to one shared original.
+    ///
+    /// # Parameters
+    ///
+    /// - `error`: Shared original error retained by recovery state.
+    ///
+    /// # Returns
+    ///
+    /// A view with the same variant structure and progress values.
+    pub(crate) fn shared_view(error: &Arc<Self>) -> Self {
+        Self::shared_view_inner(error, error.as_ref())
+    }
+
+    /// Rebuilds a nested error while linking each I/O leaf to the shared root.
+    fn shared_view_inner(root: &Arc<Self>, error: &Self) -> Self {
+        match error {
+            Self::Io { progress, .. } => Self::from_shared_cause(Arc::clone(root), *progress),
+            Self::Drain { cause, progress } => {
+                Self::drain(Self::shared_view_inner(root, cause), *progress)
+            }
+            Self::Flush { cause, progress } => Self::flush(
+                io::Error::new(cause.kind(), TransferErrorCause { cause: Arc::clone(root) }),
+                *progress,
+            ),
+            Self::Mirror {
+                primary,
+                branch,
+                progress,
+                mirrored,
+            } => Self::Mirror {
+                primary: primary
+                    .as_deref()
+                    .map(|cause| Box::new(Self::shared_view_inner(root, cause))),
+                branch: branch
+                    .as_deref()
+                    .map(|cause| Box::new(Self::shared_view_inner(root, cause))),
+                progress: *progress,
+                mirrored: *mirrored,
+            },
+            Self::RecoveryRequired { cause, progress } => Self::RecoveryRequired {
+                cause: Arc::clone(cause),
+                progress: *progress,
+            },
+        }
+    }
+
     /// Reports a shared structured transfer cause through the I/O source
     /// chain while assigning progress to the new operation.
     ///
@@ -394,7 +440,11 @@ impl TransferError {
                 .and_then(|source| source.downcast_ref::<TransferErrorCause>())
                 .and_then(|source| source.cause.raw_io_error())
                 .or(Some(cause)),
-            Self::Flush { cause, .. } => Some(cause),
+            Self::Flush { cause, .. } => cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
+                .and_then(|source| source.cause.raw_io_error())
+                .or(Some(cause)),
             Self::Drain { cause, .. } => cause.raw_io_error(),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()

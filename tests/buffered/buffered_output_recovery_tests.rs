@@ -204,6 +204,23 @@ struct AtLeastFailureOnceSink {
     state: Arc<Mutex<PanicState>>,
 }
 
+struct RawOsAtLeastFailureSink;
+
+impl Output for RawOsAtLeastFailureSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        Err(TransferError::from_io(
+            Error::from_raw_os_error(5),
+            TransferProgress::AtLeast(2),
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
 impl Output for AtLeastFailureOnceSink {
     type Item = u8;
 
@@ -277,6 +294,23 @@ fn test_at_least_failed_progress_is_indeterminate_and_drop_does_not_replay() {
         b"ab",
         state.lock().expect("sink state should be available").bytes.as_slice()
     );
+}
+
+#[test]
+fn test_at_least_failure_and_recovery_share_original_io_cause() {
+    let mut output = BufferedOutput::with_capacity(RawOsAtLeastFailureSink, 8);
+    output.write_fully(b"abcde").expect("input should buffer");
+
+    let first = output.flush().expect_err("scripted write should fail");
+    let first_io = first.raw_io_error().expect("first error should retain I/O cause");
+    assert_eq!(Some(5), first_io.raw_os_error());
+    assert_eq!(TransferProgress::AtLeast(2), first.progress());
+
+    let second = output.flush().expect_err("indeterminate output should reject retry");
+    let second_io = second.raw_io_error().expect("recovery error should retain I/O cause");
+    assert_eq!(Some(5), second_io.raw_os_error());
+    assert!(matches!(second, TransferError::RecoveryRequired { .. }));
+    assert!(std::ptr::eq(first_io, second_io));
 }
 
 #[derive(Default)]
