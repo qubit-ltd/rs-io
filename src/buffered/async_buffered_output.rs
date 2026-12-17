@@ -560,8 +560,7 @@ where
                 Poll::Ready(Ok(written)) => {
                     if let Err(error) = validate_write_count(written, this.buffer.available()) {
                         let cause = TransferError::from_io(error, TransferProgress::AtLeast(*delivered));
-                        this.mark_recovery_indeterminate(&cause);
-                        return Poll::Ready(Err(cause));
+                        return Poll::Ready(Err(this.mark_recovery_indeterminate(cause)));
                     }
                     // SAFETY: The local check validated `written` against the
                     // pending slice.
@@ -584,8 +583,7 @@ where
                         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
                     };
                     if uncertain || !async_error_is_determinate(&error) {
-                        this.mark_recovery_indeterminate(&error);
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(this.mark_recovery_indeterminate(error)));
                     }
                     return Poll::Ready(Err(error));
                 }
@@ -616,10 +614,11 @@ where
     ///
     /// - `cause`: The original error whose progress or nested causes are not
     ///   safe to discard.
-    fn mark_recovery_indeterminate(&mut self, cause: &TransferError) {
-        let cause = Arc::new(clone_async_transfer_error(cause));
-        self.recovery_cause = Some(Arc::clone(&cause));
+    fn mark_recovery_indeterminate(&mut self, cause: TransferError) -> TransferError {
+        let (view, cause) = TransferError::into_shared_cause(cause);
+        self.recovery_cause = Some(cause);
         self.recovery_indeterminate = true;
+        view
     }
 }
 
@@ -650,42 +649,6 @@ where
     pub async fn ensure_spare_capacity_async(&mut self, count: usize) -> TransferResult<()> {
         let mut delivered = 0;
         poll_fn(|cx| Pin::new(&mut *self).poll_ensure_spare_capacity_with_progress(cx, count, &mut delivered)).await
-    }
-}
-
-/// Copies the structured error needed by a later recovery-required result.
-///
-/// # Parameters
-///
-/// - `error`: The transfer error to preserve for later recovery reports.
-///
-/// # Returns
-///
-/// A structured copy of the supplied error.
-fn clone_async_transfer_error(error: &TransferError) -> TransferError {
-    match error {
-        TransferError::Io { cause, progress } => {
-            TransferError::from_io(Error::new(cause.kind(), cause.to_string()), *progress)
-        }
-        TransferError::Drain { cause, progress } => TransferError::drain(clone_async_transfer_error(cause), *progress),
-        TransferError::Flush { cause, progress } => {
-            TransferError::flush(Error::new(cause.kind(), cause.to_string()), *progress)
-        }
-        TransferError::Mirror {
-            primary,
-            branch,
-            progress,
-            mirrored,
-        } => TransferError::Mirror {
-            primary: primary.as_deref().map(clone_async_transfer_error).map(Box::new),
-            branch: branch.as_deref().map(clone_async_transfer_error).map(Box::new),
-            progress: *progress,
-            mirrored: *mirrored,
-        },
-        TransferError::RecoveryRequired { cause, progress } => TransferError::RecoveryRequired {
-            cause: Arc::clone(cause),
-            progress: *progress,
-        },
     }
 }
 
@@ -845,14 +808,15 @@ where
                     Ok(()) => Poll::Ready(Ok(written)),
                     Err(error) => {
                         let cause = TransferError::from_io(error, TransferProgress::AtLeast(0));
-                        unsafe { self.as_mut().get_unchecked_mut() }.mark_recovery_indeterminate(&cause);
-                        Poll::Ready(Err(cause))
+                        let this = unsafe { self.as_mut().get_unchecked_mut() };
+                        Poll::Ready(Err(this.mark_recovery_indeterminate(cause)))
                     }
                 },
                 Poll::Ready(Err(error)) => {
                     let error = normalize_async_poll_error(error);
                     if matches!(error.progress(), TransferProgress::AtLeast(_)) || !async_error_is_determinate(&error) {
-                        unsafe { self.get_unchecked_mut() }.mark_recovery_indeterminate(&error);
+                        let this = unsafe { self.get_unchecked_mut() };
+                        return Poll::Ready(Err(this.mark_recovery_indeterminate(error)));
                     }
                     Poll::Ready(Err(error))
                 }
