@@ -82,6 +82,40 @@ struct ShortThenZeroFlushOutput {
     written: Vec<u8>,
 }
 
+struct PublicFlushBuffer {
+    pending: Vec<u8>,
+    written: Vec<u8>,
+    flush_progress: TransferProgress,
+}
+
+impl AsyncOutput for PublicFlushBuffer {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        input: &[u8],
+        index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        this.pending.extend_from_slice(&input[index..index + count]);
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        let this = self.get_mut();
+        if let Some(item) = this.pending.first().copied() {
+            this.written.push(item);
+            this.pending.remove(0);
+        }
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(ErrorKind::WriteZero, "inner flush diagnostic"),
+            this.flush_progress,
+        )))
+    }
+}
+
 impl AsyncOutput for ShortThenZeroFlushOutput {
     type Item = u8;
 
@@ -169,6 +203,55 @@ fn test_named_flush_preserves_progress_from_buffer_drain_failure() {
     assert_eq!(TransferProgress::Exact(1), error.progress());
     assert_eq!(b"bc", output.inner().pending());
     assert_eq!(2, calls.get());
+}
+
+#[test]
+fn test_named_flush_preserves_delegated_inner_flush_progress_and_cause() {
+    let bottom = PublicFlushBuffer {
+        pending: Vec::new(),
+        written: Vec::new(),
+        flush_progress: TransferProgress::Exact(1),
+    };
+    let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("named flush should fail after inner flush writes a prefix: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"a", output.inner().written.as_slice());
+    assert_eq!(b"bc", output.inner().pending.as_slice());
+    assert_eq!(ErrorKind::WriteZero, error.raw_io_error().expect("inner flush cause").kind());
+    assert!(error.to_string().contains("inner flush diagnostic"));
+}
+
+#[test]
+fn test_named_flush_preserves_at_least_delegated_progress_without_double_counting() {
+    let bottom = PublicFlushBuffer {
+        pending: Vec::new(),
+        written: Vec::new(),
+        flush_progress: TransferProgress::AtLeast(1),
+    };
+    let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("named flush should preserve delegated lower bound: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert_eq!(b"a", output.inner().written.as_slice());
+    assert_eq!(b"bc", output.inner().pending.as_slice());
+    let diagnostic = error.raw_io_error().expect("flush retains its inner diagnostic");
+    assert!(diagnostic.to_string().contains("inner flush diagnostic"));
 }
 
 struct HookThenReportedProgressFlush {
