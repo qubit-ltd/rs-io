@@ -514,6 +514,29 @@ impl TransferError {
             _ => None,
         }
     }
+
+    /// Returns the delivered drain progress and close failure retained by an
+    /// error that wraps close details in its shared source.
+    ///
+    /// # Returns
+    ///
+    /// `Some((progress, cause))` when this error contains a drain-stage
+    /// wrapper for a close failure; otherwise `None`.
+    #[must_use]
+    pub fn close_details(&self) -> Option<(TransferProgress, &Self)> {
+        match self {
+            Self::Drain { cause, progress } => Some((*progress, cause.as_ref())),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
+                .and_then(|source| source.cause.close_details()),
+            Self::RecoveryRequired { cause, .. } => cause.close_details(),
+            Self::Mirror { primary, branch, .. } => primary
+                .as_deref()
+                .and_then(Self::close_details)
+                .or_else(|| branch.as_deref().and_then(Self::close_details)),
+        }
+    }
 }
 
 impl Display for TransferError {
@@ -568,29 +591,68 @@ impl Error for TransferError {
     /// accessor.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => self
-                .raw_io_error()
-                .or(Some(cause))
-                .map(|source| source as &(dyn Error + 'static)),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
+                .map(|source| source.cause.as_ref() as &(dyn Error + 'static))
+                .or(Some(cause)),
             Self::Drain { cause, .. } => Some(cause.as_ref()),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()
                 .or(branch.as_deref())
                 .map(|error| error as &(dyn Error + 'static)),
-            Self::RecoveryRequired { cause, .. } => self
-                .raw_io_error()
-                .map(|source| source as &(dyn Error + 'static))
-                .or(Some(cause.as_ref())),
+            Self::RecoveryRequired { cause, .. } => Some(cause.as_ref()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as StdError;
     use std::io::Error;
+    use std::sync::Arc;
 
     use super::TransferError;
     use crate::TransferProgress;
+
+    #[test]
+    fn test_close_details_reads_drain_progress_from_shared_cause() {
+        let close_failure = TransferError::from_io(Error::other("close failed"), TransferProgress::Exact(0));
+        let details = TransferError::drain(close_failure, TransferProgress::AtLeast(3));
+        let close_error = TransferError::from_shared_cause(Arc::new(details), TransferProgress::Exact(0));
+
+        let (delivered, cause) = close_error.close_details().expect("close drain details");
+
+        assert_eq!(TransferProgress::AtLeast(3), delivered);
+        assert_eq!(TransferProgress::Exact(0), cause.progress());
+        assert_eq!("close failed", cause.raw_io_error().expect("close I/O error").to_string());
+        assert!(TransferError::from_io(Error::other("direct"), TransferProgress::Exact(0))
+            .close_details()
+            .is_none());
+    }
+
+    #[test]
+    fn test_source_keeps_direct_io_and_shared_transfer_nodes() {
+        let direct = TransferError::from_io(Error::other("direct failure"), TransferProgress::Exact(0));
+        assert!(std::ptr::eq(
+            StdError::source(&direct)
+                .and_then(|source| source.downcast_ref::<Error>())
+                .expect("direct source is its I/O error"),
+            direct.raw_io_error().expect("direct I/O cause"),
+        ));
+
+        let shared = Arc::new(TransferError::from_io(
+            Error::other("shared failure"),
+            TransferProgress::AtLeast(1),
+        ));
+        let view = TransferError::from_shared_cause(Arc::clone(&shared), TransferProgress::AtLeast(1));
+        assert!(std::ptr::eq(
+            StdError::source(&view)
+                .and_then(|source| source.downcast_ref::<TransferError>())
+                .expect("shared source is the shared transfer error"),
+            shared.as_ref(),
+        ));
+    }
 
     #[test]
     fn test_accumulated_progress_overflow_preserves_confirmed_prefix() {
