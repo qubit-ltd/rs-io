@@ -793,10 +793,10 @@ fn test_named_flush_keeps_primary_progress_when_mirror_branch_overlaps() {
     fn mirror_error<'a>(error: &'a (dyn StdError + 'static)) -> &'a TransferError {
         let mut current = error;
         loop {
-            if let Some(transfer_error) = current.downcast_ref::<TransferError>() {
-                if matches!(transfer_error, TransferError::Mirror { .. }) {
-                    return transfer_error;
-                }
+            if let Some(transfer_error) = current.downcast_ref::<TransferError>()
+                && matches!(transfer_error, TransferError::Mirror { .. })
+            {
+                return transfer_error;
             }
             current = if let Some(io_error) = current.downcast_ref::<Error>() {
                 match io_error.get_ref() {
@@ -838,11 +838,13 @@ fn test_named_flush_keeps_primary_progress_when_mirror_branch_overlaps() {
     assert_eq!(TransferProgress::Exact(1), direct_mirror.mirrored_progress().unwrap());
     let direct_primary = direct_mirror.primary_error().expect("primary cause is present");
     assert_eq!(TransferProgress::Exact(3), direct_primary.progress());
-    assert!(direct_primary
-        .source()
-        .expect("primary raw diagnostic is present")
-        .to_string()
-        .contains("primary terminal flush diagnostic"));
+    assert!(
+        direct_primary
+            .source()
+            .expect("primary raw diagnostic is present")
+            .to_string()
+            .contains("primary terminal flush diagnostic")
+    );
     let direct_branch = direct_mirror.branch_error().expect("branch cause is present");
     assert_eq!(ErrorKind::WriteZero, direct_branch.kind());
     assert_eq!(TransferProgress::Exact(1), direct_branch.progress());
@@ -863,11 +865,13 @@ fn test_named_flush_keeps_primary_progress_when_mirror_branch_overlaps() {
     assert_eq!(TransferProgress::Exact(1), buffered_mirror.mirrored_progress().unwrap());
     let buffered_primary = buffered_mirror.primary_error().expect("primary cause is present");
     assert_eq!(TransferProgress::Exact(3), buffered_primary.progress());
-    assert!(buffered_primary
-        .source()
-        .expect("primary raw diagnostic is present")
-        .to_string()
-        .contains("primary terminal flush diagnostic"));
+    assert!(
+        buffered_primary
+            .source()
+            .expect("primary raw diagnostic is present")
+            .to_string()
+            .contains("primary terminal flush diagnostic")
+    );
     let buffered_branch = buffered_mirror.branch_error().expect("branch cause is present");
     assert_eq!(ErrorKind::WriteZero, buffered_branch.kind());
     assert_eq!(TransferProgress::Exact(1), buffered_branch.progress());
