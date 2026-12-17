@@ -211,9 +211,9 @@ pub trait AsyncOutput {
                 crate::TransferProgress::Exact(0) => true,
                 crate::TransferProgress::Exact(count) => count <= state.delivered,
                 crate::TransferProgress::AtLeast(_) => false,
-            } && error.mirrored_progress().is_none_or(|progress| {
-                matches!(progress, crate::TransferProgress::Exact(count) if count <= state.delivered)
-            });
+            } && error.mirrored_progress().is_none_or(
+                |progress| matches!(progress, crate::TransferProgress::Exact(count) if count <= state.delivered),
+            );
             state.failure_uncertain = !valid_progress;
             state.mark_terminal_legacy();
         } else if state.delivered == 0 {

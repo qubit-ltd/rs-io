@@ -204,10 +204,7 @@ where
                 collect_completed_buffer_deliveries(&this.drain_state, &mut deliveries);
                 let mut close_error = close_error;
                 close_error.restore_close_buffer_deliveries(&deliveries);
-                let delivered = deliveries
-                    .first()
-                    .copied()
-                    .unwrap_or(this.drain_state.delivered);
+                let delivered = deliveries.first().copied().unwrap_or(this.drain_state.delivered);
                 let details = TransferError::close_failure(TransferProgress::Exact(delivered), close_error);
                 if close_progress == TransferProgress::Exact(0) {
                     details

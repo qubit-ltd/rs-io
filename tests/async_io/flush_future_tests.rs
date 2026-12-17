@@ -495,7 +495,10 @@ fn test_manual_flush_composition_preserves_at_least_delegate_progress_and_cause(
         other => panic!("manual flush should preserve uncertain delegated progress: {other:?}"),
     };
     assert_eq!(TransferProgress::AtLeast(1), error.progress());
-    assert_eq!(TransferProgress::AtLeast(1), error.flush_progress_after_drain(delivered));
+    assert_eq!(
+        TransferProgress::AtLeast(1),
+        error.flush_progress_after_drain(delivered)
+    );
     assert_eq!(
         ErrorKind::WriteZero,
         error.raw_io_error().expect("original inner I/O cause").kind()

@@ -1853,9 +1853,7 @@ fn test_named_nested_close_counts_outer_pending_data_before_close_failure() {
     let (inner, state) = drain_accounting_output(vec![DrainStep::Pending, DrainStep::Accept(usize::MAX)], false, true);
     let mut inner_output = Box::pin(*Pin::into_inner(inner));
     assert!(matches!(
-        unsafe {
-            inner_output.as_mut().poll_write_unchecked(&mut context(), b"xy", 0, 2)
-        },
+        unsafe { inner_output.as_mut().poll_write_unchecked(&mut context(), b"xy", 0, 2) },
         Poll::Ready(Ok(2))
     ));
     let inner_output = *Pin::into_inner(inner_output);

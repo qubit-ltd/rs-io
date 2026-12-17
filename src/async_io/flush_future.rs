@@ -177,10 +177,12 @@ where
         let result = this.output.as_mut().poll_flush(cx).map(|result| {
             result.map_err(|error| {
                 let error = normalize_async_transfer_error(error);
-                let terminal_hook = this.drain_state.has_default_terminal()
-                    || this.drain_state.has_legacy_terminal();
+                let terminal_hook = this.drain_state.has_default_terminal() || this.drain_state.has_legacy_terminal();
                 let progress = if terminal_hook
-                    && matches!(error.progress(), crate::TransferProgress::Exact(0) | crate::TransferProgress::AtLeast(0))
+                    && matches!(
+                        error.progress(),
+                        crate::TransferProgress::Exact(0) | crate::TransferProgress::AtLeast(0)
+                    )
                     && !error.flush_overlaps_delivered()
                 {
                     this.drain_state
