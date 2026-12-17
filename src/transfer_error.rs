@@ -957,8 +957,8 @@ mod tests {
     use std::io::ErrorKind;
     use std::sync::Arc;
 
-    use super::flush_diagnostic::FlushDiagnostic;
     use super::TransferError;
+    use super::flush_diagnostic::FlushDiagnostic;
     use crate::TransferProgress;
 
     #[test]

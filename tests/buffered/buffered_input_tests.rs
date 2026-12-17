@@ -353,10 +353,7 @@ impl Seekable for OverreportedReadErrorInput {
 #[test]
 fn test_read_rejects_overreported_error_progress_and_absolute_seek_recovers() {
     for (capacity, requested) in [(2, 2), (2, 3)] {
-        let mut input = BufferedInput::with_capacity(
-            OverreportedReadErrorInput { calls: 0, position: 0 },
-            capacity,
-        );
+        let mut input = BufferedInput::with_capacity(OverreportedReadErrorInput { calls: 0, position: 0 }, capacity);
         let error = input
             .read(&mut vec![0; requested])
             .expect_err("single read must reject overreported error progress");
@@ -370,7 +367,10 @@ fn test_read_rejects_overreported_error_progress_and_absolute_seek_recovers() {
         );
         assert_eq!(
             ErrorKind::InvalidData,
-            input.read(&mut [0]).expect_err("latched position must reject reads").kind()
+            input
+                .read(&mut [0])
+                .expect_err("latched position must reject reads")
+                .kind()
         );
         assert_eq!(1, input.inner().calls);
 
@@ -457,7 +457,9 @@ impl Input for PartialExactReadErrorInput {
 fn test_read_preserves_legal_partial_exact_error_progress() {
     let mut input = BufferedInput::with_capacity(PartialExactReadErrorInput { calls: 0 }, 2);
     let mut output = [0; 2];
-    let error = input.read(&mut output).expect_err("source should return its partial error");
+    let error = input
+        .read(&mut output)
+        .expect_err("source should return its partial error");
 
     assert_eq!(ErrorKind::Other, error.kind());
     assert_eq!(TransferProgress::Exact(1), error.progress());
