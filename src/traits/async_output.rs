@@ -237,8 +237,12 @@ pub trait AsyncOutput {
     /// On error, the returned [`crate::TransferError`] progress describes only
     /// effects from this `poll_flush` call. It must exclude items already
     /// reported through [`Self::poll_drain_buffer`] for the same flush
-    /// operation; a caller may add those separately. Nested causes are
-    /// diagnostic and do not contribute additional progress.
+    /// operation; a caller may add those separately only when the stages are
+    /// independent and use the same item unit. Nested causes are diagnostic
+    /// and do not contribute additional progress. Manual pollers that need to
+    /// combine the drain count with a flush error can call
+    /// [`crate::TransferError::flush_progress_after_drain`], which handles
+    /// marked overlapping delegate progress as well as checked addition.
     ///
     /// # Errors
     ///

@@ -14,7 +14,6 @@ use std::task::Poll;
 
 use crate::AsyncOutput;
 use crate::TransferError;
-use crate::TransferProgress;
 use crate::TransferResult;
 use crate::async_io::normalize_async_drain_error;
 use crate::async_io::normalize_async_transfer_error;
@@ -23,6 +22,10 @@ use crate::async_io::normalize_async_transfer_error;
 ///
 /// Confirmed buffered delivery is retained across polls in this Future. If the
 /// Future is cancelled, its operation count is discarded with it.
+/// Manual pollers that drive [`AsyncOutput::poll_drain_buffer`] and
+/// [`AsyncOutput::poll_flush`] themselves can compose the error's counts with
+/// [`TransferError::flush_progress_after_drain`]. Only independent stages
+/// expressed in the same item unit may be added.
 ///
 /// # Panics
 ///
@@ -160,13 +163,7 @@ where
         let result = this.output.as_mut().poll_flush(cx).map(|result| {
             result.map_err(|error| {
                 let error = normalize_async_transfer_error(error);
-                let progress = if error.flush_overlaps_delivered() {
-                    error.progress()
-                } else {
-                    TransferProgress::Exact(this.delivered)
-                        .checked_add(error.progress())
-                        .unwrap_or(TransferProgress::AtLeast(usize::MAX))
-                };
+                let progress = error.flush_progress_after_drain(this.delivered);
                 TransferError::flush(Error::new(error.kind(), error), progress)
             })
         });

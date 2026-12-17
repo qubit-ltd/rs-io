@@ -263,6 +263,56 @@ fn test_named_flush_preserves_at_least_delegated_progress_without_double_countin
     assert!(diagnostic.to_string().contains("inner flush diagnostic"));
 }
 
+#[test]
+fn test_manual_flush_composition_uses_delegate_progress_and_preserves_cause() {
+    let bottom = PublicFlushBuffer {
+        pending: Vec::new(),
+        written: Vec::new(),
+        flush_progress: TransferProgress::Exact(1),
+    };
+    let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
+
+    let error = match Pin::new(&mut output).poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("manual flush should fail after delivering a prefix: {other:?}"),
+    };
+    assert_eq!(
+        TransferProgress::Exact(1),
+        error.flush_progress_after_drain(3)
+    );
+    assert_eq!(
+        ErrorKind::WriteZero,
+        error.raw_io_error().expect("original inner I/O cause").kind()
+    );
+    assert_eq!(b"a", output.inner().written.as_slice());
+    assert_eq!(b"bc", output.inner().pending.as_slice());
+}
+
+#[test]
+fn test_manual_flush_composition_adds_independent_same_unit_stages() {
+    let failure = TransferError::from_io(Error::other("stage failed"), TransferProgress::Exact(2));
+
+    assert_eq!(
+        TransferProgress::Exact(5),
+        failure.flush_progress_after_drain(3)
+    );
+}
+
+#[test]
+fn test_manual_flush_composition_overflow_preserves_lower_bound() {
+    let failure = TransferError::from_io(Error::other("stage failed"), TransferProgress::AtLeast(1));
+
+    assert_eq!(
+        TransferProgress::AtLeast(usize::MAX),
+        failure.flush_progress_after_drain(usize::MAX)
+    );
+}
+
 struct HookThenReportedProgressFlush {
     stage_progress: TransferProgress,
 }
