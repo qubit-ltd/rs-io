@@ -314,7 +314,10 @@ contains the exact unsent suffix, while `Indeterminate` requires reconciliation
 even when empty. A caught inner I/O panic also requires reconciliation because
 async buffering does not track panic poisoning. Async drain errors preserve confirmed
 prefixes: `Exact` leaves a determinate suffix, while `AtLeast` requires reconciling
-the destination before replay. Sync trackers likewise account for confirmed error
+the destination before replay. In async operations, `Exact(n)` can include earlier
+successful polls; a compliant failing poll itself contributes `Exact(0)`, while an
+invalid positive error report is normalized to `InvalidData`/`AtLeast(0)`. `Pending`
+adds no progress. Sync trackers likewise account for confirmed error
 prefixes; an `AtLeast` suffix remains unknown. See the user guide for close progress,
 tracker recovery, copy error progress, and the synchronous `Interrupted` retry contract.
 
@@ -358,7 +361,10 @@ fn main() -> TransferResult<()> {
 it fingerprints the entire original input only when started at its beginning.
 Synchronous digest and checksum wrappers add confirmed `Exact` or `AtLeast`
 prefixes before returning an error; an unknown suffix must be reconciled before
-retry. Async tracking follows reported poll progress, and `Pending` adds no bytes.
+retry. A compliant single async poll error has `Exact(0)` progress; an invalid
+positive report is normalized to `InvalidData`/`AtLeast(0)`. A multi-poll
+operation includes prefixes from earlier successful polls, while `Pending` adds
+no progress.
 An `Interrupted` read is retried without losing the digest accumulated from
 earlier reads. Other read errors are returned without a partial digest, and the
 input remains at the position already reached.

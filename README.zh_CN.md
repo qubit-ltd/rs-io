@@ -280,7 +280,7 @@ tee 会在发生镜像故障的当前操作中直接返回错误，并分别记�
 底层直接返回非 `Interrupted` 写入错误（包括 `WriteZero`）、报告不可能的计数，或写入、flush、
 位置查询、seek 调用 unwind，都会使恢复状态无法确定。`write_fully` 直写绕过缓冲时，请求仍由调用者持有；
 排空缓冲时，未写后缀保留在 `Pending`。正常返回的 flush、位置查询和定位错误本身不改变恢复状态。
-普通定位会先排空；`Current(0)` 不排空。即使缓冲为空，也应先核对外部副作用再决定是否重放。异步 `into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`：`Pending` 保存准确的未发送后缀；`Indeterminate` 即使缓冲为空也须先核对。捕获底层 I/O panic 后也必须核对，因为异步缓冲不跟踪 panic 中毒。异步排空失败会保留已确认前缀：`Exact` 表示剩余后缀明确，`AtLeast` 则要求先核对目标端再决定是否重放。同步跟踪器也会在返回错误前累计确认的前缀；`AtLeast` 后缀效果未知。用户指南还说明关闭进度、跟踪器恢复、复制错误进度和同步 `Interrupted` 重试约定。
+普通定位会先排空；`Current(0)` 不排空。即使缓冲为空，也应先核对外部副作用再决定是否重放。异步 `into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`：`Pending` 保存准确的未发送后缀；`Indeterminate` 即使缓冲为空也须先核对。捕获底层 I/O panic 后也必须核对，因为异步缓冲不跟踪 panic 中毒。异步排空失败会保留已确认前缀：`Exact` 表示剩余后缀明确，`AtLeast` 则要求先核对目标端再决定是否重放。异步多轮操作的 `Exact(n)` 可包含此前成功 poll 的进度；符合合同的失败 poll 本身为 `Exact(0)`，无效的正进度错误报告会规范化为 `InvalidData`/`AtLeast(0)`，`Pending` 不增加进度。同步跟踪器也会在返回错误前累计确认的前缀；`AtLeast` 后缀效果未知。用户指南还说明关闭进度、跟踪器恢复、复制错误进度和同步 `Interrupted` 重试约定。
 
 ### 内容摘要
 
@@ -320,8 +320,9 @@ fn main() -> TransferResult<()> {
 
 `digest_all` 使用固定大小的缓冲，从当前位置读到 EOF。只有从输入起点开始读取，
 得到的才是完整原始输入的指纹。同步摘要和校验和包装器会在返回错误前累计 `Exact` 或
-`AtLeast` 确认的前缀；未知后缀须先核对再重试。异步跟踪按 poll 报告的进度更新，`Pending`
-不会增加字节。需要边传输边计算时，可使用 `DigestInput::new`
+`AtLeast` 确认的前缀；未知后缀须先核对再重试。符合合同的单次异步 poll 错误为
+`Exact(0)`；无效正进度报告规范化为 `InvalidData`/`AtLeast(0)`。多轮操作可包含此前成功 poll
+确认的前缀，而 `Pending` 不增加字节。需要边传输边计算时，可使用 `DigestInput::new`
 或 `DigestOutput::new` 包装字节流。算法需要兼容 `digest` 0.11 接口，具体选择由应用决定。
 读取遇到 `Interrupted` 时会重试，并保留此前已累计的摘要；其他读取错误会直接返回，
 不提供部分摘要，输入位置也不会回退。
