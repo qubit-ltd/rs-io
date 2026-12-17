@@ -145,6 +145,11 @@ fn test_async_recovery_preserves_direct_write_system_code() {
         other => panic!("indeterminate direct write should fail: {other:?}"),
     };
     assert!(error_chain_has_system_code(&first, 13));
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut cx, &[], 0, 0) },
+        Poll::Ready(Ok(0))
+    ));
+    assert_eq!(1, calls.get());
     let recovery = match unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"next", 0, 4) } {
         Poll::Ready(Err(error)) => error,
         other => panic!("latched recovery should reject another write: {other:?}"),

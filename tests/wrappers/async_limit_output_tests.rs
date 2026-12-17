@@ -19,6 +19,7 @@ use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::TransferResult;
 
+use super::support_tests::NonzeroProgressErrorOutput;
 use super::support_tests::SafeOverreportOutput;
 use super::support_tests::TestStream;
 
@@ -110,4 +111,28 @@ fn test_async_limit_output_unchecked_contract() {
         let inner = super::support_tests::AsyncErrorOutput(kind);
         qubit_io::AsyncLimitOutput::new(inner, 1)
     });
+}
+
+#[test]
+fn test_async_limit_output_unchecked_empty_call_bypasses_recovery_latch() {
+    let inner = NonzeroProgressErrorOutput { calls: 0 };
+    let mut output = AsyncLimitOutput::new(inner, 10);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        unsafe { Pin::new(&mut output).poll_write_unchecked(&mut cx, b"x", 0, 1) },
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(1, output.inner().calls);
+
+    assert!(matches!(
+        unsafe { Pin::new(&mut output).poll_write_unchecked(&mut cx, &[], 0, 0) },
+        Poll::Ready(Ok(0))
+    ));
+    assert_eq!(1, output.inner().calls);
+
+    assert!(matches!(
+        unsafe { Pin::new(&mut output).poll_write_unchecked(&mut cx, b"x", 0, 1) },
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(1, output.inner().calls);
 }
