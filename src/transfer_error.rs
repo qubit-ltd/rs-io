@@ -466,7 +466,12 @@ impl TransferError {
     /// # Returns
     ///
     /// A flush error retaining the inner failure and overlap state.
-    pub(crate) fn flush_with_diagnostic(cause: Self, progress: TransferProgress, overlaps_delivered: bool) -> Self {
+    pub(crate) fn flush_with_diagnostic(
+        cause: Self,
+        progress: TransferProgress,
+        overlaps_delivered: bool,
+        actual_overlap: bool,
+    ) -> Self {
         let kind = cause.kind();
         Self::flush(
             io::Error::new(
@@ -474,6 +479,7 @@ impl TransferError {
                 FlushDiagnostic {
                     cause: Box::new(cause),
                     overlaps_delivered,
+                    actual_overlap,
                 },
             ),
             progress,
@@ -496,6 +502,22 @@ impl TransferError {
         }
     }
 
+    /// Returns whether a flush diagnostic explicitly reports overlapping drain progress.
+    pub(crate) fn flush_has_actual_overlap(&self) -> bool {
+        match self {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
+                .is_some_and(|diagnostic| diagnostic.actual_overlap),
+            Self::Drain { cause, .. } => cause.flush_has_actual_overlap(),
+            Self::RecoveryRequired { cause, .. } => cause.flush_has_actual_overlap(),
+            Self::Mirror { primary, branch, .. } => {
+                primary.as_deref().is_some_and(Self::flush_has_actual_overlap)
+                    || branch.as_deref().is_some_and(Self::flush_has_actual_overlap)
+            }
+        }
+    }
+
     /// Marks a structured flush failure whose progress overlaps a drain hook.
     pub(crate) fn with_flush_overlap(self) -> Self {
         match self {
@@ -507,6 +529,7 @@ impl TransferError {
                         FlushDiagnostic {
                             cause: Box::new(Self::from_io(cause, progress)),
                             overlaps_delivered: true,
+                            actual_overlap: true,
                         },
                     ),
                     progress,
@@ -520,6 +543,7 @@ impl TransferError {
                         FlushDiagnostic {
                             cause: Box::new(Self::flush(cause, progress)),
                             overlaps_delivered: true,
+                            actual_overlap: true,
                         },
                     ),
                     progress,
@@ -545,6 +569,7 @@ impl TransferError {
                         FlushDiagnostic {
                             cause: Box::new(Self::RecoveryRequired { cause, progress }),
                             overlaps_delivered: true,
+                            actual_overlap: true,
                         },
                     ),
                     progress,
@@ -1020,6 +1045,7 @@ mod tests {
                     TransferProgress::Exact(2),
                 )),
                 overlaps_delivered: true,
+                actual_overlap: true,
             }),
             TransferProgress::Exact(2),
         );
@@ -1324,7 +1350,7 @@ mod tests {
     #[test]
     fn test_flush_diagnostic_retains_inner_failure_and_overlap() {
         let failure = TransferError::from_io(Error::other("inner flush failed"), TransferProgress::AtLeast(1));
-        let diagnostic = TransferError::flush_with_diagnostic(failure, TransferProgress::Exact(3), true);
+        let diagnostic = TransferError::flush_with_diagnostic(failure, TransferProgress::Exact(3), true, false);
 
         assert_eq!(TransferProgress::Exact(3), diagnostic.progress());
         assert!(diagnostic.flush_overlaps_delivered());
