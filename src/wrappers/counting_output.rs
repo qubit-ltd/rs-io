@@ -7,6 +7,7 @@
 // =============================================================================
 
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use crate::ByteOutput;
 use crate::Output;
@@ -17,7 +18,9 @@ use crate::TransferProgress;
 use crate::TransferResult;
 use crate::traits::validate_write_count;
 
-/// Output wrapper that counts successfully accepted items.
+/// Output wrapper that counts successfully accepted items. An unknown stream
+/// position, including an overreported count, is latched; recover the output
+/// externally and rebuild the wrapper before writing again.
 ///
 /// The counter saturates at [`u64::MAX`].
 ///
@@ -42,6 +45,8 @@ pub struct CountingOutput<O> {
     inner: O,
     /// Saturating count of accepted items.
     items_written: u64,
+    /// Failure retained while the underlying stream position is unknown.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<O> CountingOutput<O> {
@@ -59,6 +64,7 @@ impl<O> CountingOutput<O> {
         Self {
             inner,
             items_written: 0,
+            recovery_error: None,
         }
     }
 
@@ -161,14 +167,19 @@ where
     /// Returns an error from the wrapped output, including
     /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
     ///
-    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
-    /// changing the counter.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] with an
+    /// unknown progress lower bound and latches the wrapper. Later writes
+    /// return `RecoveryRequired` without calling the wrapped output; use
+    /// [`into_inner`](Self::into_inner) to reconcile it externally.
     ///
     /// # Safety
     ///
     /// `index..index + count` must be a valid range in `input`.
     #[inline]
     unsafe fn write_unchecked(&mut self, input: &[Self::Item], index: usize, count: usize) -> TransferResult<usize> {
+        if let Some(cause) = &self.recovery_error {
+            return Err(TransferError::recovery_required(Arc::clone(cause)));
+        }
         let source = &input[index..index + count];
         let written = match self
             .inner
@@ -183,11 +194,24 @@ where
                 self.items_written = self
                     .items_written
                     .saturating_add(u64::try_from(confirmed).unwrap_or(u64::MAX));
+                if matches!(error.progress(), TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. })
+                {
+                    let cause = Arc::new(error);
+                    self.recovery_error = Some(Arc::clone(&cause));
+                    return Err(TransferError::recovery_required(cause));
+                }
                 return Err(error);
             }
         };
-        validate_write_count(written, source.len())
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_write_count(written, source.len()) {
+            let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            self.recovery_error = Some(Arc::clone(&cause));
+            return Err(TransferError::RecoveryRequired {
+                cause,
+                progress: TransferProgress::AtLeast(0),
+            });
+        }
         let written_u64 = u64::try_from(written).unwrap_or(u64::MAX);
         self.items_written = self.items_written.saturating_add(written_u64);
         Ok(written)

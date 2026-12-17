@@ -72,6 +72,8 @@ fn test_counting_output_rejects_safe_overreported_count() {
     let error = Output::write(&mut wrapper, b"ab").unwrap_err();
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(0, wrapper.items_written());
+    let retry = Output::write(&mut wrapper, b"ab").unwrap_err();
+    assert!(matches!(retry, qubit_io::TransferError::RecoveryRequired { .. }));
 }
 
 #[test]

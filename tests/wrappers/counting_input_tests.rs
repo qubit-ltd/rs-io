@@ -77,6 +77,8 @@ fn test_counting_input_rejects_safe_overreported_count() {
     let error = qubit_io::Input::read(&mut wrapper, &mut bytes).unwrap_err();
     assert_eq!(std::io::ErrorKind::InvalidData, error.kind());
     assert_eq!(0, wrapper.items_read());
+    let retry = qubit_io::Input::read(&mut wrapper, &mut bytes).unwrap_err();
+    assert!(matches!(retry, qubit_io::TransferError::RecoveryRequired { .. }));
 }
 
 #[test]

@@ -38,8 +38,9 @@ pub(crate) fn mirror_write<O: Output>(branch: &mut O, input: &[O::Item]) -> Resu
                 ));
             }
             Ok(written) => {
-                validate_write_count(written, input.len() - confirmed)
-                    .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(confirmed)))?;
+                if let Err(error) = validate_write_count(written, input.len() - confirmed) {
+                    return Err(TransferError::from_io(error, TransferProgress::AtLeast(confirmed)));
+                }
                 confirmed += written;
             }
             Err(error) => {
