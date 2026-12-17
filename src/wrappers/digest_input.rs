@@ -33,17 +33,75 @@ use crate::traits::validate_read_count;
 /// # Returns
 ///
 /// Returns the combined progress, saturating the lower bound at `usize::MAX`.
-fn accumulate_digest_progress(error: TransferError, confirmed_before: usize, requested: usize) -> TransferError {
+fn accumulate_digest_progress(error: TransferError, confirmed_before: TransferProgress, requested: usize) -> TransferError {
     let step = match error.progress() {
         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
     };
-    if confirmed_before.checked_add(step).is_none() {
+    let (confirmed_count, confirmed_is_exact) = match confirmed_before {
+        TransferProgress::Exact(count) => (count, true),
+        TransferProgress::AtLeast(count) => (count, false),
+    };
+    if confirmed_count.checked_add(step).is_some() {
+        let accumulated = error.with_accumulated_progress(confirmed_count, requested);
+        if confirmed_is_exact {
+            accumulated
+        } else {
+            let total = match accumulated.progress() {
+                TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+            };
+            TransferError::from_io(
+                io::Error::new(accumulated.kind(), accumulated),
+                TransferProgress::AtLeast(total),
+            )
+        }
+    } else {
         TransferError::from_io(
             io::Error::new(io::ErrorKind::InvalidData, error),
             TransferProgress::AtLeast(usize::MAX),
         )
-    } else {
-        error.with_accumulated_progress(confirmed_before, requested)
+    }
+}
+
+fn add_digest_progress(total: TransferProgress, count: usize) -> TransferProgress {
+    match total {
+        TransferProgress::Exact(previous) => previous
+            .checked_add(count)
+            .map_or(TransferProgress::AtLeast(usize::MAX), TransferProgress::Exact),
+        TransferProgress::AtLeast(previous) => TransferProgress::AtLeast(previous.saturating_add(count)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::accumulate_digest_progress;
+    use super::add_digest_progress;
+    use crate::TransferError;
+    use crate::TransferProgress;
+
+    fn failed_step() -> TransferError {
+        TransferError::from_io(io::Error::other("controlled failure"), TransferProgress::Exact(0))
+    }
+
+    #[test]
+    fn test_digest_progress_accumulation_preserves_exact_maximum() {
+        let total = add_digest_progress(TransferProgress::Exact(usize::MAX - 1), 1);
+        assert_eq!(TransferProgress::Exact(usize::MAX), total);
+        assert_eq!(TransferProgress::Exact(0), failed_step().progress());
+        let error = accumulate_digest_progress(failed_step(), total, 1);
+
+        assert_eq!(TransferProgress::Exact(usize::MAX), error.progress());
+    }
+
+    #[test]
+    fn test_digest_progress_accumulation_preserves_at_least_maximum() {
+        let total = add_digest_progress(TransferProgress::Exact(usize::MAX - 1), 2);
+        assert_eq!(TransferProgress::AtLeast(usize::MAX), total);
+        assert_eq!(TransferProgress::Exact(0), failed_step().progress());
+        let error = accumulate_digest_progress(failed_step(), total, 1);
+
+        assert_eq!(TransferProgress::AtLeast(usize::MAX), error.progress());
     }
 }
 
@@ -162,7 +220,7 @@ where
     {
         let mut hasher = D::new();
         let mut buffer = [0; DEFAULT_COPY_BUFFER_SIZE];
-        let mut total_read = 0_usize;
+        let mut total_read = TransferProgress::Exact(0);
         loop {
             let read = match input.read(&mut buffer) {
                 Ok(read) => read,
@@ -181,13 +239,16 @@ where
                 }
             };
             if let Err(error) = validate_read_count(read, buffer.len()) {
-                return Err(TransferError::from_io(error, TransferProgress::AtLeast(total_read)));
+                let confirmed = match total_read {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                return Err(TransferError::from_io(error, TransferProgress::AtLeast(confirmed)));
             }
             if read == 0 {
                 return Ok(hasher.finalize());
             }
             hasher.update(&buffer[..read]);
-            total_read = total_read.saturating_add(read);
+            total_read = add_digest_progress(total_read, read);
         }
     }
 
@@ -439,7 +500,7 @@ mod progress_tests {
     #[test]
     fn test_digest_progress_saturates_at_usize_max() {
         let error = TransferError::from_io(io::Error::from(io::ErrorKind::BrokenPipe), TransferProgress::AtLeast(2));
-        let error = accumulate_digest_progress(error, usize::MAX - 1, 8);
+        let error = accumulate_digest_progress(error, TransferProgress::Exact(usize::MAX - 1), 8);
         assert_eq!(TransferProgress::AtLeast(usize::MAX), error.progress());
     }
 }
