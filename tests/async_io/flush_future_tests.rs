@@ -137,10 +137,7 @@ impl AsyncOutput for HookThenReportedProgressFlush {
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         let nested = TransferError::from_io(Error::other("nested diagnostic progress"), TransferProgress::Exact(9));
         let stage_progress = self.get_mut().stage_progress;
-        Poll::Ready(Err(TransferError::flush(
-            Error::other(nested),
-            stage_progress,
-        )))
+        Poll::Ready(Err(TransferError::flush(Error::other(nested), stage_progress)))
     }
 
     fn poll_drain_buffer(

@@ -241,7 +241,10 @@ impl Output for IndeterminateMirrorFailureSink {
 
     unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
         Err(TransferError::mirror(
-            Some(TransferError::from_io(Error::from_raw_os_error(13), TransferProgress::AtLeast(1))),
+            Some(TransferError::from_io(
+                Error::from_raw_os_error(13),
+                TransferProgress::AtLeast(1),
+            )),
             Some(TransferError::from_io(
                 Error::new(
                     ErrorKind::BrokenPipe,
@@ -394,7 +397,10 @@ fn test_mirror_indeterminate_failure_preserves_each_branch_through_recovery() {
     let recovery = second.recovery_cause().expect("original mirror cause");
     assert_eq!(ErrorKind::PermissionDenied, recovery.primary_error().unwrap().kind());
     assert_eq!(ErrorKind::BrokenPipe, recovery.branch_error().unwrap().kind());
-    assert_eq!(Some(13), recovery.primary_error().unwrap().raw_io_error().unwrap().raw_os_error());
+    assert_eq!(
+        Some(13),
+        recovery.primary_error().unwrap().raw_io_error().unwrap().raw_os_error()
+    );
     let recovery_payload = recovery
         .branch_error()
         .unwrap()

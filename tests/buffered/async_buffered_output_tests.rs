@@ -1436,7 +1436,7 @@ fn test_bare_close_preserves_unknown_close_effect_progress() {
 fn test_nested_buffered_close_details_keep_each_layer_progress() {
     let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(usize::MAX)], false, true);
     let inner_output = *Pin::into_inner(inner);
-    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(
+    let mut output = std::pin::pin!(AsyncBufferedOutput::with_capacity(
         AsyncBufferedOutput::with_capacity(inner_output, 8),
         8,
     ));

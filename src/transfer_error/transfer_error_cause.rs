@@ -12,19 +12,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use super::TransferError;
-
-/// A route through nested transfer errors to an I/O leaf.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum TransferErrorPath {
-    /// Descend through a buffered-drain wrapper.
-    Drain,
-    /// Descend through the primary mirror branch.
-    MirrorPrimary,
-    /// Descend through the mirrored branch.
-    MirrorBranch,
-    /// Descend through a recovery-required wrapper.
-    RecoveryRequired,
-}
+use super::TransferErrorPath;
 
 /// Exposes the corresponding original I/O leaf through a shared transfer tree.
 #[derive(Debug)]
@@ -47,8 +35,18 @@ impl TransferErrorCause {
         for step in &self.path {
             error = match (step, error) {
                 (TransferErrorPath::Drain, TransferError::Drain { cause, .. }) => cause,
-                (TransferErrorPath::MirrorPrimary, TransferError::Mirror { primary: Some(cause), .. }) => cause,
-                (TransferErrorPath::MirrorBranch, TransferError::Mirror { branch: Some(cause), .. }) => cause,
+                (
+                    TransferErrorPath::MirrorPrimary,
+                    TransferError::Mirror {
+                        primary: Some(cause), ..
+                    },
+                ) => cause,
+                (
+                    TransferErrorPath::MirrorBranch,
+                    TransferError::Mirror {
+                        branch: Some(cause), ..
+                    },
+                ) => cause,
                 (TransferErrorPath::RecoveryRequired, TransferError::RecoveryRequired { cause, .. }) => cause,
                 _ => error,
             };
@@ -70,6 +68,10 @@ impl TransferErrorCause {
         /// # Returns
         ///
         /// The first original I/O error, or `None` when the subtree has none.
+        ///
+        /// # Parameters
+        ///
+        /// - `error`: Error subtree to search.
         fn find(error: &TransferError) -> Option<&std::io::Error> {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => Some(cause),
@@ -95,27 +97,6 @@ impl TransferErrorCause {
             TransferError::Flush { cause, .. } => cause,
             error => error,
         }
-    }
-}
-
-/// Typed details for a failure returned by the close operation itself.
-#[derive(Debug)]
-pub(super) struct CloseDiagnostic {
-    /// Items delivered before close was called.
-    pub(super) delivered: crate::TransferProgress,
-    /// Original failure returned by close.
-    pub(super) cause: Box<TransferError>,
-}
-
-impl Display for CloseDiagnostic {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(self.cause.as_ref(), formatter)
-    }
-}
-
-impl Error for CloseDiagnostic {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.cause.as_ref())
     }
 }
 
