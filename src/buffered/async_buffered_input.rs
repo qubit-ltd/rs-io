@@ -23,7 +23,7 @@ use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
 use crate::traits::validate_read_count;
 
@@ -477,7 +477,8 @@ where
             Poll::Ready(Ok(0)) => Poll::Ready(Ok(false)),
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::AtLeast(0))));
+                    let error = TransferError::from_io(error, TransferProgress::AtLeast(0));
+                    return Poll::Ready(Err(this.latch_position_unknown(error)));
                 }
                 // SAFETY: The local check validated `read` against the spare
                 // tail.
@@ -487,21 +488,8 @@ where
                 Poll::Ready(Ok(true))
             }
             Poll::Ready(Err(error)) => {
-                let confirmed = match error.progress() {
-                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => count,
-                    _ => {
-                        return Poll::Ready(Err(TransferError::from_io(
-                            Error::new(ErrorKind::InvalidData, error),
-                            TransferProgress::AtLeast(0),
-                        )));
-                    }
-                };
-                // SAFETY: The error confirms this initialized prefix in the
-                // spare region offered to the inner reader.
-                unsafe {
-                    this.buffer.advance(confirmed);
-                }
-                Poll::Ready(Err(this.latch_position_unknown(normalize_async_transfer_error(error))))
+                let error = normalize_async_poll_error(error);
+                Poll::Ready(Err(this.latch_position_unknown(error)))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -818,10 +806,12 @@ where
                 Poll::Ready(Ok(read)) => Poll::Ready(
                     validate_read_count(read, count)
                         .map(|()| read)
-                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0))),
+                        .map_err(|error| {
+                            this.latch_position_unknown(TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                        }),
                 ),
                 Poll::Ready(Err(error)) => {
-                    Poll::Ready(Err(this.latch_position_unknown(normalize_async_transfer_error(error))))
+                    Poll::Ready(Err(this.latch_position_unknown(normalize_async_poll_error(error))))
                 }
                 Poll::Pending => Poll::Pending,
             };
@@ -837,7 +827,8 @@ where
             Poll::Ready(Ok(0)) => Poll::Ready(Ok(0)),
             Poll::Ready(Ok(fetched)) => {
                 if let Err(error) = validate_read_count(fetched, requested) {
-                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::AtLeast(0))));
+                    let error = TransferError::from_io(error, TransferProgress::AtLeast(0));
+                    return Poll::Ready(Err(this.latch_position_unknown(error)));
                 }
                 // SAFETY: The local check validated `fetched` against the
                 // backing buffer.
@@ -853,29 +844,8 @@ where
                 Poll::Ready(Ok(read))
             }
             Poll::Ready(Err(error)) => {
-                let confirmed = match error.progress() {
-                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => count,
-                    _ => {
-                        return Poll::Ready(Err(TransferError::from_io(
-                            Error::new(ErrorKind::InvalidData, error),
-                            TransferProgress::AtLeast(0),
-                        )));
-                    }
-                };
-                // SAFETY: The error confirms an initialized prefix inside the
-                // bounded spare range offered above.
-                unsafe {
-                    this.buffer.advance(confirmed);
-                }
-                let read = confirmed;
-                if read != 0 {
-                    output[index..index + read].clone_from_slice(&this.buffer.readable()[..read]);
-                    // SAFETY: The confirmed prefix was just copied out.
-                    unsafe {
-                        this.buffer.consume(read);
-                    }
-                }
-                Poll::Ready(Err(this.latch_position_unknown(normalize_async_transfer_error(error))))
+                let error = normalize_async_poll_error(error);
+                Poll::Ready(Err(this.latch_position_unknown(error)))
             }
             Poll::Pending => Poll::Pending,
         }
