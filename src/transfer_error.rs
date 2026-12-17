@@ -338,7 +338,17 @@ impl TransferError {
                         .and_then(|source| source.downcast_mut::<CloseDiagnostic>())
                     {
                         if let Some(delivered) = deliveries.get(*index) {
-                            diagnostic.set_delivered(TransferProgress::Exact(*delivered));
+                            let restored = match diagnostic.delivered {
+                                TransferProgress::Exact(current) if current > *delivered => {
+                                    TransferProgress::Exact(current)
+                                }
+                                TransferProgress::AtLeast(current) if current >= *delivered => {
+                                    TransferProgress::AtLeast(current)
+                                }
+                                TransferProgress::AtLeast(_) => TransferProgress::AtLeast(*delivered),
+                                TransferProgress::Exact(_) => TransferProgress::Exact(*delivered),
+                            };
+                            diagnostic.set_delivered(restored);
                             *index += 1;
                         }
                         restore(&mut diagnostic.cause, deliveries, index);
