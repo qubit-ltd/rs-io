@@ -33,6 +33,122 @@ use super::support_tests::PrefixThenForbiddenOutput;
 use super::support_tests::TestOutput;
 use super::support_tests::error_chain_contains;
 
+fn error_chain_has_payload(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if cause.downcast_ref::<io::Error>().is_some_and(|error| {
+            error
+                .get_ref()
+                .and_then(|payload| payload.downcast_ref::<RecoveryPayload>())
+                .is_some()
+        }) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn error_chain_has_system_code(error: &(dyn std::error::Error + 'static), code: i32) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if cause.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error) == Some(code) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+#[derive(Debug)]
+struct RecoveryPayload;
+
+impl std::fmt::Display for RecoveryPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("recovery payload")
+    }
+}
+
+impl std::error::Error for RecoveryPayload {}
+
+#[test]
+fn test_async_recovery_preserves_drain_payload_and_pending_suffix() {
+    let original = io::Error::new(io::ErrorKind::BrokenPipe, RecoveryPayload);
+    let (mut output, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::UnknownError(original)],
+        false,
+        false,
+    );
+    buffer_abc(&mut output);
+    let mut cx = context();
+    let first = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("indeterminate drain should fail: {other:?}"),
+    };
+    assert!(error_chain_has_payload(&first));
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    let calls = state.borrow().write_calls;
+    let recovery = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("latched recovery should reject another drain: {other:?}"),
+    };
+    assert!(recovery.recovery_cause().is_some_and(|cause| error_chain_has_payload(cause)));
+    assert_eq!(calls, state.borrow().write_calls);
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+}
+
+struct SystemCodeOutput {
+    calls: Rc<Cell<usize>>,
+}
+
+impl AsyncOutput for SystemCodeOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the safe poll_write override should be used")
+    }
+
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<TransferResult<usize>> {
+        self.calls.set(self.calls.get() + 1);
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::from_raw_os_error(13),
+            TransferProgress::AtLeast(0),
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_async_recovery_preserves_direct_write_system_code() {
+    let calls = Rc::new(Cell::new(0));
+    let inner = SystemCodeOutput {
+        calls: Rc::clone(&calls),
+    };
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 4));
+    let mut cx = context();
+    let first = unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"large", 0, 5) };
+    let first = match first {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("indeterminate direct write should fail: {other:?}"),
+    };
+    assert!(error_chain_has_system_code(&first, 13));
+    let recovery = match unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"next", 0, 4) } {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("latched recovery should reject another write: {other:?}"),
+    };
+    assert!(recovery.recovery_cause().is_some_and(|cause| error_chain_has_system_code(cause, 13)));
+    assert_eq!(1, calls.get());
+}
+
 #[test]
 fn test_async_buffered_output_uses_requested_capacity() {
     let output = AsyncBufferedOutput::with_capacity(TestOutput, 3);
