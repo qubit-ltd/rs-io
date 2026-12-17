@@ -325,7 +325,10 @@ fn test_default_poll_accepts_valid_short_success() {
     let mut input = ScriptInput(VecDeque::from([Step::Count(1)]));
     let mut bytes = [0; 3];
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(Pin::new(&mut input).poll_read(&mut cx, &mut bytes), Poll::Ready(Ok(1))));
+    assert!(matches!(
+        Pin::new(&mut input).poll_read(&mut cx, &mut bytes),
+        Poll::Ready(Ok(1))
+    ));
 }
 
 #[test]

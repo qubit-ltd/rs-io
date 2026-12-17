@@ -8,14 +8,20 @@
 
 use std::any::type_name;
 use std::future::Future;
+use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use qubit_io::AsyncOutput;
 use qubit_io::FlushFuture;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
 
+use super::support_tests::DrainPoll;
+use super::support_tests::DrainTrackingOutput;
 use super::support_tests::ForbiddenErrorOutput;
 use super::support_tests::TestOutput;
 
@@ -49,4 +55,64 @@ fn test_flush_future_rejects_forbidden_error_kinds() {
                 .is_some_and(|source| source.to_string().contains("forbidden flush error"))
         );
     }
+}
+
+#[test]
+fn test_drain_adapter_is_object_safe_and_default_resets_delivered() {
+    let mut output = TestOutput;
+    let mut pinned = Pin::new(&mut output);
+    let mut output: Pin<&mut dyn AsyncOutput<Item = u8>> = pinned.as_mut();
+    let mut delivered = 9;
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(matches!(
+        output.as_mut().poll_drain_buffer(&mut cx, &mut delivered),
+        Poll::Ready(Ok(())),
+    ));
+    assert_eq!(delivered, 0);
+}
+
+#[test]
+fn test_flush_future_accumulates_drained_progress_across_pending() {
+    let mut output = DrainTrackingOutput::new(
+        [DrainPoll::Pending(2), DrainPoll::Ready(3)],
+        Some(Error::new(ErrorKind::BrokenPipe, "flush failed after drain")),
+        None,
+    );
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(matches!(Future::poll(Pin::new(&mut future), &mut cx), Poll::Pending));
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected flush result: {other:?}"),
+    };
+
+    assert!(matches!(error, TransferError::Flush { .. }));
+    assert_eq!(error.progress(), TransferProgress::Exact(5));
+}
+
+#[test]
+fn test_flush_future_restart_starts_a_fresh_delivery_count() {
+    let mut output = DrainTrackingOutput::new(
+        [
+            DrainPoll::Pending(2),
+            DrainPoll::Error(3, Error::new(ErrorKind::BrokenPipe, "drain failed")),
+        ],
+        None,
+        None,
+    );
+    let mut first = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(Future::poll(Pin::new(&mut first), &mut cx), Poll::Pending));
+    drop(first);
+
+    let mut restarted = FlushFuture::new(Pin::new(&mut output));
+    let error = match Future::poll(Pin::new(&mut restarted), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected restarted flush result: {other:?}"),
+    };
+
+    assert!(matches!(error, TransferError::Drain { .. }));
+    assert_eq!(error.progress(), TransferProgress::Exact(3));
 }

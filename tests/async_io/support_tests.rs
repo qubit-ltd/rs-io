@@ -220,6 +220,79 @@ impl AsyncClose for TestOutput {
     }
 }
 
+pub(super) enum DrainPoll {
+    Pending(usize),
+    Ready(usize),
+    Error(usize, Error),
+}
+
+pub(super) struct DrainTrackingOutput {
+    steps: VecDeque<DrainPoll>,
+    flush_error: Option<Error>,
+    close_error: Option<Error>,
+}
+
+impl DrainTrackingOutput {
+    pub(super) fn new(
+        steps: impl IntoIterator<Item = DrainPoll>,
+        flush_error: Option<Error>,
+        close_error: Option<Error>,
+    ) -> Self {
+        Self {
+            steps: VecDeque::from_iter(steps),
+            flush_error,
+            close_error,
+        }
+    }
+}
+
+impl AsyncOutput for DrainTrackingOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<Result<usize>> {
+        unreachable!("drain tracking output is used only by flush and close futures")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        match self.get_mut().flush_error.take() {
+            Some(error) => Poll::Ready(Err(transfer_error(error))),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_drain_buffer(self: Pin<&mut Self>, _cx: &mut Context<'_>, delivered: &mut usize) -> Poll<Result<()>> {
+        match self.get_mut().steps.pop_front().expect("scripted drain step") {
+            DrainPoll::Pending(count) => {
+                *delivered += count;
+                Poll::Pending
+            }
+            DrainPoll::Ready(count) => {
+                *delivered += count;
+                Poll::Ready(Ok(()))
+            }
+            DrainPoll::Error(count, error) => {
+                *delivered += count;
+                Poll::Ready(Err(transfer_error(error)))
+            }
+        }
+    }
+}
+
+impl AsyncClose for DrainTrackingOutput {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        match self.get_mut().close_error.take() {
+            Some(error) => Poll::Ready(Err(transfer_error(error))),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PollResult {
     Pending,

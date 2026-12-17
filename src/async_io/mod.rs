@@ -89,6 +89,28 @@ pub(crate) fn normalize_async_poll_error(error: TransferError) -> TransferError 
     }
 }
 
+/// Normalizes one buffered-drain failure and attaches the operation's
+/// confirmed delivery prefix.
+///
+/// # Parameters
+///
+/// - `error`: Failure returned by one buffered-drain poll.
+/// - `delivered`: Confirmed item prefix accumulated by the driving operation.
+///
+/// # Returns
+///
+/// A drain-stage error with the operation-relative confirmed prefix.
+pub(crate) fn normalize_async_drain_error(error: TransferError, delivered: usize) -> TransferError {
+    let error = normalize_async_poll_error(error);
+    let progress = match error.progress() {
+        crate::TransferProgress::Exact(0) => crate::TransferProgress::Exact(delivered),
+        crate::TransferProgress::Exact(_) | crate::TransferProgress::AtLeast(_) => {
+            crate::TransferProgress::AtLeast(delivered)
+        }
+    };
+    TransferError::drain(error, progress)
+}
+
 mod close_future;
 #[cfg(feature = "digest")]
 mod digest_all_future;
