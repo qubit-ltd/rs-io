@@ -380,9 +380,13 @@ where
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
-        let inner_state = state.inner();
-        let result = inner.poll_drain_buffer_with_state(cx, inner_state);
-        state.deepest_delivered = inner_state.deepest_delivered;
+        let (result, delivered, deepest_delivered) = {
+            let inner_state = state.inner();
+            let result = inner.poll_drain_buffer_with_state(cx, inner_state);
+            (result, inner_state.delivered, inner_state.deepest_delivered)
+        };
+        state.delivered = delivered;
+        state.deepest_delivered = deepest_delivered;
         result
     }
 }

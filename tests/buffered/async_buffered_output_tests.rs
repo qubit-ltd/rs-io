@@ -1690,7 +1690,6 @@ fn test_counted_named_close_skips_close_after_nested_pre_close_drain_failure() {
     while let Some(cause) = source {
         if let Some(TransferError::Drain { progress, .. }) = cause.downcast_ref::<TransferError>() {
             inner_drain_progress = Some(*progress);
-            break;
         }
         source = cause.source();
     }
