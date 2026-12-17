@@ -593,6 +593,24 @@ impl AsyncOutput for HookThenReportedProgressFlush {
 }
 
 #[test]
+fn test_named_flush_retains_legacy_hook_delivery_on_zero_progress_terminal_failure() {
+    let mut output = HookThenReportedProgressFlush {
+        stage_progress: TransferProgress::Exact(0),
+    };
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("terminal flush should fail after legacy-hook delivery: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert!(error.to_string().contains("nested diagnostic progress"));
+}
+
+#[test]
 fn test_named_flush_adds_hook_progress_once_to_indeterminate_stage_progress() {
     let mut output = HookThenReportedProgressFlush {
         stage_progress: TransferProgress::AtLeast(0),
