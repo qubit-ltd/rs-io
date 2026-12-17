@@ -309,8 +309,10 @@ including `WriteZero`, an impossible count, or an unwind during write, flush,
 position query, or seek makes recovery indeterminate. Normally returned flush,
 position, and seek errors do not themselves change recovery status. Ordinary
 seeking drains first; `Current(0)` does not. Reconcile external effects before
-replaying retained items, even when the buffer is empty. See the user guide for
-details.
+replaying retained items, even when the buffer is empty. Async drain errors also
+preserve confirmed prefixes: `Exact` leaves a determinate suffix, while `AtLeast`
+requires reconciling the destination before replay. The user guide explains tracker
+recovery, copy error progress, and the synchronous `Interrupted` retry contract.
 
 ### Content digests
 
