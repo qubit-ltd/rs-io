@@ -15,6 +15,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use qubit_io::AsyncBufferedInput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
@@ -55,10 +56,18 @@ impl AsyncInput for ScriptInput {
                 Error::new(kind, "scripted read failure"),
                 TransferProgress::Exact(0),
             ))),
-            Step::ErrorProgress(kind, progress) => Poll::Ready(Err(TransferError::from_io(
-                Error::new(kind, "scripted read failure"),
-                progress,
-            ))),
+            Step::ErrorProgress(kind, progress) => {
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                if confirmed <= count {
+                    output[index..index + confirmed].fill(7);
+                }
+                Poll::Ready(Err(TransferError::from_io(
+                    Error::new(kind, "scripted read failure"),
+                    progress,
+                )))
+            }
         }
     }
 }
@@ -290,7 +299,10 @@ fn test_single_poll_normalization_keeps_the_original_fault_traceable() {
 
 #[test]
 fn test_named_single_poll_future_normalizes_safe_override_progress() {
-    let mut input = SafeOverrideInput;
+    let mut input = ScriptInput(VecDeque::from([Step::ErrorProgress(
+        ErrorKind::BrokenPipe,
+        TransferProgress::Exact(1),
+    )]));
     let mut bytes = [0; 2];
     let mut future = qubit_io::ReadFuture::new(Pin::new(&mut input), &mut bytes);
     let mut cx = Context::from_waker(Waker::noop());
@@ -301,7 +313,27 @@ fn test_named_single_poll_future_normalizes_safe_override_progress() {
 
     assert_eq!(error.progress(), TransferProgress::AtLeast(0));
     assert_eq!(error.kind(), ErrorKind::InvalidData);
-    assert!(error_chain_contains(&error, "safe override read failure"));
+    assert!(error_chain_contains(&error, "scripted read failure"));
+}
+
+#[test]
+fn test_buffered_input_preserves_prefix_from_same_single_poll_violation() {
+    let mut input = Box::pin(AsyncBufferedInput::with_capacity(
+        ScriptInput(VecDeque::from([Step::ErrorProgress(
+            ErrorKind::BrokenPipe,
+            TransferProgress::Exact(1),
+        )])),
+        4,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match input.as_mut().poll_fill_more(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert!(error_chain_contains(&error, "scripted read failure"));
+    assert_eq!([7], input.unread());
 }
 
 #[test]
@@ -372,6 +404,34 @@ fn test_tokio_read_only_advances_filled_cursor_by_validated_count() {
     assert!(error_chain_contains(&error, "reported"));
 }
 
+#[cfg(feature = "tokio")]
+#[test]
+fn test_tokio_read_normalizes_same_single_poll_violation_without_advancing_cursor() {
+    use qubit_io::TokioAsyncRead;
+    use tokio::io::AsyncRead as _;
+    use tokio::io::ReadBuf;
+
+    let mut reader = TokioAsyncRead::new(ScriptInput(VecDeque::from([Step::ErrorProgress(
+        ErrorKind::BrokenPipe,
+        TransferProgress::Exact(1),
+    )])));
+    let mut storage = [0; 2];
+    let mut output = ReadBuf::new(&mut storage);
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Pin::new(&mut reader).poll_read(&mut cx, &mut output) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert!(error_chain_contains(&error, "scripted read failure"));
+    let transfer_error = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<TransferError>())
+        .expect("normalized transfer error remains the I/O cause");
+    assert_eq!(TransferProgress::AtLeast(0), transfer_error.progress());
+    assert!(output.filled().is_empty());
+}
+
 #[cfg(feature = "futures-io")]
 #[test]
 fn test_futures_bridge_normalizes_scripted_error_and_keeps_source() {
@@ -391,6 +451,11 @@ fn test_futures_bridge_normalizes_scripted_error_and_keeps_source() {
 
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert!(error_chain_contains(&error, "scripted read failure"));
+    let transfer_error = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<TransferError>())
+        .expect("normalized transfer error remains the I/O cause");
+    assert_eq!(TransferProgress::AtLeast(0), transfer_error.progress());
 }
 
 #[cfg(feature = "futures-io")]

@@ -23,9 +23,51 @@ use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
-use crate::async_io::normalize_async_poll_error;
+use crate::async_io::normalize_async_transfer_error;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
 use crate::traits::validate_read_count;
+
+fn original_reported_progress(error: &TransferError) -> TransferProgress {
+    let direct = error.progress();
+    if direct == TransferProgress::AtLeast(0) && error.kind() == ErrorKind::InvalidData {
+        if let Some(raw) = error.raw_io_error() {
+            if raw.kind() == ErrorKind::InvalidData {
+                if let Some(nested) = raw.get_ref().and_then(|cause| cause.downcast_ref::<TransferError>()) {
+                    if nested.progress() != TransferProgress::Exact(0) {
+                        return nested.progress();
+                    }
+                }
+            }
+        }
+    }
+    direct
+}
+
+/// Validates the confirmed prefix reported by one failed buffered read poll.
+fn normalize_buffered_input_error(error: TransferError, requested: usize) -> (TransferError, usize) {
+    let error = normalize_async_transfer_error(error);
+    if let Some(mirrored) = error.mirrored_progress() {
+        if error.progress() == TransferProgress::Exact(0) && mirrored == TransferProgress::Exact(0) {
+            return (error, 0);
+        }
+        return (
+            TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(0)),
+            0,
+        );
+    }
+    let reported = original_reported_progress(&error);
+    match reported {
+        TransferProgress::Exact(0) => (error, 0),
+        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => (
+            TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(count)),
+            count,
+        ),
+        TransferProgress::Exact(_) | TransferProgress::AtLeast(_) => (
+            TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(0)),
+            0,
+        ),
+    }
+}
 
 /// Buffered asynchronous item input.
 ///
@@ -488,7 +530,12 @@ where
                 Poll::Ready(Ok(true))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_poll_error(error);
+                let (error, confirmed) = normalize_buffered_input_error(error, requested);
+                // SAFETY: The error's confirmed prefix was validated against
+                // the offered spare range before changing the readable window.
+                unsafe {
+                    this.buffer.advance(confirmed);
+                }
                 Poll::Ready(Err(this.latch_position_unknown(error)))
             }
             Poll::Pending => Poll::Pending,
@@ -811,7 +858,8 @@ where
                         }),
                 ),
                 Poll::Ready(Err(error)) => {
-                    Poll::Ready(Err(this.latch_position_unknown(normalize_async_poll_error(error))))
+                    let (error, _) = normalize_buffered_input_error(error, count);
+                    Poll::Ready(Err(this.latch_position_unknown(error)))
                 }
                 Poll::Pending => Poll::Pending,
             };
@@ -844,7 +892,12 @@ where
                 Poll::Ready(Ok(read))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_poll_error(error);
+                let (error, confirmed) = normalize_buffered_input_error(error, requested);
+                // SAFETY: The error's confirmed prefix was validated against
+                // the offered spare range before changing the readable window.
+                unsafe {
+                    this.buffer.advance(confirmed);
+                }
                 Poll::Ready(Err(this.latch_position_unknown(error)))
             }
             Poll::Pending => Poll::Pending,

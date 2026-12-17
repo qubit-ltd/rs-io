@@ -478,8 +478,14 @@ impl AsyncInput for CountedErrorInput {
         panic!("the safe poll_read override must be used")
     }
 
-    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<TransferResult<usize>> {
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         self.polls.set(self.polls.get() + 1);
+        let confirmed = match self.progress {
+            TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+        };
+        if confirmed <= output.len() {
+            output[..confirmed].fill(7);
+        }
         Poll::Ready(Err(TransferError::from_io(
             io::Error::new(io::ErrorKind::BrokenPipe, "scripted input failure"),
             self.progress,
@@ -488,7 +494,7 @@ impl AsyncInput for CountedErrorInput {
 }
 
 #[test]
-fn test_async_buffered_input_rejects_error_progress_without_replaying_prefix() {
+fn test_async_buffered_input_preserves_valid_error_prefix_before_latching() {
     let polls = Rc::new(Cell::new(0));
     let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
         CountedErrorInput {
@@ -505,17 +511,78 @@ fn test_async_buffered_input_rejects_error_progress_without_replaying_prefix() {
     } {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
-            assert_eq!(TransferProgress::AtLeast(0), error.progress());
+            assert_eq!(TransferProgress::AtLeast(1), error.progress());
             assert!(error_chain_contains(&error, "scripted input failure"));
         }
         _ => panic!("expected uncertain input failure"),
     }
+    let prefix = unsafe {
+        wrapper
+            .as_mut()
+            .poll_read_unchecked(&mut context(), &mut output, 0, 1)
+    };
+    assert!(matches!(prefix, Poll::Ready(Ok(1))));
+    assert_eq!([7], output);
     let second = unsafe {
         wrapper
             .as_mut()
             .poll_read_unchecked(&mut context(), &mut output, 0, 1)
     };
     assert_invalid_data(second);
+    assert_eq!(1, polls.get());
+}
+
+#[test]
+fn test_async_buffered_input_preserves_in_bounds_error_prefix_for_decomposition() {
+    let polls = Rc::new(Cell::new(0));
+    let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+        CountedErrorInput {
+            polls: Rc::clone(&polls),
+            progress: TransferProgress::Exact(2),
+        },
+        4,
+    ));
+    match wrapper.as_mut().poll_fill_more(&mut context()) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::InvalidData, error.kind());
+            assert_eq!(TransferProgress::AtLeast(2), error.progress());
+            assert!(error_chain_contains(&error, "scripted input failure"));
+        }
+        _ => panic!("expected invalidated source position"),
+    }
+    assert_eq!([7, 7], wrapper.unread());
+    match wrapper.as_mut().poll_fill_more(&mut context()) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::InvalidData, error.kind());
+            assert!(error_chain_contains(&error, "scripted input failure"));
+        }
+        _ => panic!("the latched position must reject another inner read"),
+    }
+    assert_eq!([7, 7], wrapper.unread());
+    let (inner, buffer) = Pin::into_inner(wrapper).into_parts();
+    assert_eq!(1, inner.polls.get());
+    assert_eq!([7, 7], buffer.readable());
+}
+
+#[test]
+fn test_async_buffered_input_discards_out_of_bounds_error_prefix() {
+    let polls = Rc::new(Cell::new(0));
+    let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+        CountedErrorInput {
+            polls: Rc::clone(&polls),
+            progress: TransferProgress::Exact(5),
+        },
+        4,
+    ));
+    match wrapper.as_mut().poll_fill_more(&mut context()) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::InvalidData, error.kind());
+            assert_eq!(TransferProgress::AtLeast(0), error.progress());
+            assert!(error_chain_contains(&error, "scripted input failure"));
+        }
+        _ => panic!("expected malformed error progress"),
+    }
+    assert!(wrapper.unread().is_empty());
     assert_eq!(1, polls.get());
 }
 
