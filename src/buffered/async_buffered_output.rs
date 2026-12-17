@@ -746,6 +746,7 @@ where
         cx: &mut Context<'_>,
         state: &mut AsyncDrainState,
     ) -> Poll<TransferResult<()>> {
+        state.mark_buffer();
         if !state.own_complete {
             match self.as_mut().poll_drain_pending(cx, &mut state.delivered) {
                 Poll::Pending => {
@@ -754,6 +755,7 @@ where
                 }
                 Poll::Ready(Err(error)) => {
                     state.deepest_delivered = state.delivered;
+                    state.failure_uncertain = matches!(error.progress(), TransferProgress::AtLeast(_));
                     let progress = error.progress();
                     return Poll::Ready(Err(TransferError::drain(error, progress)));
                 }
@@ -769,7 +771,10 @@ where
         let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
         let inner_state = state.inner();
         let result = inner.poll_drain_buffer_with_state(cx, inner_state);
-        state.deepest_delivered = inner_state.deepest_delivered;
+        let (deepest_delivered, failure_uncertain) =
+            (inner_state.deepest_delivered, inner_state.failure_uncertain);
+        state.deepest_delivered = deepest_delivered;
+        state.failure_uncertain = failure_uncertain;
         match result {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),

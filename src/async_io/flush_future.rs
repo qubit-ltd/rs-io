@@ -162,19 +162,32 @@ where
             Poll::Ready(Err(error)) => {
                 this.completed = true;
                 let delivered = this.drain_state.deepest_delivered;
-                let error = if delivered != this.drain_state.delivered {
-                    TransferError::drain(error, crate::TransferProgress::Exact(delivered))
+                let progress = if this.drain_state.deepest_failure_uncertain() {
+                    crate::TransferProgress::AtLeast(delivered)
                 } else {
-                    error
+                    crate::TransferProgress::Exact(delivered)
                 };
-                return Poll::Ready(Err(normalize_async_drain_error(error, delivered)));
+                return Poll::Ready(Err(normalize_async_drain_error(
+                    TransferError::drain(error, progress),
+                    delivered,
+                )));
             }
             Poll::Ready(Ok(())) => {}
         }
         let result = this.output.as_mut().poll_flush(cx).map(|result| {
             result.map_err(|error| {
                 let error = normalize_async_transfer_error(error);
-                let progress = error.flush_progress_after_drain(this.drain_state.delivered);
+                let progress = if this.drain_state.has_default_terminal()
+                    && error.progress() == crate::TransferProgress::Exact(0)
+                    && !error.flush_overlaps_delivered()
+                {
+                    this.drain_state
+                        .deepest_buffer_delivery()
+                        .map(crate::TransferProgress::Exact)
+                        .unwrap_or_else(|| error.flush_progress_after_drain(this.drain_state.delivered))
+                } else {
+                    error.flush_progress_after_drain(this.drain_state.delivered)
+                };
                 TransferError::flush(Error::new(error.kind(), error), progress)
             })
         });

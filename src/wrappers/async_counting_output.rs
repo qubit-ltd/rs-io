@@ -253,6 +253,7 @@ where
         cx: &mut Context<'_>,
         state: &mut AsyncDrainState,
     ) -> Poll<TransferResult<()>> {
+        state.mark_transparent();
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
