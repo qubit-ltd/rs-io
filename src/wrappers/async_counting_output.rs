@@ -216,6 +216,27 @@ where
         self.inner.is_buffered()
     }
 
+    /// Forwards buffered delivery and its operation-owned progress counter.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register interest when delivery is pending.
+    /// - `delivered`: Count of items already confirmed by this operation.
+    ///
+    /// # Returns
+    ///
+    /// Returns the wrapped output's drain result without resetting its count.
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        // SAFETY: `inner` is never moved while projecting this pinned wrapper.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: The pinned wrapper keeps `inner` at a stable address.
+        unsafe { Pin::new_unchecked(&mut this.inner) }.poll_drain_buffer(cx, delivered)
+    }
+
     /// Polls a write and counts only a successful ready result.
     ///
     /// # Parameters
