@@ -105,19 +105,21 @@ pub trait AsyncOutput {
     /// Before returning [`Poll::Pending`], the implementation must arrange for
     /// `cx`'s waker to be notified when progress may be possible. Neither
     /// `Poll::Pending` nor `Poll::Ready(Err(_))` may accept items.
-    /// `WouldBlock` and `Interrupted` must not cross this asynchronous
-    /// boundary; implementations must respectively register readiness or retry
-    /// internally.
-    /// An error from one poll must report exactly `Exact(0)` progress;
-    /// `AtLeast(0)` and any nonzero `Exact` value are invalid error progress.
+    /// `WouldBlock` and `Interrupted` are forbidden at this asynchronous
+    /// boundary. The safe method normalizes either kind to `InvalidData` while
+    /// retaining the original error as its cause. A valid error reports exactly
+    /// `Exact(0)` progress; `AtLeast(0)` and nonzero `Exact` progress are
+    /// invalid. For a [`crate::TransferError::Mirror`], both lanes must report
+    /// `Exact(0)`.
     ///
     /// # Errors
     ///
-    /// Returns the output error reported by the implementation. It must not be
-    /// `WouldBlock` or `Interrupted` and must report `Exact(0)` progress. The
-    /// safe [`Self::poll_write`] method converts those forbidden error kinds
-    /// and any error with other progress to `InvalidData` with `AtLeast(0)`
-    /// while retaining the original error as its cause.
+    /// Returns the output error reported by the implementation. A valid error
+    /// reports `Exact(0)` progress; a [`crate::TransferError::Mirror`] must
+    /// report `Exact(0)` on both lanes. The safe [`Self::poll_write`] method
+    /// normalizes `WouldBlock` and `Interrupted` to `InvalidData`, retaining the
+    /// original error as its cause. Invalid progress is normalized to
+    /// `InvalidData` with `AtLeast(0)`, also retaining the original error.
     ///
     /// # Safety
     ///
@@ -142,13 +144,13 @@ pub trait AsyncOutput {
     ///
     /// [`Poll::Pending`] or a ready result containing the accepted item count.
     /// A successful count above the source length is returned as `InvalidData`
-    /// with `AtLeast(0)` progress. A failed poll must report `Exact(0)`;
-    /// `AtLeast(0)` or nonzero `Exact` progress is normalized to `InvalidData`
-    /// with `AtLeast(0)`, retaining the original error as its cause.
-    /// `WouldBlock` and `Interrupted` are also normalized to `InvalidData` with
-    /// the original error retained as the cause. A future spanning multiple
-    /// polls may include progress from earlier successful polls in its
-    /// aggregate error.
+    /// with `AtLeast(0)` progress. An error with `Exact(0)` progress is
+    /// preserved, except `WouldBlock` and `Interrupted` become `InvalidData`
+    /// with `Exact(0)`; the original error is retained as cause. Invalid
+    /// progress, including a `Mirror` whose lanes are not both `Exact(0)`,
+    /// becomes `InvalidData` with `AtLeast(0)`, retaining its cause. A future
+    /// spanning multiple polls may include progress from earlier successful
+    /// polls in its aggregate error.
     ///
     /// # Errors
     ///
@@ -156,9 +158,10 @@ pub trait AsyncOutput {
     /// errors from the underlying operation to
     /// [`std::io::ErrorKind::InvalidData`], retaining the original error in
     /// the cause chain. Other errors with valid `Exact(0)` progress are
-    /// returned unchanged. An error reporting `AtLeast(0)` or nonzero `Exact`
-    /// progress is normalized to `InvalidData` with `AtLeast(0)`, retaining
-    /// the original error as its cause. It also returns `InvalidData` with
+    /// returned unchanged. A `Mirror` error is valid only when both lanes
+    /// report `Exact(0)`. An error reporting invalid progress is normalized to
+    /// `InvalidData` with `AtLeast(0)`, retaining the original error as its
+    /// cause. It also returns `InvalidData` with
     /// `AtLeast(0)` progress if the implementation reports more items than
     /// requested. A future spanning multiple polls may include progress from
     /// earlier successful polls in its aggregate error.
