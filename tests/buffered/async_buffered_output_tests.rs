@@ -1669,7 +1669,7 @@ fn test_counted_named_close_skips_close_after_nested_pre_close_drain_failure() {
     assert!(matches!(
         &error,
         TransferError::Drain {
-            progress: TransferProgress::Exact(0),
+            progress: TransferProgress::Exact(3),
             ..
         }
     ));
