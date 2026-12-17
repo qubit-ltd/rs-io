@@ -309,10 +309,14 @@ including `WriteZero`, an impossible count, or an unwind during write, flush,
 position query, or seek makes recovery indeterminate. Normally returned flush,
 position, and seek errors do not themselves change recovery status. Ordinary
 seeking drains first; `Current(0)` does not. Reconcile external effects before
-replaying retained items, even when the buffer is empty. Async drain errors also
-preserve confirmed prefixes: `Exact` leaves a determinate suffix, while `AtLeast`
-requires reconciling the destination before replay. The user guide explains tracker
-recovery, copy error progress, and the synchronous `Interrupted` retry contract.
+replaying retained items, even when the buffer is empty. Async `into_parts()` returns `(inner, BufferedOutputRecovery<item>)`; `Pending`
+contains the exact unsent suffix, while `Indeterminate` requires reconciliation
+even when empty. A caught inner I/O panic also requires reconciliation because
+async buffering does not track panic poisoning. Async drain errors preserve confirmed
+prefixes: `Exact` leaves a determinate suffix, while `AtLeast` requires reconciling
+the destination before replay. Sync trackers likewise account for confirmed error
+prefixes; an `AtLeast` suffix remains unknown. See the user guide for close progress,
+tracker recovery, copy error progress, and the synchronous `Interrupted` retry contract.
 
 ### Content digests
 
@@ -352,6 +356,9 @@ fn main() -> TransferResult<()> {
 
 `digest_all` reads from the current position to EOF using a fixed-size buffer;
 it fingerprints the entire original input only when started at its beginning.
+Synchronous digest and checksum wrappers add confirmed `Exact` or `AtLeast`
+prefixes before returning an error; an unknown suffix must be reconciled before
+retry. Async tracking follows reported poll progress, and `Pending` adds no bytes.
 An `Interrupted` read is retried without losing the digest accumulated from
 earlier reads. Other read errors are returned without a partial digest, and the
 input remains at the position already reached.
