@@ -101,12 +101,18 @@ pub(crate) fn normalize_async_poll_error(error: TransferError) -> TransferError 
 ///
 /// A drain-stage error with the operation-relative confirmed prefix.
 pub(crate) fn normalize_async_drain_error(error: TransferError, delivered: usize) -> TransferError {
-    let error = normalize_async_poll_error(error);
-    let progress = match error.progress() {
-        crate::TransferProgress::Exact(0) => crate::TransferProgress::Exact(delivered),
-        crate::TransferProgress::Exact(_) | crate::TransferProgress::AtLeast(_) => {
-            crate::TransferProgress::AtLeast(delivered)
-        }
+    let error = normalize_async_transfer_error(error);
+    let valid_phase_report = match error.progress() {
+        crate::TransferProgress::Exact(0) => true,
+        crate::TransferProgress::Exact(count) => count <= delivered,
+        crate::TransferProgress::AtLeast(_) => false,
+    } && error
+        .mirrored_progress()
+        .is_none_or(|progress| matches!(progress, crate::TransferProgress::Exact(count) if count <= delivered));
+    let progress = if valid_phase_report {
+        crate::TransferProgress::Exact(delivered)
+    } else {
+        crate::TransferProgress::AtLeast(delivered)
     };
     TransferError::drain(error, progress)
 }

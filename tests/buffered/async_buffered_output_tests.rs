@@ -95,6 +95,7 @@ impl AsyncOutput for OrdinaryErrorOutput {
 enum DrainStep {
     Accept(usize),
     Pending,
+    Error(io::Error),
 }
 
 #[derive(Default)]
@@ -133,6 +134,10 @@ impl AsyncOutput for DrainAccountingOutput {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
+            DrainStep::Error(error) => Poll::Ready(Err(TransferError::from_io(
+                error,
+                TransferProgress::Exact(0),
+            ))),
         }
     }
 
@@ -249,6 +254,67 @@ fn test_cancelled_flush_restart_counts_only_its_own_buffer_drain() {
     assert_eq!(b"abc", state.borrow().written.as_slice());
     assert_eq!(3, state.borrow().write_calls);
     assert_eq!(1, state.borrow().flush_calls);
+}
+
+#[test]
+fn test_capacity_helper_retains_delivery_count_across_pending_and_resets_on_restart() {
+    let (mut output, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Pending,
+            DrainStep::Error(io::Error::new(io::ErrorKind::BrokenPipe, "capacity drain failed")),
+        ],
+        false,
+        false,
+    );
+    assert_eq!(3, drive_output(|cx| unsafe { output.as_mut().poll_write_unchecked(cx, b"abc", 0, 3) }));
+    // Fill the remaining capacity so the helper must drain the old window.
+    assert_eq!(2, drive_output(|cx| unsafe { output.as_mut().poll_write_unchecked(cx, b"de", 0, 2) }));
+
+    let error = {
+        let mut operation = Box::pin(output.as_mut().get_mut().ensure_spare_capacity_async(5));
+        let mut cx = context();
+        assert!(matches!(Future::poll(operation.as_mut(), &mut cx), Poll::Pending));
+        match Future::poll(operation.as_mut(), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("capacity helper should fail after pending: {other:?}"),
+        }
+    };
+    assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bcde", output.as_ref().get_ref().pending());
+}
+
+#[test]
+fn test_cancelled_capacity_helper_restart_does_not_repeat_delivery() {
+    let (mut output, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Pending,
+            DrainStep::Error(io::Error::new(io::ErrorKind::BrokenPipe, "capacity drain failed")),
+        ],
+        false,
+        false,
+    );
+    drive_output(|cx| unsafe { output.as_mut().poll_write_unchecked(cx, b"abc", 0, 3) });
+    drive_output(|cx| unsafe { output.as_mut().poll_write_unchecked(cx, b"de", 0, 2) });
+    {
+        let mut cancelled = Box::pin(output.as_mut().get_mut().ensure_spare_capacity_async(5));
+        assert!(matches!(Future::poll(cancelled.as_mut(), &mut context()), Poll::Pending));
+    }
+
+    let error = {
+        let mut restarted = Box::pin(output.as_mut().get_mut().ensure_spare_capacity_async(5));
+        match Future::poll(restarted.as_mut(), &mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("restarted capacity helper should report the scripted failure: {other:?}"),
+        }
+    };
+    assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bcde", output.as_ref().get_ref().pending());
 }
 
 #[test]

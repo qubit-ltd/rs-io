@@ -250,7 +250,13 @@ where
     ///
     /// # Returns
     ///
-    /// Returns the wrapped output and pending item buffer.
+    /// Returns the wrapped output and a [`BufferedOutputRecovery`] value.
+    ///
+    /// A determinate drain failure returns `Pending(buffer)` with the exact
+    /// unsent suffix. An uncertain inner report returns
+    /// `Indeterminate(buffer)`; callers must reconcile external side effects
+    /// before replaying that buffer. The returned wrapper state is consumed
+    /// and is not available for another flush.
     #[inline(always)]
     #[must_use = "the returned inner output and pending buffer must be handled"]
     pub fn into_parts(self) -> (O, BufferedOutputRecovery<O::Item>) {
@@ -459,9 +465,20 @@ where
     /// capacity, [`ErrorKind::WriteZero`] when draining makes no progress, or
     /// an error reported by the wrapped output.
     pub fn poll_ensure_spare_capacity(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        count: usize,
+    ) -> Poll<TransferResult<()>> {
+        let mut delivered = 0;
+        self.poll_ensure_spare_capacity_with_progress(cx, count, &mut delivered)
+    }
+
+    /// Polls a capacity request while retaining its operation delivery count.
+    fn poll_ensure_spare_capacity_with_progress(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         count: usize,
+        delivered: &mut usize,
     ) -> Poll<TransferResult<()>> {
         if let Some(error) = self.as_ref().get_ref().recovery_error() {
             return Poll::Ready(Err(error));
@@ -476,11 +493,7 @@ where
             )));
         }
         if self.as_ref().get_ref().buffer.spare_capacity() < count {
-            let mut delivered = 0;
-            return self
-                .as_mut()
-                .poll_drain_pending(cx, &mut delivered)
-                .map(|result| result.map(|_| ()));
+            return self.as_mut().poll_drain_pending(cx, delivered).map(|result| result.map(|_| ()));
         }
         Poll::Ready(Ok(()))
     }
@@ -562,6 +575,16 @@ where
                             return Poll::Ready(Err(cause));
                         }
                     };
+                    if error.mirrored_progress().is_some_and(|mirrored| {
+                        !matches!(mirrored, TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested)
+                    }) {
+                        let cause = TransferError::from_io(
+                            Error::new(ErrorKind::InvalidData, error),
+                            TransferProgress::AtLeast(*delivered),
+                        );
+                        this.mark_recovery_indeterminate(&cause);
+                        return Poll::Ready(Err(cause));
+                    }
                     if progress != 0 {
                         // SAFETY: The error confirms this buffered prefix.
                         unsafe {
@@ -637,7 +660,11 @@ where
     /// capacity, [`ErrorKind::WriteZero`] when the wrapped output makes no
     /// progress, or an error from the wrapped output.
     pub async fn ensure_spare_capacity_async(&mut self, count: usize) -> TransferResult<()> {
-        poll_fn(|cx| Pin::new(&mut *self).poll_ensure_spare_capacity(cx, count)).await
+        let mut delivered = 0;
+        poll_fn(|cx| {
+            Pin::new(&mut *self).poll_ensure_spare_capacity_with_progress(cx, count, &mut delivered)
+        })
+        .await
     }
 }
 

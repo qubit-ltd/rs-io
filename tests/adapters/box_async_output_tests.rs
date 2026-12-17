@@ -119,6 +119,47 @@ fn test_box_async_output_forwards_pinned_trait_object_output() {
     assert!(state.closed);
 }
 
+/// Output whose drain override mutates an operation-owned counter.
+struct DrainOverrideOutput;
+
+impl AsyncOutput for DrainOverrideOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the test exercises only the drain override")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        *delivered += 1;
+        Poll::Pending
+    }
+}
+
+#[test]
+fn test_box_async_output_forwards_drain_counter_and_pending_result() {
+    let mut output = BoxAsyncOutput::new(Box::new(DrainOverrideOutput));
+    let mut delivered = 4;
+    assert!(matches!(
+        AsyncOutput::poll_drain_buffer(Pin::new(&mut output), &mut context(), &mut delivered),
+        Poll::Pending,
+    ));
+    assert_eq!(5, delivered);
+}
+
 #[test]
 fn test_box_async_output_from_pin_recomposes_and_preserves_close() {
     let state = Rc::new(RefCell::new(OutputState::default()));
