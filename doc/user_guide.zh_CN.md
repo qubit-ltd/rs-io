@@ -422,7 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 底层 flush、位置查询或 seek 正常返回的错误会原样透传，单独看不会使恢复状态无法确定。普通定位会先排空待写数据；`Current(0)` 查询位置但不排空。排空待写数据时的失败则不同：底层直接返回非 `Interrupted` 写入错误或报告超量会使恢复状态无法确定；底层返回 `Ok(0)` 后由包装器生成的 `WriteZero` 则保留待写后缀。恢复状态为 `Indeterminate` 时，使用 `into_parts()`，并在决定是否安全重放前核对外部副作用。即使返回的缓冲为空，也必须核对，因为无法从缓冲推断已完成的副作用。正常完成时应显式调用 `flush` 并检查结果。
 
-`AsyncBufferedOutput::into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`。`Pending(buffer)` 表示剩余窗口恰为尚未发送的后缀；空的 `Pending` 无需重放。`Indeterminate(buffer)` 表示底层报告使交付状态不确定，即使缓冲为空，也要先核对外部副作用再决定是否重放。捕获 panic 是另一种限制：异步缓冲不会记录 panic 中毒，因此捕获底层 I/O panic 后，无论返回窗口如何都应核对外部副作用。正常返回的排空错误会从窗口移除已确认前缀，并保留剩余后缀。嵌套缓冲输出会报告外层排空的累计进度并保留内层排空原因。大块写入绕过缓冲时，源切片仍归调用者所有；应按返回进度选择后缀，不要期待它出现在 `into_parts()` 中。`Exact(n)` 标明已确认前缀，剩余后缀可确定；`AtLeast(n)` 只给出已确认下界，后续效果未知，应检查错误并核对后再重放。异步计数器和跟踪器遵循相同规则：累计确认前缀，但在继续会造成重复计数时锁存未知效果故障。跟踪器的 `finalize()` 或 `into_parts[_with_recovery]()` 会交还状态及锁存原因。取消会保留包装器已报告的进度和待写窗口。这些恢复规则以底层 I/O 调用遵守正常返回合同为前提。
+`AsyncBufferedOutput::into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`。`Pending(buffer)` 表示剩余窗口恰为尚未发送的后缀；空的 `Pending` 无需重放。`Indeterminate(buffer)` 表示底层报告使交付状态不确定，即使缓冲为空，也要先核对外部副作用再决定是否重放。捕获 panic 是另一种限制：异步缓冲不会记录 panic 中毒，因此捕获底层 I/O panic 后，无论返回窗口如何都应核对外部副作用。正常返回的排空错误会从窗口移除已确认前缀，并保留剩余后缀。嵌套缓冲输出会报告外层排空的累计进度并保留内层排空原因。大块写入绕过缓冲时，源切片仍归调用者所有；应按返回进度选择后缀，不要期待它出现在 `into_parts()` 中。`Exact(n)` 标明已确认前缀，剩余后缀可确定；`AtLeast(n)` 只给出已确认下界，后续效果未知，应检查错误并核对后再重放。异步计数器和跟踪器也按已确认前缀更新统计；若后续操作可能造成重复计数，则会锁存效果未知的故障。计数器包装器提供 `into_inner()`，只返回底层流，不会返回计数值或锁存原因。校验和与摘要包装器的普通 `into_parts()` 返回 `(inner, hasher)`，不含锁存原因；需要保留该原因时，使用 `into_parts_with_recovery()` 获取底层流、跟踪状态和可选的锁存原因。摘要包装器的 `finalize()` 会消费包装器并返回 `(inner, digest)`，既不执行 I/O，也不返回锁存原因；校验和包装器没有 `finalize()`。同步计数器、校验和和摘要会在返回错误前，将错误中已确认的 `Exact(n)` 或 `AtLeast(n)` 前缀计入统计。异步取消会保留包装器已报告的进度和待写窗口，但不能自行消除外部效果的不确定性。这些恢复规则以底层 I/O 调用遵守正常返回合同为前提。
 
 同步 `BufferedOutput` 析构只尽力排空自身缓冲，忽略错误，不能代替显式 `flush`。异步缓冲析构不执行 I/O。通过 `inner_mut()` 直接读取可能越过预读数据，直接写入可能排在待写数据之前；正常传输应经过包装器。
 
@@ -564,7 +564,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 校验和与摘要包装器累计已确认的字节前缀。同步写入失败若报告 `Exact(2)`，返回错误前仍会把确认的两个字节计入摘要；`AtLeast(2)` 则计入已确认下界，但后缀效果仍未知。符合合同的单次异步 poll 错误报告 `Exact(0)`，不增加字节；`Pending` 也不增加字节。若 poll 覆写在错误时报告正进度，库会将其规范化为 `InvalidData` 和 `AtLeast(0)`，因为该轮副作用不确定。多轮操作仍可报告此前成功 poll 确认的前缀；若失败 poll 的效果未知，累计进度为 `AtLeast`，其后缀须先核对。`inner_mut()` 绕过跟踪，`hasher_mut()` 直接改变算法状态。跟踪状态不确定时，检查 `into_parts_with_recovery()`，并先核对流和算法状态再继续。
 
-`finalize()`、`into_parts()` 不读到 EOF、不刷新也不关闭。`DigestOutput::finalize()` 返回 `(inner, digest)`；需要继续计算时用 `into_parts()`，要保留未解决原因时用 `into_parts_with_recovery()`。输出摘要可能已经覆盖内部缓冲接纳、但尚未交付的字节，应先检查显式刷新或关闭结果。刷新失败不会撤回摘要。
+`finalize()`、`into_parts()` 不读到 EOF、不刷新也不关闭。`DigestOutput::finalize()` 返回 `(inner, digest)`；需要继续计算时用 `into_parts()`，要保留未解决原因时用 `into_parts_with_recovery()`。摘要和校验和包装器的普通 `into_parts()` 都不包含锁存原因。输出摘要可能已经覆盖内部缓冲接纳、但尚未交付的字节，应先检查显式刷新或关闭结果。刷新失败不会撤回摘要。
 
 包装顺序沿用第 6 章的规则：`DigestInput<BufferedInput<_>, _>` 记录消费量；缓冲包在摘要外侧可能提前计入预读字节。同步 seek 会转发到底层，但不重置摘要或校验和；重复读取、覆盖写入都按传输顺序累计，结果不自动等于最终文件内容的摘要。
 
@@ -957,7 +957,7 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 异步摘要还提供 `AsyncDigestInput::<_, D>::digest_all(input.as_mut())`，接收 `Pin<&mut I>`，返回 `DigestAllFuture`。它在多次 poll 间保留状态，每次 poll 最多进行 64 次成功读取后让出执行机会；取消会丢弃部分摘要，输入位置保留。完成后再次 poll 会 panic。异步摘要包装器支持底层 `!Unpin`；获取快照可通过共享引用，消费型 `finalize()` 则需要包装器所有权。
 
-异步输出必须显式 `flush_async`，若具备关闭能力则按应用生命周期调用 `close_async`；`AsyncBufferedOutput` 在关闭时先排空缓冲，再关闭底层。关闭错误若包含排空失败，可通过 `TransferError::close_details()` 从嵌套错误中取得已交付进度和底层原因。错误后保留对象，检查剩余数据；析构不能代替异步 I/O。
+异步输出必须显式调用 `flush_async`；如果实现了关闭能力，再按应用生命周期调用 `close_async`。`AsyncBufferedOutput` 会先排空缓冲，再关闭底层。`TransferError::close_details()` 只适用于带类型标记的实际关闭失败；普通 `Drain`、`Flush` 错误（包括关闭前排空失败）都会返回 `None`。直接调用 `poll_close` 时，关闭自身的合规错误报告 `Exact(0)`，因为该轮只执行关闭；若关闭实现给出无效的正进度，库会规范化为 `InvalidData`/`AtLeast(0)`。若关闭前排空失败，返回的嵌套 `Drain` 会保留排空进度，而外层关闭 poll 仍报告 `Exact(0)`。具名 `CloseFuture` 会跨 `Pending` 累计排空进度；若关闭前排空失败或实际关闭失败，错误会带上本次操作累计的进度。丢弃 future 会取消操作并清零本次操作计数，但已经送达的数据不会撤回；新建的 future 会从零开始累计。若之后实际关闭失败，`close_details()` 会给出实际关闭调用之前已排空的缓冲元素数及底层关闭原因。失败后应保留输出对象并检查恢复窗口；析构不能代替异步 I/O。
 
 ## 11. 实现自己的输入输出流
 

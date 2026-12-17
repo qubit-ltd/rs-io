@@ -278,9 +278,8 @@ tee 会在发生镜像故障的当前操作中直接返回错误，并分别记�
 同步缓冲输出的恢复结果分为 `Pending` 和 `Indeterminate`。委托给底层的大块单次 `write`
 会透传 `Ok(0)`；排空缓冲或 `write_fully` 仍需进度时，才会将 `Ok(0)` 转为 `WriteZero`。
 底层直接返回非 `Interrupted` 写入错误（包括 `WriteZero`）、报告不可能的计数，或写入、flush、
-位置查询、seek 调用 unwind，都会使恢复状态无法确定。`write_fully` 直写绕过缓冲时，请求仍由调用者持有；
-排空缓冲时，未写后缀保留在 `Pending`。正常返回的 flush、位置查询和定位错误本身不改变恢复状态。
-普通定位会先排空；`Current(0)` 不排空。即使缓冲为空，也应先核对外部副作用再决定是否重放。异步 `into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`：`Pending` 保存准确的未发送后缀；`Indeterminate` 即使缓冲为空也须先核对。捕获底层 I/O panic 后也必须核对，因为异步缓冲不跟踪 panic 中毒。异步排空失败会保留已确认前缀：`Exact` 表示剩余后缀明确，`AtLeast` 则要求先核对目标端再决定是否重放。异步多轮操作的 `Exact(n)` 可包含此前成功 poll 的进度；符合合同的失败 poll 本身为 `Exact(0)`，无效的正进度错误报告会规范化为 `InvalidData`/`AtLeast(0)`，`Pending` 不增加进度。同步跟踪器也会在返回错误前累计确认的前缀；`AtLeast` 后缀效果未知。用户指南还说明关闭进度、跟踪器恢复、复制错误进度和同步 `Interrupted` 重试约定。
+位置查询、seek 调用 unwind，都会使恢复状态无法确定。`write_fully` 直写绕过缓冲时，请求仍由调用者持有；直接执行的大块 `write` 也一样，源切片不会保存在恢复状态中。排空缓冲时，未写后缀保留在 `Pending`。正常返回的 flush、位置查询和定位错误本身不改变恢复状态。
+普通定位会先排空；`Current(0)` 不排空。即使缓冲为空，也应先核对外部副作用再决定是否重放。异步 `into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`：只有 `Pending` 能确定缓冲区正好保存未发送后缀，空的 `Pending` 无需重放；`Indeterminate` 即使缓冲为空也须先核对。异步缓冲不会锁存 panic 中毒；若底层 I/O panic 被应用捕获，无论返回窗口如何都要先核对外部副作用。异步排空失败会保留已确认前缀：`Exact` 表示剩余后缀明确，`AtLeast` 则要求先核对目标端再决定是否重放。异步多轮操作的 `Exact(n)` 可包含此前成功 poll 的进度；符合合同的失败 poll 本身为 `Exact(0)`，无效的正进度错误报告会规范化为 `InvalidData`/`AtLeast(0)`，`Pending` 不增加进度。同步跟踪器也会在返回错误前累计确认的前缀；`AtLeast` 后缀效果未知。计数器的 `into_inner()` 只返回底层流。校验和与摘要的 `into_parts()` 返回 `(inner, hasher)`，不含锁存原因；`into_parts_with_recovery()` 还会返回可选原因。摘要的 `finalize()` 返回 `(inner, digest)`，既不执行 I/O，也不携带锁存原因。异步关闭的 `close_details()` 只对带类型标记的实际关闭失败返回详情；普通 `Drain`、`Flush` 以及关闭前排空失败均返回 `None`。裸 `poll_close` 对关闭自身的合规错误报告 `Exact(0)`，关闭实现给出无效进度时报告 `AtLeast(0)`；嵌套的 `Drain` 保留关闭前排空进度。具名 `CloseFuture` 会累计本次操作的排空进度；取消会丢弃该操作的计数，但已送达的数据仍然送达。用户指南还说明跟踪器恢复、复制错误进度和同步 `Interrupted` 重试约定。
 
 ### 内容摘要
 

@@ -303,23 +303,36 @@ Synchronous buffered output exposes recovery as `Pending` or `Indeterminate`.
 A large single `write` delegated to the inner output passes through `Ok(0)`;
 draining buffered items or `write_fully` converts `Ok(0)` to `WriteZero` only
 when more progress is required. When `write_fully` bypasses the buffer, its
-request remains with the caller; when draining buffered items, the unwritten
-suffix remains `Pending`. A directly returned non-`Interrupted` write error,
+request remains with the caller; the same applies to a direct large `write`,
+whose source slice is not stored in recovery state. When draining buffered
+items, the unwritten suffix remains `Pending`. A directly returned non-`Interrupted` write error,
 including `WriteZero`, an impossible count, or an unwind during write, flush,
 position query, or seek makes recovery indeterminate. Normally returned flush,
 position, and seek errors do not themselves change recovery status. Ordinary
 seeking drains first; `Current(0)` does not. Reconcile external effects before
-replaying retained items, even when the buffer is empty. Async `into_parts()` returns `(inner, BufferedOutputRecovery<item>)`; `Pending`
-contains the exact unsent suffix, while `Indeterminate` requires reconciliation
-even when empty. A caught inner I/O panic also requires reconciliation because
-async buffering does not track panic poisoning. Async drain errors preserve confirmed
-prefixes: `Exact` leaves a determinate suffix, while `AtLeast` requires reconciling
-the destination before replay. In async operations, `Exact(n)` can include earlier
-successful polls; a compliant failing poll itself contributes `Exact(0)`, while an
-invalid positive error report is normalized to `InvalidData`/`AtLeast(0)`. `Pending`
-adds no progress. Sync trackers likewise account for confirmed error
-prefixes; an `AtLeast` suffix remains unknown. See the user guide for close progress,
-tracker recovery, copy error progress, and the synchronous `Interrupted` retry contract.
+replaying retained items, even when the buffer is empty. Async `into_parts()`
+returns `(inner, BufferedOutputRecovery<item>)`; only `Pending` establishes that
+the window is the exact unsent suffix, and an empty `Pending` needs no replay.
+`Indeterminate` requires reconciliation even when empty. Async buffering does
+not latch panic poisoning: if an inner I/O call panics and the application
+catches it, reconcile external effects regardless of the returned window.
+Async drain errors preserve confirmed prefixes: `Exact` leaves a determinate
+suffix, while `AtLeast` requires reconciling the destination before replay. In
+async operations, `Exact(n)` can include earlier successful polls; a compliant
+failing poll itself contributes `Exact(0)`, while an invalid positive error
+report is normalized to `InvalidData`/`AtLeast(0)`. `Pending` adds no progress.
+Sync trackers likewise account for confirmed error prefixes; an `AtLeast` suffix
+remains unknown. Counting wrappers' `into_inner()` returns only the stream.
+Checksum and digest `into_parts()` returns `(inner, hasher)` without a latched
+cause; `into_parts_with_recovery()` also returns that optional cause. Digest
+`finalize()` returns `(inner, digest)` without I/O or a latched cause. For async close, `close_details()` is present only for a typed
+actual-close failure; ordinary drain or flush errors, including a pre-close
+drain failure, return `None`. Bare `poll_close` reports its own close failure
+as `Exact(0)` (or `AtLeast(0)` for an invalid close report), while a nested
+`Drain` retains pre-close drain progress. The named `CloseFuture` aggregates drain progress until completion; cancellation
+discards that operation count while already delivered output remains delivered. See the user guide for
+tracker recovery, copy error progress, and the synchronous `Interrupted` retry
+contract.
 
 ### Content digests
 
