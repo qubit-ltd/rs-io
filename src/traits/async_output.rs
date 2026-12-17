@@ -206,6 +206,7 @@ pub trait AsyncOutput {
     ) -> Poll<TransferResult<()>> {
         let result = self.poll_drain_buffer(cx, &mut state.delivered);
         state.deepest_delivered = state.delivered;
+        state.mark_terminal_default();
         result
     }
 

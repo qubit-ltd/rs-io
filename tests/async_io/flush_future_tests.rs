@@ -82,6 +82,45 @@ struct ShortThenZeroFlushOutput {
     written: Vec<u8>,
 }
 
+struct AcceptThenUnknownOutput {
+    calls: usize,
+    written: Vec<u8>,
+    flush_error: Option<TransferError>,
+    unknown_write: bool,
+}
+
+impl AsyncOutput for AcceptThenUnknownOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        input: &[u8],
+        index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        if this.unknown_write && this.calls > 0 {
+            return Poll::Ready(Err(TransferError::from_io(
+                Error::other("write effect unknown"),
+                TransferProgress::AtLeast(0),
+            )));
+        }
+        this.calls += 1;
+        let accepted = if this.unknown_write { count.min(1) } else { count };
+        this.written.extend_from_slice(&input[index..index + accepted]);
+        Poll::Ready(Ok(accepted))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        let this = self.get_mut();
+        match this.flush_error.take() {
+            Some(error) => Poll::Ready(Err(error)),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
 struct PublicFlushBuffer {
     pending: Vec<u8>,
     written: Vec<u8>,
@@ -163,6 +202,97 @@ fn test_nested_flush_future_counts_delivered_batch_once() {
     assert_eq!(b"a", output.inner().inner().written.as_slice());
     assert!(output.pending().is_empty());
     assert_eq!(b"bc", output.inner().pending());
+}
+
+#[test]
+fn test_nested_flush_drain_failure_reports_deepest_uncertain_layer() {
+    let bottom = AcceptThenUnknownOutput {
+        calls: 0,
+        written: Vec::new(),
+        flush_error: None,
+        unknown_write: true,
+    };
+    let mut output = AsyncBufferedOutput::with_capacity(
+        AsyncBufferedOutput::with_capacity(bottom, 8),
+        8,
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("nested drain should fail with unknown effects: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert_eq!(b"a", output.inner().inner().written.as_slice());
+    assert_eq!(b"bc", output.inner().pending());
+    assert!(error.to_string().contains("write effect unknown"));
+}
+
+#[test]
+fn test_nested_flush_same_numeric_progress_uses_deepest_layer_certainty() {
+    let bottom = AcceptThenUnknownOutput {
+        calls: 0,
+        written: Vec::new(),
+        flush_error: None,
+        unknown_write: true,
+    };
+    let mut output = AsyncBufferedOutput::with_capacity(
+        AsyncBufferedOutput::with_capacity(bottom, 8),
+        8,
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(output.inner_mut()).poll_write(&mut cx, b"bc"),
+        Poll::Ready(Ok(2))
+    ));
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"a"),
+        Poll::Ready(Ok(1))
+    ));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("nested drain should fail with unknown effects: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+}
+
+#[test]
+fn test_nested_flush_final_zero_progress_retains_completed_inner_buffer() {
+    let bottom = AcceptThenUnknownOutput {
+        calls: 0,
+        written: Vec::new(),
+        flush_error: Some(TransferError::flush(
+            Error::other("terminal flush failed"),
+            TransferProgress::Exact(0),
+        )),
+        unknown_write: false,
+    };
+    let inner = AsyncBufferedOutput::with_capacity(bottom, 8);
+    let mut output = AsyncBufferedOutput::with_capacity(inner, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(output.inner_mut()).poll_write(&mut cx, b"ab"),
+        Poll::Ready(Ok(2))
+    ));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("terminal flush should fail after drain: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    assert_eq!(b"ab", output.inner().inner().written.as_slice());
+    assert!(output.inner().pending().is_empty());
 }
 
 #[test]
