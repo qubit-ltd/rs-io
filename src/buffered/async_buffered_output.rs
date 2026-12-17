@@ -904,6 +904,14 @@ where
     /// Returns [`Poll::Pending`] while delivery or flushing is incomplete,
     /// otherwise a ready success result.
     ///
+    /// On error, when this layer hands pending items to its inner output, the
+    /// error's progress may report that local handoff count; the inner
+    /// progress remains available in the structured cause. If this layer has
+    /// no pending items to hand off, the error may report the inner progress
+    /// directly. Counts from independent same-layer stages may be added, but
+    /// overlapping reports must be combined with
+    /// [`TransferError::flush_progress_after_drain`].
+    ///
     /// # Errors
     ///
     /// Returns [`io::ErrorKind::WriteZero`] if draining makes no progress,

@@ -279,16 +279,15 @@ pub trait AsyncOutput {
     /// `cx`'s waker to be notified when flushing may progress. `WouldBlock` and
     /// `Interrupted` must not cross this asynchronous boundary.
     ///
-    /// On error, the returned [`crate::TransferError`] reports progress in the
-    /// coordinate of the failing flush stage. A direct failure describes this
-    /// stage's effects; a wrapper that delegates flushing may mark the report
-    /// as overlapping and retain the delegate's progress in its cause. That
-    /// cause remains available as a nested diagnostic, while
-    /// [`crate::TransferError::flush_progress_after_drain`] uses its progress
-    /// when the overlap is marked. Otherwise, drain and flush counts may be
-    /// added only when they are independent stages measured in the same item
-    /// unit. Manual pollers that need the whole operation's progress should
-    /// use that composition method rather than adding raw reports themselves.
+    /// On error, the returned [`crate::TransferError`] reports progress for
+    /// the failing stage. If this call hands items to a delegate, the report
+    /// may count this layer's handoff while the delegate's progress remains in
+    /// the structured cause. With no local handoff, the report may use the
+    /// delegate's progress. Independent stages at the same layer and in the
+    /// same item unit may be added; overlapping reports must be composed with
+    /// [`crate::TransferError::flush_progress_after_drain`]. Manual pollers
+    /// should use that method for whole-operation progress instead of adding
+    /// raw reports themselves.
     ///
     /// # Errors
     ///

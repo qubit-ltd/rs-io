@@ -459,7 +459,43 @@ fn test_manual_flush_composition_uses_delegate_progress_and_preserves_cause() {
         other => panic!("manual flush should fail after delivering a prefix: {other:?}"),
     };
     assert_eq!(TransferProgress::Exact(1), error.progress());
-    assert_eq!(TransferProgress::Exact(1), error.flush_progress_after_drain(delivered));
+    let combined = error.flush_progress_after_drain(delivered);
+    assert_eq!(TransferProgress::Exact(1), combined);
+    assert_eq!(
+        ErrorKind::WriteZero,
+        error.raw_io_error().expect("original inner I/O cause").kind()
+    );
+    assert_eq!(b"a", output.inner().written.as_slice());
+    assert_eq!(b"bc", output.inner().pending.as_slice());
+}
+
+#[test]
+fn test_manual_flush_composition_preserves_at_least_delegate_progress_and_cause() {
+    let bottom = PublicFlushBuffer {
+        pending: Vec::new(),
+        written: Vec::new(),
+        flush_progress: TransferProgress::AtLeast(1),
+    };
+    let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
+
+    let mut delivered = 0;
+    assert!(matches!(
+        Pin::new(&mut output).poll_drain_buffer(&mut cx, &mut delivered),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(3, delivered);
+
+    let error = match Pin::new(&mut output).poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("manual flush should preserve uncertain delegated progress: {other:?}"),
+    };
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert_eq!(TransferProgress::AtLeast(1), error.flush_progress_after_drain(delivered));
     assert_eq!(
         ErrorKind::WriteZero,
         error.raw_io_error().expect("original inner I/O cause").kind()
