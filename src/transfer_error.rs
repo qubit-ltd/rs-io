@@ -338,7 +338,7 @@ impl TransferError {
     /// # Returns
     ///
     /// `true` when a nested cause marks a pre-close failure.
-    fn is_pre_close_failure(&self) -> bool {
+    pub(crate) fn is_pre_close_failure(&self) -> bool {
         match self {
             Self::Io { cause, .. } | Self::Flush { cause, .. } => cause.get_ref().is_some_and(|source| {
                 source.downcast_ref::<PreCloseDiagnostic>().is_some()
