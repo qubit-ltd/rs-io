@@ -294,11 +294,23 @@ where
                 return Err(self.failure.record_seek(seek_error));
             }
         };
-        if let Err(error) = self.branch.seek_to(SeekFrom::Start(position)) {
-            let branch_position = self.branch.seek_to(SeekFrom::Current(0)).ok();
-            let seek_error = SeekError::branch(io::Error::new(error.kind(), error), Some(position), branch_position);
-            return Err(self.failure.record_seek(seek_error));
-        }
+        let branch_position = match self.branch.seek_to(SeekFrom::Start(position)) {
+            Ok(actual) if actual == position => actual,
+            Ok(actual) => {
+                let error = io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("branch seek requested position {position}, reached {actual}"),
+                );
+                let seek_error = SeekError::branch(error, Some(position), Some(actual));
+                return Err(self.failure.record_seek(seek_error));
+            }
+            Err(error) => {
+                let branch_position = self.branch.seek_to(SeekFrom::Current(0)).ok();
+                let seek_error = SeekError::branch(io::Error::new(error.kind(), error), Some(position), branch_position);
+                return Err(self.failure.record_seek(seek_error));
+            }
+        };
+        debug_assert_eq!(position, branch_position);
         if recovering {
             self.failure.clear();
         }
