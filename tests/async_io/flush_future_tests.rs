@@ -29,6 +29,11 @@ struct AcceptOneThenZero {
     calls: Rc<Cell<usize>>,
 }
 
+struct RecordingAcceptOneThenZero {
+    calls: Rc<Cell<usize>>,
+    written: Vec<u8>,
+}
+
 impl AsyncOutput for AcceptOneThenZero {
     type Item = u8;
 
@@ -43,6 +48,29 @@ impl AsyncOutput for AcceptOneThenZero {
         let calls = this.calls.get();
         this.calls.set(calls + 1);
         Poll::Ready(Ok(if calls == 0 { count.min(1) } else { 0 }))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncOutput for RecordingAcceptOneThenZero {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        input: &[u8],
+        index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        let calls = this.calls.get();
+        this.calls.set(calls + 1);
+        let accepted = if calls == 0 { count.min(1) } else { 0 };
+        this.written.extend_from_slice(&input[index..index + accepted]);
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
@@ -134,6 +162,12 @@ struct LegacyHookThenTerminalFlush {
     stage_progress: TransferProgress,
 }
 
+struct MirrorBranchTerminalFlush {
+    branch: AsyncBufferedOutput<RecordingAcceptOneThenZero>,
+    legacy_pending: Vec<u8>,
+    written: Vec<u8>,
+}
+
 impl AsyncOutput for LegacyHookThenTerminalFlush {
     type Item = u8;
 
@@ -157,6 +191,63 @@ impl AsyncOutput for LegacyHookThenTerminalFlush {
             Error::other("terminal flush diagnostic"),
             this.stage_progress,
         )))
+    }
+
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        let this = self.get_mut();
+        let count = this.legacy_pending.len();
+        *delivered += count;
+        this.written.extend_from_slice(&this.legacy_pending);
+        this.legacy_pending.clear();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncOutput for MirrorBranchTerminalFlush {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        input: &[u8],
+        index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        this.legacy_pending.extend_from_slice(&input[index..index + count]);
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        let this = self.get_mut();
+        this.written.extend_from_slice(b"bcd");
+        let mut branch = Pin::new(&mut this.branch);
+        match branch.as_mut().poll_write(cx, b"bcd") {
+            Poll::Ready(Ok(3)) => {}
+            other => panic!("mirror branch should buffer bcd: {other:?}"),
+        }
+        let branch_error = match branch.poll_flush(cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("mirror branch should fail after short write: {other:?}"),
+        };
+        assert_eq!(ErrorKind::WriteZero, branch_error.kind());
+        let branch_diagnostic = format!("{branch_error:?}");
+        assert!(branch_diagnostic.contains("overlaps_delivered: true"));
+        assert!(branch_diagnostic.contains("actual_overlap: true"));
+        Poll::Ready(Err(TransferError::mirror(
+            Some(TransferError::flush(
+                Error::other("primary terminal flush diagnostic"),
+                TransferProgress::Exact(3),
+            )),
+            Some(branch_error),
+            TransferProgress::Exact(3),
+            TransferProgress::Exact(1),
+        )
+        .expect("both mirror causes are present")))
     }
 
     fn poll_drain_buffer(
@@ -696,6 +787,54 @@ fn test_named_flush_retains_independent_terminal_stages_through_empty_buffer() {
         assert_eq!(b"abcd", buffered.inner().written.as_slice());
         assert!(error.to_string().contains("terminal flush diagnostic"));
     }
+}
+
+#[test]
+fn test_named_flush_keeps_primary_progress_when_mirror_branch_overlaps() {
+    let make_terminal = || MirrorBranchTerminalFlush {
+        branch: AsyncBufferedOutput::with_capacity(
+            RecordingAcceptOneThenZero {
+                calls: Rc::new(Cell::new(0)),
+                written: Vec::new(),
+            },
+            8,
+        ),
+        legacy_pending: b"a".to_vec(),
+        written: Vec::new(),
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let mut direct = make_terminal();
+    let mut future = FlushFuture::new(Pin::new(&mut direct));
+    let direct_error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("direct named flush should fail on mirror branch: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(4), direct_error.progress());
+    assert_eq!(b"abcd", direct.written.as_slice());
+    assert_eq!(b"b", direct.branch.inner().written.as_slice());
+    assert_eq!(b"cd", direct.branch.pending());
+    assert_eq!(2, direct.branch.inner().calls.get());
+    let direct_diagnostic = format!("{direct_error:?}");
+    assert!(direct_diagnostic.contains("primary terminal flush diagnostic"));
+    assert!(direct_diagnostic.contains("WriteZero"));
+    assert!(direct_diagnostic.contains("Exact(1)"));
+
+    let mut buffered = AsyncBufferedOutput::with_capacity(make_terminal(), 8);
+    let mut future = FlushFuture::new(Pin::new(&mut buffered));
+    let buffered_error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("wrapped named flush should fail on mirror branch: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(4), buffered_error.progress());
+    assert_eq!(b"abcd", buffered.inner().written.as_slice());
+    assert_eq!(b"b", buffered.inner().branch.inner().written.as_slice());
+    assert_eq!(b"cd", buffered.inner().branch.pending());
+    assert_eq!(2, buffered.inner().branch.inner().calls.get());
+    let buffered_diagnostic = format!("{buffered_error:?}");
+    assert!(buffered_diagnostic.contains("primary terminal flush diagnostic"));
+    assert!(buffered_diagnostic.contains("WriteZero"));
+    assert!(buffered_diagnostic.contains("Exact(1)"));
 }
 
 #[test]

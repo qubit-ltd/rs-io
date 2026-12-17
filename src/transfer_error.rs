@@ -486,7 +486,10 @@ impl TransferError {
         )
     }
 
-    /// Returns whether this flush progress overlaps a prior drain-hook count.
+    /// Returns whether the primary flush progress overlaps a prior drain-hook
+    /// count.
+    ///
+    /// Mirror branch diagnostics do not describe primary-stream accounting.
     pub(crate) fn flush_overlaps_delivered(&self) -> bool {
         match self {
             Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
@@ -495,15 +498,14 @@ impl TransferError {
                 .is_some_and(|diagnostic| diagnostic.overlaps_delivered),
             Self::Drain { cause, .. } => cause.flush_overlaps_delivered(),
             Self::RecoveryRequired { cause, .. } => cause.flush_overlaps_delivered(),
-            Self::Mirror { primary, branch, .. } => {
-                primary.as_deref().is_some_and(Self::flush_overlaps_delivered)
-                    || branch.as_deref().is_some_and(Self::flush_overlaps_delivered)
-            }
+            Self::Mirror { primary, .. } => primary.as_deref().is_some_and(Self::flush_overlaps_delivered),
         }
     }
 
-    /// Returns whether a flush diagnostic explicitly reports overlapping drain
+    /// Returns whether the primary flush diagnostic reports overlapping drain
     /// progress.
+    ///
+    /// Mirror branch diagnostics do not describe primary-stream accounting.
     pub(crate) fn flush_has_actual_overlap(&self) -> bool {
         match self {
             Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
@@ -512,10 +514,7 @@ impl TransferError {
                 .is_some_and(|diagnostic| diagnostic.actual_overlap),
             Self::Drain { cause, .. } => cause.flush_has_actual_overlap(),
             Self::RecoveryRequired { cause, .. } => cause.flush_has_actual_overlap(),
-            Self::Mirror { primary, branch, .. } => {
-                primary.as_deref().is_some_and(Self::flush_has_actual_overlap)
-                    || branch.as_deref().is_some_and(Self::flush_has_actual_overlap)
-            }
+            Self::Mirror { primary, .. } => primary.as_deref().is_some_and(Self::flush_has_actual_overlap),
         }
     }
 
