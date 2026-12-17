@@ -583,6 +583,7 @@ where
                     let error = normalize_async_poll_error(error);
                     let requested = this.buffer.available();
                     let uncertain = matches!(error.progress(), TransferProgress::AtLeast(_));
+
                     let error = error.with_accumulated_progress(*delivered, requested);
                     *delivered = match error.progress() {
                         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
