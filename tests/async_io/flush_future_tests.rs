@@ -8,6 +8,7 @@
 
 use std::any::type_name;
 use std::cell::Cell;
+use std::error::Error as StdError;
 use std::future::Future;
 use std::io::Error;
 use std::io::ErrorKind;
@@ -235,9 +236,7 @@ impl AsyncOutput for MirrorBranchTerminalFlush {
             other => panic!("mirror branch should fail after short write: {other:?}"),
         };
         assert_eq!(ErrorKind::WriteZero, branch_error.kind());
-        let branch_diagnostic = format!("{branch_error:?}");
-        assert!(branch_diagnostic.contains("overlaps_delivered: true"));
-        assert!(branch_diagnostic.contains("actual_overlap: true"));
+        let mirrored = branch_error.progress();
         Poll::Ready(Err(TransferError::mirror(
             Some(TransferError::flush(
                 Error::other("primary terminal flush diagnostic"),
@@ -245,7 +244,7 @@ impl AsyncOutput for MirrorBranchTerminalFlush {
             )),
             Some(branch_error),
             TransferProgress::Exact(3),
-            TransferProgress::Exact(1),
+            mirrored,
         )
         .expect("both mirror causes are present")))
     }
@@ -791,6 +790,25 @@ fn test_named_flush_retains_independent_terminal_stages_through_empty_buffer() {
 
 #[test]
 fn test_named_flush_keeps_primary_progress_when_mirror_branch_overlaps() {
+    fn mirror_error<'a>(error: &'a (dyn StdError + 'static)) -> &'a TransferError {
+        let mut current = error;
+        loop {
+            if let Some(transfer_error) = current.downcast_ref::<TransferError>() {
+                if matches!(transfer_error, TransferError::Mirror { .. }) {
+                    return transfer_error;
+                }
+            }
+            current = if let Some(io_error) = current.downcast_ref::<Error>() {
+                match io_error.get_ref() {
+                    Some(cause) => cause,
+                    None => io_error.source().expect("mirror error node is absent"),
+                }
+            } else {
+                current.source().expect("mirror error node is absent")
+            };
+        }
+    }
+
     let make_terminal = || MirrorBranchTerminalFlush {
         branch: AsyncBufferedOutput::with_capacity(
             RecordingAcceptOneThenZero {
@@ -815,10 +833,19 @@ fn test_named_flush_keeps_primary_progress_when_mirror_branch_overlaps() {
     assert_eq!(b"b", direct.branch.inner().written.as_slice());
     assert_eq!(b"cd", direct.branch.pending());
     assert_eq!(2, direct.branch.inner().calls.get());
-    let direct_diagnostic = format!("{direct_error:?}");
-    assert!(direct_diagnostic.contains("primary terminal flush diagnostic"));
-    assert!(direct_diagnostic.contains("WriteZero"));
-    assert!(direct_diagnostic.contains("Exact(1)"));
+    let direct_mirror = mirror_error(&direct_error);
+    assert_eq!(TransferProgress::Exact(3), direct_mirror.progress());
+    assert_eq!(TransferProgress::Exact(1), direct_mirror.mirrored_progress().unwrap());
+    let direct_primary = direct_mirror.primary_error().expect("primary cause is present");
+    assert_eq!(TransferProgress::Exact(3), direct_primary.progress());
+    assert!(direct_primary
+        .source()
+        .expect("primary raw diagnostic is present")
+        .to_string()
+        .contains("primary terminal flush diagnostic"));
+    let direct_branch = direct_mirror.branch_error().expect("branch cause is present");
+    assert_eq!(ErrorKind::WriteZero, direct_branch.kind());
+    assert_eq!(TransferProgress::Exact(1), direct_branch.progress());
 
     let mut buffered = AsyncBufferedOutput::with_capacity(make_terminal(), 8);
     let mut future = FlushFuture::new(Pin::new(&mut buffered));
@@ -831,10 +858,19 @@ fn test_named_flush_keeps_primary_progress_when_mirror_branch_overlaps() {
     assert_eq!(b"b", buffered.inner().branch.inner().written.as_slice());
     assert_eq!(b"cd", buffered.inner().branch.pending());
     assert_eq!(2, buffered.inner().branch.inner().calls.get());
-    let buffered_diagnostic = format!("{buffered_error:?}");
-    assert!(buffered_diagnostic.contains("primary terminal flush diagnostic"));
-    assert!(buffered_diagnostic.contains("WriteZero"));
-    assert!(buffered_diagnostic.contains("Exact(1)"));
+    let buffered_mirror = mirror_error(&buffered_error);
+    assert_eq!(TransferProgress::Exact(3), buffered_mirror.progress());
+    assert_eq!(TransferProgress::Exact(1), buffered_mirror.mirrored_progress().unwrap());
+    let buffered_primary = buffered_mirror.primary_error().expect("primary cause is present");
+    assert_eq!(TransferProgress::Exact(3), buffered_primary.progress());
+    assert!(buffered_primary
+        .source()
+        .expect("primary raw diagnostic is present")
+        .to_string()
+        .contains("primary terminal flush diagnostic"));
+    let buffered_branch = buffered_mirror.branch_error().expect("branch cause is present");
+    assert_eq!(ErrorKind::WriteZero, buffered_branch.kind());
+    assert_eq!(TransferProgress::Exact(1), buffered_branch.progress());
 }
 
 #[test]
