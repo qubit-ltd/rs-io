@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
+use crate::AsyncDrainState;
 use crate::FlushFuture;
 use crate::TransferResult;
 use crate::WriteFullyFuture;
@@ -177,6 +178,32 @@ pub trait AsyncOutput {
             Poll::Ready(Err(error)) => Poll::Ready(Err(crate::async_io::normalize_async_poll_error(error))),
             Poll::Pending => Poll::Pending,
         }
+    }
+
+    /// Polls delivery through this output and every wrapped buffering layer.
+    ///
+    /// The state belongs to the operation driving the hook and must be kept
+    /// across polls. The default delegates to [`Self::poll_drain_buffer`],
+    /// preserving implementations of the original drain hook.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `state`: Operation-owned progress for this layer and wrapped layers.
+    ///
+    /// # Returns
+    ///
+    /// Returns [`Poll::Pending`] while delivery is incomplete or a ready result
+    /// after this output's drain hook completes.
+    #[inline]
+    fn poll_drain_buffer_with_state(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        state: &mut AsyncDrainState,
+    ) -> Poll<TransferResult<()>> {
+        let result = self.poll_drain_buffer(cx, &mut state.delivered);
+        state.deepest_delivered = state.delivered;
+        result
     }
 
     /// Polls delivery of buffered items without performing the final flush.

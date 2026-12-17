@@ -13,6 +13,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncClose;
+use crate::AsyncDrainState;
 use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
@@ -105,7 +106,7 @@ where
     /// Output being closed.
     output: Pin<&'a mut O>,
     /// Number of buffered items delivered by this close operation.
-    delivered: usize,
+    drain_state: AsyncDrainState,
     /// Whether the close operation has completed.
     completed: bool,
 }
@@ -127,7 +128,7 @@ where
     pub const fn new(output: Pin<&'a mut O>) -> Self {
         Self {
             output,
-            delivered: 0,
+            drain_state: AsyncDrainState::new(),
             completed: false,
         }
     }
@@ -163,11 +164,15 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         assert!(!this.completed, "CloseFuture polled after completion");
-        match this.output.as_mut().poll_drain_buffer(cx, &mut this.delivered) {
+        match this
+            .output
+            .as_mut()
+            .poll_drain_buffer_with_state(cx, &mut this.drain_state)
+        {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
                 this.completed = true;
-                let error = normalize_async_drain_error(error, this.delivered);
+                let error = normalize_async_drain_error(error, this.drain_state.delivered);
                 return Poll::Ready(Err(error));
             }
             Poll::Ready(Ok(())) => {}
@@ -176,10 +181,14 @@ where
             result.map_err(|error| {
                 let close_error = normalize_async_poll_error(error);
                 if close_error.is_pre_close_failure() {
-                    return TransferError::drain(close_error, TransferProgress::Exact(this.delivered));
+                    return TransferError::drain(
+                        close_error,
+                        TransferProgress::Exact(this.drain_state.delivered),
+                    );
                 }
                 let close_progress = close_error.progress();
-                let details = TransferError::close_failure(TransferProgress::Exact(this.delivered), close_error);
+                let details =
+                    TransferError::close_failure(TransferProgress::Exact(this.drain_state.delivered), close_error);
                 if close_progress == TransferProgress::Exact(0) {
                     details
                 } else {

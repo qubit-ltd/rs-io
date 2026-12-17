@@ -93,6 +93,7 @@ pub use adapters::TokioAsyncWrite;
 pub use adapters::TokioInput;
 #[cfg(feature = "tokio")]
 pub use adapters::TokioOutput;
+pub use async_io::AsyncDrainState;
 pub use async_io::CloseFuture;
 #[cfg(feature = "digest")]
 pub use async_io::DigestAllFuture;
