@@ -92,6 +92,56 @@ impl AsyncOutput for OrdinaryErrorOutput {
     }
 }
 
+struct DirectPositiveFailureOutput;
+
+impl AsyncOutput for DirectPositiveFailureOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the safe poll_write override must be used")
+    }
+
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::other("direct positive failure"),
+            TransferProgress::Exact(1),
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_async_buffered_output_latches_positive_failed_direct_poll() {
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(DirectPositiveFailureOutput, 4));
+    let first = unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abcd", 0, 4) };
+    match first {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::InvalidData, error.kind());
+            assert_eq!(TransferProgress::AtLeast(0), error.progress());
+            assert!(error_chain_contains(&error, "direct positive failure"));
+        }
+        other => panic!("positive failed-poll progress should be rejected: {other:?}"),
+    }
+    assert!(output.pending().is_empty());
+    let repeated = unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"x", 0, 1) };
+    match repeated {
+        Poll::Ready(Err(error)) => {
+            assert!(matches!(error, TransferError::RecoveryRequired { .. }));
+            assert!(error_chain_contains(&error, "direct positive failure"));
+        }
+        other => panic!("latched direct failure should reject another write: {other:?}"),
+    }
+}
+
 enum DrainStep {
     Accept(usize),
     Pending,
@@ -359,7 +409,9 @@ fn test_cancelled_capacity_helper_restart_does_not_repeat_delivery() {
         let mut restarted = std::pin::pin!(output.as_mut().get_mut().ensure_spare_capacity_async(5));
         match Future::poll(restarted.as_mut(), &mut context()) {
             Poll::Ready(Err(error)) => error,
-            other => panic!("restarted capacity helper should report the scripted failure: {other:?}"),
+            other => {
+                panic!("restarted capacity helper should report the scripted failure: {other:?}")
+            }
         }
     };
     assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
@@ -647,7 +699,7 @@ impl AsyncOutput for ExactPartialThenSuccessOutput {
 }
 
 #[test]
-fn test_async_flush_retry_on_same_buffered_output_sends_only_remaining_suffix() {
+fn test_async_flush_latches_positive_failed_poll_without_consuming_window() {
     let inner = ExactPartialThenSuccessOutput {
         calls: 0,
         written: Vec::new(),
@@ -660,15 +712,51 @@ fn test_async_flush_retry_on_same_buffered_output_sends_only_remaining_suffix() 
     ));
 
     match output.as_mut().poll_flush(&mut cx) {
-        Poll::Ready(Err(error)) => assert_eq!(TransferProgress::Exact(2), error.progress()),
-        _ => panic!("first flush should report the accepted prefix"),
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::InvalidData, error.kind());
+            assert_eq!(TransferProgress::AtLeast(0), error.progress());
+            assert!(error_chain_contains(&error, "exact partial acceptance"));
+        }
+        _ => panic!("positive failed-poll progress should be rejected"),
     }
-    assert_eq!(b"c", output.pending());
+    assert_eq!(b"abc", output.pending());
+    assert_eq!(2, output.inner().written.len());
 
-    assert!(matches!(output.as_mut().poll_flush(&mut cx), Poll::Ready(Ok(()))));
-    assert_eq!(b"abc", output.inner().written.as_slice());
-    assert_eq!(2, output.inner().calls);
-    assert!(output.pending().is_empty());
+    let recovery = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        _ => panic!("uncertain delivery must block another drain"),
+    };
+    assert!(matches!(recovery, TransferError::RecoveryRequired { .. }));
+    assert_eq!(1, output.inner().calls);
+}
+
+#[test]
+fn test_async_flush_preserves_short_success_before_zero_progress_failure() {
+    let (mut output, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Error(io::Error::other("zero progress after short success")),
+        ],
+        false,
+        false,
+    );
+    buffer_abc(&mut output);
+    let error = match output.as_mut().poll_flush(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("the second drain poll should fail: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(2, state.borrow().write_calls);
+
+    assert!(matches!(
+        output.as_mut().poll_flush(&mut context()),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(3, state.borrow().write_calls);
+    assert!(output.as_ref().get_ref().pending().is_empty());
 }
 
 #[test]

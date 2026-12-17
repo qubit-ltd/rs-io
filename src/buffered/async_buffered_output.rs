@@ -253,10 +253,10 @@ where
     ///
     /// Returns the wrapped output and a [`BufferedOutputRecovery`] value.
     ///
-    /// A determinate drain failure returns `Pending(buffer)` with the exact
-    /// unsent suffix. An uncertain inner report returns
-    /// `Indeterminate(buffer)`; callers must reconcile external side effects
-    /// before replaying that buffer. The returned wrapper state is consumed
+    /// A pending drain returns `Pending(buffer)` with the definite unsent
+    /// suffix. An uncertain inner report returns `Indeterminate(buffer)`;
+    /// callers must reconcile external side effects before replaying that
+    /// buffer. The returned wrapper state is consumed
     /// and is not available for another flush.
     #[inline(always)]
     #[must_use = "the returned inner output and pending buffer must be handled"]
@@ -576,42 +576,14 @@ where
                     }
                 }
                 Poll::Ready(Err(error)) => {
-                    let error = normalize_async_transfer_error(error);
+                    let error = normalize_async_poll_error(error);
                     let requested = this.buffer.available();
-                    let progress = match error.progress() {
-                        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => {
-                            count
-                        }
-                        _ => {
-                            let cause = TransferError::from_io(
-                                Error::new(ErrorKind::InvalidData, error),
-                                TransferProgress::AtLeast(*delivered),
-                            );
-                            this.mark_recovery_indeterminate(&cause);
-                            return Poll::Ready(Err(cause));
-                        }
-                    };
-                    if error.mirrored_progress().is_some_and(|mirrored| {
-                        !matches!(mirrored, TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested)
-                    }) {
-                        let cause = TransferError::from_io(
-                            Error::new(ErrorKind::InvalidData, error),
-                            TransferProgress::AtLeast(*delivered),
-                        );
-                        this.mark_recovery_indeterminate(&cause);
-                        return Poll::Ready(Err(cause));
-                    }
-                    if progress != 0 {
-                        // SAFETY: The error confirms this buffered prefix.
-                        unsafe {
-                            this.buffer.consume(progress);
-                        }
-                    }
+                    let uncertain = matches!(error.progress(), TransferProgress::AtLeast(_));
                     let error = error.with_accumulated_progress(*delivered, requested);
                     *delivered = match error.progress() {
                         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
                     };
-                    if !async_error_is_determinate(&error) {
+                    if uncertain || !async_error_is_determinate(&error) {
                         this.mark_recovery_indeterminate(&error);
                         return Poll::Ready(Err(error));
                     }
@@ -878,13 +850,11 @@ where
                     }
                 },
                 Poll::Ready(Err(error)) => {
-                    let error = normalize_async_transfer_error(error);
+                    let error = normalize_async_poll_error(error);
                     if matches!(error.progress(), TransferProgress::AtLeast(_)) || !async_error_is_determinate(&error) {
                         unsafe { self.get_unchecked_mut() }.mark_recovery_indeterminate(&error);
-                        Poll::Ready(Err(error))
-                    } else {
-                        Poll::Ready(Err(error))
                     }
+                    Poll::Ready(Err(error))
                 }
                 Poll::Pending => Poll::Pending,
             };

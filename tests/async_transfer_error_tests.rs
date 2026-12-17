@@ -317,7 +317,7 @@ fn test_named_single_poll_future_normalizes_safe_override_progress() {
 }
 
 #[test]
-fn test_buffered_input_preserves_prefix_from_same_single_poll_violation() {
+fn test_buffered_input_rejects_progress_from_same_single_poll_violation() {
     let mut input = Box::pin(AsyncBufferedInput::with_capacity(
         ScriptInput(VecDeque::from([Step::ErrorProgress(
             ErrorKind::BrokenPipe,
@@ -331,9 +331,9 @@ fn test_buffered_input_preserves_prefix_from_same_single_poll_violation() {
         other => panic!("unexpected result: {other:?}"),
     };
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
     assert!(error_chain_contains(&error, "scripted read failure"));
-    assert_eq!([7], input.unread());
+    assert!(input.unread().is_empty());
 }
 
 #[test]
