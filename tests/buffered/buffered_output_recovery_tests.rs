@@ -234,6 +234,34 @@ impl std::error::Error for CustomIoPayload {
     }
 }
 
+struct IndeterminateMirrorFailureSink;
+
+impl Output for IndeterminateMirrorFailureSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        Err(TransferError::mirror(
+            Some(TransferError::from_io(Error::from_raw_os_error(13), TransferProgress::AtLeast(1))),
+            Some(TransferError::from_io(
+                Error::new(
+                    ErrorKind::BrokenPipe,
+                    CustomIoPayload {
+                        source: CustomPayloadSource,
+                    },
+                ),
+                TransferProgress::AtLeast(2),
+            )),
+            TransferProgress::AtLeast(1),
+            TransferProgress::AtLeast(2),
+        )
+        .expect("mirror failure has causes"))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
 struct CustomPayloadAtLeastFailureSink;
 
 impl Output for RawOsAtLeastFailureSink {
@@ -341,6 +369,41 @@ fn test_at_least_failed_progress_is_indeterminate_and_drop_does_not_replay() {
         b"ab",
         state.lock().expect("sink state should be available").bytes.as_slice()
     );
+}
+
+#[test]
+fn test_mirror_indeterminate_failure_preserves_each_branch_through_recovery() {
+    let mut output = BufferedOutput::with_capacity(IndeterminateMirrorFailureSink, 8);
+    output.write_fully(b"abc").expect("input should buffer");
+
+    let first = output.flush().expect_err("mirror write should fail");
+    let primary = first.primary_error().expect("primary branch");
+    let branch = first.branch_error().expect("mirrored branch");
+    assert_eq!(ErrorKind::PermissionDenied, primary.kind());
+    assert_eq!(ErrorKind::BrokenPipe, branch.kind());
+    assert_eq!(Some(13), primary.raw_io_error().unwrap().raw_os_error());
+    let branch_io = branch.raw_io_error().expect("branch I/O error");
+    let payload = branch_io
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<CustomIoPayload>())
+        .expect("branch custom payload");
+    assert!(std::error::Error::source(payload).is_some());
+
+    let second = output.flush().expect_err("indeterminate retry must be rejected");
+    assert!(matches!(second, TransferError::RecoveryRequired { .. }));
+    let recovery = second.recovery_cause().expect("original mirror cause");
+    assert_eq!(ErrorKind::PermissionDenied, recovery.primary_error().unwrap().kind());
+    assert_eq!(ErrorKind::BrokenPipe, recovery.branch_error().unwrap().kind());
+    assert_eq!(Some(13), recovery.primary_error().unwrap().raw_io_error().unwrap().raw_os_error());
+    let recovery_payload = recovery
+        .branch_error()
+        .unwrap()
+        .raw_io_error()
+        .unwrap()
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<CustomIoPayload>())
+        .expect("recovery branch custom payload");
+    assert!(std::ptr::eq(payload, recovery_payload));
 }
 
 #[test]

@@ -118,6 +118,18 @@ fn test_transfer_error_mirror_retains_both_causes_and_counts() {
 }
 
 #[test]
+fn test_transfer_error_close_details_only_reports_marked_close_failures() {
+    let ordinary = TransferError::drain(
+        TransferError::from_io(IoError::other("ordinary drain"), TransferProgress::Exact(0)),
+        TransferProgress::Exact(3),
+    );
+    assert!(ordinary.close_details().is_none());
+
+    let flush = TransferError::flush(IoError::other("flush failure"), TransferProgress::Exact(3));
+    assert!(flush.close_details().is_none());
+}
+
+#[test]
 fn test_transfer_error_mirror_can_expose_branch_as_source() {
     let branch = TransferError::from_io(
         IoError::new(ErrorKind::PermissionDenied, "branch failed"),

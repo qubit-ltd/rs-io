@@ -16,7 +16,9 @@ use crate::TransferProgress;
 
 mod transfer_error_cause;
 
+use self::transfer_error_cause::CloseDiagnostic;
 use self::transfer_error_cause::TransferErrorCause;
+use self::transfer_error_cause::TransferErrorPath;
 
 /// An I/O failure together with confirmed transfer and recovery information.
 ///
@@ -116,7 +118,7 @@ pub enum TransferError {
 pub type TransferResult<T> = Result<T, TransferError>;
 
 impl TransferError {
-    /// Rebuilds the error tree with I/O leaves linked to one shared original.
+    /// Takes ownership of an error tree and returns its shared view and owner.
     ///
     /// # Parameters
     ///
@@ -124,9 +126,13 @@ impl TransferError {
     ///
     /// # Returns
     ///
-    /// A view with the same variant structure and progress values.
-    pub(crate) fn shared_view(error: &Arc<Self>) -> Self {
-        Self::shared_view_inner(error, error.as_ref())
+    /// A structurally equivalent view and an owner retaining the original
+    /// error tree. Each I/O leaf in the view resolves to its matching original
+    /// leaf through the shared owner.
+    pub(crate) fn into_shared_cause(error: Self) -> (Self, Arc<Self>) {
+        let root = Arc::new(error);
+        let view = Self::shared_view_inner(&root, root.as_ref(), &mut Vec::new());
+        (view, root)
     }
 
     /// Rebuilds a nested error while linking each I/O leaf to the shared root.
@@ -139,15 +145,21 @@ impl TransferError {
     /// # Returns
     ///
     /// A structurally equivalent error view linked to `root`.
-    fn shared_view_inner(root: &Arc<Self>, error: &Self) -> Self {
+    fn shared_view_inner(root: &Arc<Self>, error: &Self, path: &mut Vec<TransferErrorPath>) -> Self {
         match error {
-            Self::Io { progress, .. } => Self::from_shared_cause(Arc::clone(root), *progress),
-            Self::Drain { cause, progress } => Self::drain(Self::shared_view_inner(root, cause), *progress),
+            Self::Io { cause, progress } => Self::from_shared_leaf(root, path, cause.kind(), *progress),
+            Self::Drain { cause, progress } => {
+                path.push(TransferErrorPath::Drain);
+                let view = Self::shared_view_inner(root, cause, path);
+                path.pop();
+                Self::drain(view, *progress)
+            }
             Self::Flush { cause, progress } => Self::flush(
                 io::Error::new(
                     cause.kind(),
                     TransferErrorCause {
                         cause: Arc::clone(root),
+                        path: path.clone(),
                     },
                 ),
                 *progress,
@@ -158,20 +170,50 @@ impl TransferError {
                 progress,
                 mirrored,
             } => Self::Mirror {
-                primary: primary
-                    .as_deref()
-                    .map(|cause| Box::new(Self::shared_view_inner(root, cause))),
-                branch: branch
-                    .as_deref()
-                    .map(|cause| Box::new(Self::shared_view_inner(root, cause))),
+                primary: primary.as_deref().map(|cause| {
+                    path.push(TransferErrorPath::MirrorPrimary);
+                    let view = Self::shared_view_inner(root, cause, path);
+                    path.pop();
+                    Box::new(view)
+                }),
+                branch: branch.as_deref().map(|cause| {
+                    path.push(TransferErrorPath::MirrorBranch);
+                    let view = Self::shared_view_inner(root, cause, path);
+                    path.pop();
+                    Box::new(view)
+                }),
                 progress: *progress,
                 mirrored: *mirrored,
             },
-            Self::RecoveryRequired { cause, progress } => Self::RecoveryRequired {
-                cause: Arc::clone(cause),
-                progress: *progress,
-            },
+            Self::RecoveryRequired { cause, progress } => {
+                path.push(TransferErrorPath::RecoveryRequired);
+                let view = Self::shared_view_inner(root, cause, path);
+                path.pop();
+                Self::RecoveryRequired { cause: Arc::new(view), progress: *progress }
+            }
         }
+    }
+
+    /// Builds a view leaf whose source and raw error resolve to the original
+    /// I/O node selected by `path` in `root`.
+    ///
+    /// # Parameters
+    ///
+    /// - `root`: Shared owner of the original structured error.
+    /// - `path`: Route from the root to the original I/O leaf.
+    /// - `kind`: I/O kind reported by the view leaf.
+    /// - `progress`: Confirmed progress reported by the view leaf.
+    ///
+    /// # Returns
+    ///
+    /// An I/O error view linked to its matching original leaf.
+    fn from_shared_leaf(
+        root: &Arc<Self>,
+        path: &[TransferErrorPath],
+        kind: io::ErrorKind,
+        progress: TransferProgress,
+    ) -> Self {
+        Self::from_io(io::Error::new(kind, TransferErrorCause { cause: Arc::clone(root), path: path.to_vec() }), progress)
     }
 
     /// Reports a shared structured transfer cause through the I/O source
@@ -190,7 +232,29 @@ impl TransferError {
     #[inline]
     pub(crate) fn from_shared_cause(cause: Arc<Self>, progress: TransferProgress) -> Self {
         let kind = cause.kind();
-        Self::from_io(io::Error::new(kind, TransferErrorCause { cause }), progress)
+        Self::from_io(io::Error::new(kind, TransferErrorCause { cause, path: Vec::new() }), progress)
+    }
+
+    /// Wraps a close-stage failure with the preceding delivered drain amount.
+    ///
+    /// # Parameters
+    ///
+    /// - `delivered`: Confirmed amount delivered before close was attempted.
+    /// - `cause`: Original error returned by the close operation.
+    ///
+    /// # Returns
+    ///
+    /// A zero-progress error carrying a private typed close diagnostic.
+    #[allow(dead_code)] // The async close implementation consumes this in T4.
+    pub(crate) fn close_failure(delivered: TransferProgress, cause: Self) -> Self {
+        let kind = cause.kind();
+        Self::from_io(
+            io::Error::new(kind, CloseDiagnostic {
+                delivered,
+                cause: Box::new(cause),
+            }),
+            TransferProgress::Exact(0),
+        )
     }
 
     /// Wraps an I/O error with the confirmed progress of the failed operation.
@@ -450,12 +514,12 @@ impl TransferError {
             Self::Io { cause, .. } => cause
                 .get_ref()
                 .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                .and_then(|source| source.cause.raw_io_error())
+                .and_then(TransferErrorCause::io_error)
                 .or(Some(cause)),
             Self::Flush { cause, .. } => cause
                 .get_ref()
                 .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                .and_then(|source| source.cause.raw_io_error())
+                .and_then(TransferErrorCause::io_error)
                 .or(Some(cause)),
             Self::Drain { cause, .. } => cause.raw_io_error(),
             Self::Mirror { primary, branch, .. } => primary
@@ -532,16 +596,18 @@ impl TransferError {
     ///
     /// # Returns
     ///
-    /// `Some((progress, cause))` when this error contains a drain-stage
-    /// wrapper for a close failure; otherwise `None`.
+    /// `Some((progress, cause))` when this error contains a typed close-stage
+    /// diagnostic; ordinary drain and flush errors return `None`.
     #[must_use]
     pub fn close_details(&self) -> Option<(TransferProgress, &Self)> {
         match self {
-            Self::Drain { cause, progress } => Some((*progress, cause.as_ref())),
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                .and_then(|source| source.cause.close_details()),
+            Self::Drain { cause, .. } => cause.close_details(),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => {
+                cause.get_ref().and_then(|source| source.downcast_ref::<CloseDiagnostic>())
+                    .map(|details| (details.delivered, details.cause.as_ref()))
+                    .or_else(|| cause.get_ref().and_then(|source| source.downcast_ref::<TransferErrorCause>())
+                        .and_then(|source| source.cause.close_details()))
+            }
             Self::RecoveryRequired { cause, .. } => cause.close_details(),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()
@@ -629,10 +695,24 @@ mod tests {
         let details = TransferError::drain(close_failure, TransferProgress::AtLeast(3));
         let close_error = TransferError::from_shared_cause(Arc::new(details), TransferProgress::Exact(0));
 
+        assert!(close_error.close_details().is_none());
+
+        let close_error = TransferError::close_failure(
+            TransferProgress::AtLeast(3),
+            TransferError::drain(
+                TransferError::from_io(Error::other("close failed"), TransferProgress::Exact(0)),
+                TransferProgress::Exact(1),
+            ),
+        );
+
         let (delivered, cause) = close_error.close_details().expect("close drain details");
 
         assert_eq!(TransferProgress::AtLeast(3), delivered);
-        assert_eq!(TransferProgress::Exact(0), cause.progress());
+        assert!(matches!(cause, TransferError::Drain { .. }));
+        assert_eq!(
+            "I/O failed after exactly 0 items: close failed",
+            std::error::Error::source(cause).unwrap().to_string()
+        );
         assert_eq!(
             "close failed",
             cause.raw_io_error().expect("close I/O error").to_string()
@@ -645,9 +725,91 @@ mod tests {
     }
 
     #[test]
+    fn test_shared_cause_keeps_each_mirror_io_leaf() {
+        let primary = TransferError::from_io(Error::from_raw_os_error(13), TransferProgress::AtLeast(1));
+        let branch = TransferError::from_io(Error::from_raw_os_error(32), TransferProgress::AtLeast(2));
+        let error = TransferError::mirror(
+            Some(primary),
+            Some(branch),
+            TransferProgress::AtLeast(1),
+            TransferProgress::AtLeast(2),
+        )
+        .expect("both mirror causes are present");
+
+        let (view, stored) = TransferError::into_shared_cause(error);
+        let first_branch = view.branch_error().unwrap().raw_io_error().unwrap();
+        assert_eq!(std::io::ErrorKind::PermissionDenied, view.primary_error().unwrap().kind());
+        assert_eq!(std::io::ErrorKind::BrokenPipe, view.branch_error().unwrap().kind());
+        assert_eq!(Some(13), view.primary_error().unwrap().raw_io_error().unwrap().raw_os_error());
+        assert_eq!(Some(32), first_branch.raw_os_error());
+
+        let recovery = TransferError::recovery_required(stored);
+        assert_eq!(Some(13), recovery.recovery_cause().unwrap().primary_error().unwrap().raw_io_error().unwrap().raw_os_error());
+        assert_eq!(Some(32), recovery.recovery_cause().unwrap().branch_error().unwrap().raw_io_error().unwrap().raw_os_error());
+    }
+
+    #[test]
+    fn test_shared_nested_flush_leaf_keeps_original_io_source() {
+        let original_io = Error::from_raw_os_error(13);
+        let flush = TransferError::flush(original_io, TransferProgress::Exact(4));
+        let mirror = TransferError::mirror(
+            Some(flush),
+            Some(TransferError::from_io(
+                Error::new(std::io::ErrorKind::BrokenPipe, "branch failure"),
+                TransferProgress::Exact(1),
+            )),
+            TransferProgress::Exact(4),
+            TransferProgress::Exact(1),
+        )
+        .expect("mirror has both branches");
+        let original = TransferError::drain(mirror, TransferProgress::Exact(2));
+        let (shared, stored) = TransferError::into_shared_cause(original);
+        let (original_io_ptr, original_io_display) = match stored.as_ref() {
+            TransferError::Drain { cause, .. } => match cause.as_ref() {
+                TransferError::Mirror { primary: Some(primary), .. } => match primary.as_ref() {
+                    TransferError::Flush { cause, .. } => (cause as *const Error, cause.to_string()),
+                    _ => panic!("stored primary branch remains a flush error"),
+                },
+                _ => panic!("stored drain retains mirror"),
+            },
+            _ => panic!("stored error retains outer drain"),
+        };
+        let flush = match shared {
+            TransferError::Drain { cause, .. } => cause,
+            _ => panic!("shared error retains outer drain"),
+        };
+        let mirror = match flush.as_ref() {
+            TransferError::Mirror { primary: Some(primary), .. } => primary,
+            _ => panic!("shared drain retains mirror"),
+        };
+        let shared_flush = mirror.as_ref();
+        let raw = shared_flush.raw_io_error().expect("shared flush raw I/O error");
+
+        assert_eq!(std::io::ErrorKind::PermissionDenied, shared_flush.kind());
+        assert_eq!(Some(13), raw.raw_os_error());
+        assert!(std::ptr::eq(original_io_ptr, raw));
+        assert_eq!(format!("flush failed after exactly 4 items: {original_io_display}"), shared_flush.to_string());
+        let source = StdError::source(shared_flush).expect("flush exposes its I/O source");
+        let flush_wrapper = source.downcast_ref::<Error>().expect("source is the wrapped I/O error");
+        let diagnostic = flush_wrapper
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<super::transfer_error_cause::TransferErrorCause>())
+            .expect("shared source wrapper");
+        let reported_source = StdError::source(diagnostic).expect("shared wrapper exposes original I/O source");
+        assert!(std::ptr::eq(
+            original_io_ptr,
+            reported_source
+                .downcast_ref::<Error>()
+                .expect("reported source retains the original I/O error type")
+        ));
+    }
+
+    #[test]
     fn test_shared_mirror_view_and_close_details_branch_fallback() {
-        let close_failure = TransferError::from_io(Error::other("branch close failed"), TransferProgress::Exact(0));
-        let branch = TransferError::drain(close_failure, TransferProgress::AtLeast(2));
+        let branch = TransferError::close_failure(
+            TransferProgress::AtLeast(2),
+            TransferError::from_io(Error::other("branch close failed"), TransferProgress::Exact(0)),
+        );
         let mirror = TransferError::mirror(
             Some(TransferError::from_io(
                 Error::other("primary failure"),
@@ -658,20 +820,18 @@ mod tests {
             TransferProgress::Exact(0),
         )
         .expect("mirror should retain both stream causes");
-        let root = Arc::new(mirror);
-
-        let (delivered, close_cause) = root.close_details().expect("branch close details");
+        let (delivered, close_cause) = mirror.close_details().expect("branch close details");
         assert_eq!(TransferProgress::AtLeast(2), delivered);
         assert_eq!("branch close failed", close_cause.raw_io_error().unwrap().to_string());
 
-        let shared = TransferError::shared_view(&root);
+        let (shared, _shared_root) = TransferError::into_shared_cause(mirror);
         assert!(matches!(shared, TransferError::Mirror { .. }));
         assert_eq!(
             TransferProgress::Exact(0),
             shared.primary_error().expect("shared primary cause").progress()
         );
         assert_eq!(
-            TransferProgress::AtLeast(2),
+            TransferProgress::Exact(0),
             shared.branch_error().expect("shared branch cause").progress()
         );
     }
