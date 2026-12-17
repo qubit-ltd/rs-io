@@ -393,6 +393,151 @@ fn test_async_buffered_input_async_buffered_overreport_refill_and_direct() {
     }
 }
 
+struct CountedOverreportInput(Rc<Cell<usize>>);
+
+impl AsyncInput for CountedOverreportInput {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        panic!("the safe poll_read override must be used")
+    }
+
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        self.0.set(self.0.get() + 1);
+        Poll::Ready(Ok(output.len() + 1))
+    }
+}
+
+#[test]
+fn test_async_buffered_input_overreport_latches_before_any_later_inner_read() {
+    for entry in [0, 1, 2] {
+        let polls = Rc::new(Cell::new(0));
+        let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(CountedOverreportInput(Rc::clone(&polls)), 4));
+        let mut output = [0; 4];
+        let first = match entry {
+            0 => wrapper
+                .as_mut()
+                .poll_fill_more(&mut context())
+                .map(|result| result.map(|_| 0)),
+            1 => unsafe {
+                wrapper
+                    .as_mut()
+                    .poll_read_unchecked(&mut context(), &mut output, 0, 1)
+            },
+            _ => unsafe {
+                wrapper
+                    .as_mut()
+                    .poll_read_unchecked(&mut context(), &mut output, 0, 4)
+            },
+        };
+        match first {
+            Poll::Ready(Err(error)) => {
+                assert_eq!(io::ErrorKind::InvalidData, error.kind());
+                assert_eq!(TransferProgress::AtLeast(0), error.progress());
+            }
+            _ => panic!("expected invalid overreport"),
+        }
+        let second = match entry {
+            0 => wrapper
+                .as_mut()
+                .poll_fill_more(&mut context())
+                .map(|result| result.map(|_| 0)),
+            1 | 2 => unsafe {
+                wrapper
+                    .as_mut()
+                    .poll_read_unchecked(&mut context(), &mut output, 0, 1)
+            },
+            _ => unreachable!(),
+        };
+        assert_invalid_data(second);
+        assert_eq!(1, polls.get());
+    }
+}
+
+struct CountedErrorInput {
+    polls: Rc<Cell<usize>>,
+    progress: TransferProgress,
+}
+
+impl AsyncInput for CountedErrorInput {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        panic!("the safe poll_read override must be used")
+    }
+
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        self.polls.set(self.polls.get() + 1);
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(io::ErrorKind::BrokenPipe, "scripted input failure"),
+            self.progress,
+        )))
+    }
+}
+
+#[test]
+fn test_async_buffered_input_rejects_error_progress_without_replaying_prefix() {
+    let polls = Rc::new(Cell::new(0));
+    let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+        CountedErrorInput {
+            polls: Rc::clone(&polls),
+            progress: TransferProgress::Exact(1),
+        },
+        4,
+    ));
+    let mut output = [0; 1];
+    match unsafe {
+        wrapper
+            .as_mut()
+            .poll_read_unchecked(&mut context(), &mut output, 0, 1)
+    } {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::InvalidData, error.kind());
+            assert_eq!(TransferProgress::AtLeast(0), error.progress());
+            assert!(error_chain_contains(&error, "scripted input failure"));
+        }
+        _ => panic!("expected uncertain input failure"),
+    }
+    let second = unsafe {
+        wrapper
+            .as_mut()
+            .poll_read_unchecked(&mut context(), &mut output, 0, 1)
+    };
+    assert_invalid_data(second);
+    assert_eq!(1, polls.get());
+}
+
+#[test]
+fn test_async_buffered_input_exact_zero_error_does_not_latch_position() {
+    let polls = Rc::new(Cell::new(0));
+    let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+        CountedErrorInput {
+            polls: Rc::clone(&polls),
+            progress: TransferProgress::Exact(0),
+        },
+        4,
+    ));
+    for _ in 0..2 {
+        match wrapper.as_mut().poll_fill_more(&mut context()) {
+            Poll::Ready(Err(error)) => assert_eq!(io::ErrorKind::BrokenPipe, error.kind()),
+            _ => panic!("expected ordinary zero-progress error"),
+        }
+    }
+    assert_eq!(2, polls.get());
+}
+
 struct PinnedInputState {
     bytes: Vec<u8>,
     position: usize,
