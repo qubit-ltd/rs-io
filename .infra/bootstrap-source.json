@@ -16,11 +16,11 @@
     },
     ".infra/bin/cargo-update.sh": {
       "executable": true,
-      "sha256": "682dd22fa657e0e4a7bfdc573c7d12ea6dff09a5ccb77fa6aa6b43771259df9b"
+      "sha256": "bf6764a2494c9f5d6cb0b99606db56f2fb81030ebd775bf19080466b54b6fd81"
     },
     ".infra/bin/ci-check.sh": {
       "executable": true,
-      "sha256": "eaae01d91210ef0a66f64c708ca3e2f40e7168b90794ed64250803a21afc6164"
+      "sha256": "03ae00e7f6a056d43c99e8724d128cc44040cddb8f0a2ab9aa9de643a531783a"
     },
     ".infra/bin/coverage.sh": {
       "executable": true,
@@ -64,7 +64,7 @@
     },
     ".infra/bootstrap.sh": {
       "executable": true,
-      "sha256": "78f9284a0a0853cb0da48e1d783dd92ba2cf828871f880d64bd88156be3d7cf6"
+      "sha256": "af1352d1c669181c90ae6ba7b385f098359971d0ec97908cf744de89817962eb"
     },
     ".infra/dependency/policy.toml": {
       "executable": false,
@@ -151,8 +151,8 @@
       "sha256": "1a91a61d35bbb64bb940a72c32a2139835430a8432de0b623f5ccf1ebe08f30f"
     }
   },
-  "package_sha256": "d9be451ab17742581f75da715419023d8ea650284255f940f3cc9b71022e405f",
+  "package_sha256": "32fc9d75b066187929fce4bb66bdea58b0656ec37d79d38b2329671d77a1e578",
   "schema": 1,
   "source_repository": "https://github.com/qubit-ltd/rs-infra-tools.git",
-  "source_revision": "334ea9151aec4293faf13465d3e0908651a3958b"
+  "source_revision": "b08ce3dd8a236a43d7c4609cb505bc169f53e53f"
 }
