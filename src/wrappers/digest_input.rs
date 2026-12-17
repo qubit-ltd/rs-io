@@ -33,7 +33,11 @@ use crate::traits::validate_read_count;
 /// # Returns
 ///
 /// Returns the combined progress, saturating the lower bound at `usize::MAX`.
-fn accumulate_digest_progress(error: TransferError, confirmed_before: TransferProgress, requested: usize) -> TransferError {
+fn accumulate_digest_progress(
+    error: TransferError,
+    confirmed_before: TransferProgress,
+    requested: usize,
+) -> TransferError {
     let step = match error.progress() {
         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
     };
@@ -62,6 +66,16 @@ fn accumulate_digest_progress(error: TransferError, confirmed_before: TransferPr
     }
 }
 
+/// Adds confirmed bytes while retaining whether the accumulated total is exact.
+///
+/// # Parameters
+///
+/// - `total`: Progress accumulated before the latest successful read.
+/// - `count`: Number of bytes confirmed by that read.
+///
+/// # Returns
+///
+/// Combined progress, saturating an overflowing lower bound at `usize::MAX`.
 fn add_digest_progress(total: TransferProgress, count: usize) -> TransferProgress {
     match total {
         TransferProgress::Exact(previous) => previous

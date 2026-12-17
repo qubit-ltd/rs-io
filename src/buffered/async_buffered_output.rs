@@ -475,6 +475,18 @@ where
     }
 
     /// Polls a capacity request while retaining its operation delivery count.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Pinned buffered output whose pending bytes may be drained.
+    /// - `cx`: Task context used to poll the wrapped output.
+    /// - `count`: Spare capacity requested by the caller.
+    /// - `delivered`: Operation-local count of bytes accepted while making
+    ///   room.
+    ///
+    /// # Returns
+    ///
+    /// Pending while the wrapped output is pending, or the capacity result.
     fn poll_ensure_spare_capacity_with_progress(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -494,7 +506,10 @@ where
             )));
         }
         if self.as_ref().get_ref().buffer.spare_capacity() < count {
-            return self.as_mut().poll_drain_pending(cx, delivered).map(|result| result.map(|_| ()));
+            return self
+                .as_mut()
+                .poll_drain_pending(cx, delivered)
+                .map(|result| result.map(|_| ()));
         }
         Poll::Ready(Ok(()))
     }
@@ -662,10 +677,7 @@ where
     /// progress, or an error from the wrapped output.
     pub async fn ensure_spare_capacity_async(&mut self, count: usize) -> TransferResult<()> {
         let mut delivered = 0;
-        poll_fn(|cx| {
-            Pin::new(&mut *self).poll_ensure_spare_capacity_with_progress(cx, count, &mut delivered)
-        })
-        .await
+        poll_fn(|cx| Pin::new(&mut *self).poll_ensure_spare_capacity_with_progress(cx, count, &mut delivered)).await
     }
 }
 

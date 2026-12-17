@@ -27,23 +27,39 @@ use crate::async_io::normalize_async_transfer_error;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
 use crate::traits::validate_read_count;
 
+/// Recovers the original lower bound from the wrapper's validation error.
+///
+/// # Parameters
+///
+/// - `error`: Normalized transfer error returned by the wrapped input.
+///
+/// # Returns
+///
+/// The progress reported before position-unknown validation was applied.
 fn original_reported_progress(error: &TransferError) -> TransferProgress {
     let direct = error.progress();
-    if direct == TransferProgress::AtLeast(0) && error.kind() == ErrorKind::InvalidData {
-        if let Some(raw) = error.raw_io_error() {
-            if raw.kind() == ErrorKind::InvalidData {
-                if let Some(nested) = raw.get_ref().and_then(|cause| cause.downcast_ref::<TransferError>()) {
-                    if nested.progress() != TransferProgress::Exact(0) {
-                        return nested.progress();
-                    }
-                }
-            }
-        }
+    if direct == TransferProgress::AtLeast(0)
+        && error.kind() == ErrorKind::InvalidData
+        && let Some(raw) = error.raw_io_error()
+        && raw.kind() == ErrorKind::InvalidData
+        && let Some(nested) = raw.get_ref().and_then(|cause| cause.downcast_ref::<TransferError>())
+        && nested.progress() != TransferProgress::Exact(0)
+    {
+        return nested.progress();
     }
     direct
 }
 
 /// Validates the confirmed prefix reported by one failed buffered read poll.
+///
+/// # Parameters
+///
+/// - `error`: Error reported by the wrapped input.
+/// - `requested`: Maximum number of bytes requested from that poll.
+///
+/// # Returns
+///
+/// The normalized error and the validated confirmed-prefix length.
 fn normalize_buffered_input_error(error: TransferError, requested: usize) -> (TransferError, usize) {
     let error = normalize_async_transfer_error(error);
     if let Some(mirrored) = error.mirrored_progress() {
@@ -59,7 +75,10 @@ fn normalize_buffered_input_error(error: TransferError, requested: usize) -> (Tr
     match reported {
         TransferProgress::Exact(0) => (error, 0),
         TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => (
-            TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(count)),
+            TransferError::from_io(
+                Error::new(ErrorKind::InvalidData, error),
+                TransferProgress::AtLeast(count),
+            ),
             count,
         ),
         TransferProgress::Exact(_) | TransferProgress::AtLeast(_) => (
@@ -850,13 +869,11 @@ where
             // SAFETY: The pinned wrapper never moves `inner`.
             let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
             return match inner.poll_read(cx, destination) {
-                Poll::Ready(Ok(read)) => Poll::Ready(
-                    validate_read_count(read, count)
-                        .map(|()| read)
-                        .map_err(|error| {
-                            this.latch_position_unknown(TransferError::from_io(error, TransferProgress::AtLeast(0)))
-                        }),
-                ),
+                Poll::Ready(Ok(read)) => {
+                    Poll::Ready(validate_read_count(read, count).map(|()| read).map_err(|error| {
+                        this.latch_position_unknown(TransferError::from_io(error, TransferProgress::AtLeast(0)))
+                    }))
+                }
                 Poll::Ready(Err(error)) => {
                     let (error, _) = normalize_buffered_input_error(error, count);
                     Poll::Ready(Err(this.latch_position_unknown(error)))

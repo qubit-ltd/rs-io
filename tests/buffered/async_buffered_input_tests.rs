@@ -244,7 +244,7 @@ fn test_buffered_input_normalizes_forbidden_error_from_ensure_available() {
 #[test]
 fn test_buffered_input_preserves_unread_prefix_before_fill_until_error() {
     for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
-        let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+        let mut wrapper = std::pin::pin!(AsyncBufferedInput::with_capacity(
             PrefixThenForbiddenInput::new(kind),
             4,
         ));
@@ -260,7 +260,7 @@ fn test_buffered_input_preserves_unread_prefix_before_fill_until_error() {
 #[test]
 fn test_buffered_input_preserves_unread_prefix_before_ensure_available_error() {
     for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted] {
-        let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+        let mut wrapper = std::pin::pin!(AsyncBufferedInput::with_capacity(
             PrefixThenForbiddenInput::new(kind),
             4,
         ));
@@ -418,23 +418,18 @@ impl AsyncInput for CountedOverreportInput {
 fn test_async_buffered_input_overreport_latches_before_any_later_inner_read() {
     for entry in [0, 1, 2] {
         let polls = Rc::new(Cell::new(0));
-        let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(CountedOverreportInput(Rc::clone(&polls)), 4));
+        let mut wrapper = std::pin::pin!(AsyncBufferedInput::with_capacity(
+            CountedOverreportInput(Rc::clone(&polls)),
+            4,
+        ));
         let mut output = [0; 4];
         let first = match entry {
             0 => wrapper
                 .as_mut()
                 .poll_fill_more(&mut context())
                 .map(|result| result.map(|_| 0)),
-            1 => unsafe {
-                wrapper
-                    .as_mut()
-                    .poll_read_unchecked(&mut context(), &mut output, 0, 1)
-            },
-            _ => unsafe {
-                wrapper
-                    .as_mut()
-                    .poll_read_unchecked(&mut context(), &mut output, 0, 4)
-            },
+            1 => unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) },
+            _ => unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 4) },
         };
         match first {
             Poll::Ready(Err(error)) => {
@@ -448,11 +443,7 @@ fn test_async_buffered_input_overreport_latches_before_any_later_inner_read() {
                 .as_mut()
                 .poll_fill_more(&mut context())
                 .map(|result| result.map(|_| 0)),
-            1 | 2 => unsafe {
-                wrapper
-                    .as_mut()
-                    .poll_read_unchecked(&mut context(), &mut output, 0, 1)
-            },
+            1 | 2 => unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) },
             _ => unreachable!(),
         };
         assert_invalid_data(second);
@@ -496,7 +487,7 @@ impl AsyncInput for CountedErrorInput {
 #[test]
 fn test_async_buffered_input_preserves_valid_error_prefix_before_latching() {
     let polls = Rc::new(Cell::new(0));
-    let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+    let mut wrapper = std::pin::pin!(AsyncBufferedInput::with_capacity(
         CountedErrorInput {
             polls: Rc::clone(&polls),
             progress: TransferProgress::Exact(1),
@@ -504,11 +495,7 @@ fn test_async_buffered_input_preserves_valid_error_prefix_before_latching() {
         4,
     ));
     let mut output = [0; 1];
-    match unsafe {
-        wrapper
-            .as_mut()
-            .poll_read_unchecked(&mut context(), &mut output, 0, 1)
-    } {
+    match unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) } {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
             assert_eq!(TransferProgress::AtLeast(1), error.progress());
@@ -516,18 +503,10 @@ fn test_async_buffered_input_preserves_valid_error_prefix_before_latching() {
         }
         _ => panic!("expected uncertain input failure"),
     }
-    let prefix = unsafe {
-        wrapper
-            .as_mut()
-            .poll_read_unchecked(&mut context(), &mut output, 0, 1)
-    };
+    let prefix = unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) };
     assert!(matches!(prefix, Poll::Ready(Ok(1))));
     assert_eq!([7], output);
-    let second = unsafe {
-        wrapper
-            .as_mut()
-            .poll_read_unchecked(&mut context(), &mut output, 0, 1)
-    };
+    let second = unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) };
     assert_invalid_data(second);
     assert_eq!(1, polls.get());
 }
@@ -589,7 +568,7 @@ fn test_async_buffered_input_discards_out_of_bounds_error_prefix() {
 #[test]
 fn test_async_buffered_input_exact_zero_error_does_not_latch_position() {
     let polls = Rc::new(Cell::new(0));
-    let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
+    let mut wrapper = std::pin::pin!(AsyncBufferedInput::with_capacity(
         CountedErrorInput {
             polls: Rc::clone(&polls),
             progress: TransferProgress::Exact(0),

@@ -23,8 +23,9 @@ use crate::async_io::normalize_async_poll_error;
 ///
 /// Confirmed buffered delivery is retained across polls in this Future. If the
 /// Future is cancelled, its operation count is discarded with it. A close
-/// failure reports `Exact(0)` at the top level; [`TransferError::close_details`]
-/// retains the prior drain count and underlying close failure.
+/// failure reports `Exact(0)` at the top level;
+/// [`TransferError::close_details`] retains the prior drain count and
+/// underlying close failure.
 ///
 /// # Panics
 ///
@@ -168,17 +169,13 @@ where
             }
             Poll::Ready(Ok(())) => {}
         }
-        let result = this
-            .output
-            .as_mut()
-            .poll_close(cx)
-            .map(|result| {
-                result.map_err(|error| {
-                    let close_error = normalize_async_poll_error(error);
-                    let details = TransferError::drain(close_error, TransferProgress::Exact(this.delivered));
-                    TransferError::from_shared_cause(Arc::new(details), TransferProgress::Exact(0))
-                })
-            });
+        let result = this.output.as_mut().poll_close(cx).map(|result| {
+            result.map_err(|error| {
+                let close_error = normalize_async_poll_error(error);
+                let details = TransferError::drain(close_error, TransferProgress::Exact(this.delivered));
+                TransferError::from_shared_cause(Arc::new(details), TransferProgress::Exact(0))
+            })
+        });
         if result.is_ready() {
             this.completed = true;
         }

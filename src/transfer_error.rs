@@ -130,14 +130,26 @@ impl TransferError {
     }
 
     /// Rebuilds a nested error while linking each I/O leaf to the shared root.
+    ///
+    /// # Parameters
+    ///
+    /// - `root`: Shared owner of the original error cause.
+    /// - `error`: Error structure whose progress and nesting are preserved.
+    ///
+    /// # Returns
+    ///
+    /// A structurally equivalent error view linked to `root`.
     fn shared_view_inner(root: &Arc<Self>, error: &Self) -> Self {
         match error {
             Self::Io { progress, .. } => Self::from_shared_cause(Arc::clone(root), *progress),
-            Self::Drain { cause, progress } => {
-                Self::drain(Self::shared_view_inner(root, cause), *progress)
-            }
+            Self::Drain { cause, progress } => Self::drain(Self::shared_view_inner(root, cause), *progress),
             Self::Flush { cause, progress } => Self::flush(
-                io::Error::new(cause.kind(), TransferErrorCause { cause: Arc::clone(root) }),
+                io::Error::new(
+                    cause.kind(),
+                    TransferErrorCause {
+                        cause: Arc::clone(root),
+                    },
+                ),
                 *progress,
             ),
             Self::Mirror {
@@ -591,11 +603,7 @@ impl Error for TransferError {
     /// accessor.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                .map(|source| source.cause.as_ref() as &(dyn Error + 'static))
-                .or(Some(cause)),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => Some(cause),
             Self::Drain { cause, .. } => Some(cause.as_ref()),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()
@@ -625,10 +633,47 @@ mod tests {
 
         assert_eq!(TransferProgress::AtLeast(3), delivered);
         assert_eq!(TransferProgress::Exact(0), cause.progress());
-        assert_eq!("close failed", cause.raw_io_error().expect("close I/O error").to_string());
-        assert!(TransferError::from_io(Error::other("direct"), TransferProgress::Exact(0))
-            .close_details()
-            .is_none());
+        assert_eq!(
+            "close failed",
+            cause.raw_io_error().expect("close I/O error").to_string()
+        );
+        assert!(
+            TransferError::from_io(Error::other("direct"), TransferProgress::Exact(0))
+                .close_details()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_shared_mirror_view_and_close_details_branch_fallback() {
+        let close_failure = TransferError::from_io(Error::other("branch close failed"), TransferProgress::Exact(0));
+        let branch = TransferError::drain(close_failure, TransferProgress::AtLeast(2));
+        let mirror = TransferError::mirror(
+            Some(TransferError::from_io(
+                Error::other("primary failure"),
+                TransferProgress::Exact(0),
+            )),
+            Some(branch),
+            TransferProgress::Exact(0),
+            TransferProgress::Exact(0),
+        )
+        .expect("mirror should retain both stream causes");
+        let root = Arc::new(mirror);
+
+        let (delivered, close_cause) = root.close_details().expect("branch close details");
+        assert_eq!(TransferProgress::AtLeast(2), delivered);
+        assert_eq!("branch close failed", close_cause.raw_io_error().unwrap().to_string());
+
+        let shared = TransferError::shared_view(&root);
+        assert!(matches!(shared, TransferError::Mirror { .. }));
+        assert_eq!(
+            TransferProgress::Exact(0),
+            shared.primary_error().expect("shared primary cause").progress()
+        );
+        assert_eq!(
+            TransferProgress::AtLeast(2),
+            shared.branch_error().expect("shared branch cause").progress()
+        );
     }
 
     #[test]
@@ -648,6 +693,11 @@ mod tests {
         let view = TransferError::from_shared_cause(Arc::clone(&shared), TransferProgress::AtLeast(1));
         assert!(std::ptr::eq(
             StdError::source(&view)
+                .and_then(|source| source.downcast_ref::<Error>())
+                .expect("shared source retains its I/O error layer")
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<super::TransferErrorCause>())
+                .and_then(|source| StdError::source(source))
                 .and_then(|source| source.downcast_ref::<TransferError>())
                 .expect("shared source is the shared transfer error"),
             shared.as_ref(),

@@ -139,11 +139,7 @@ impl AsyncOutput for DrainOverrideOutput {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_drain_buffer(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        delivered: &mut usize,
-    ) -> Poll<TransferResult<()>> {
+    fn poll_drain_buffer(self: Pin<&mut Self>, _: &mut Context<'_>, delivered: &mut usize) -> Poll<TransferResult<()>> {
         *delivered += 1;
         Poll::Pending
     }
