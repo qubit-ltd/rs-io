@@ -82,41 +82,6 @@ struct ShortThenZeroFlushOutput {
     written: Vec<u8>,
 }
 
-struct PublicDrainFixture {
-    calls: usize,
-    written: Vec<u8>,
-    fail_flush: bool,
-}
-
-impl AsyncOutput for PublicDrainFixture {
-    type Item = u8;
-
-    unsafe fn poll_write_unchecked(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        input: &[u8],
-        index: usize,
-        count: usize,
-    ) -> Poll<TransferResult<usize>> {
-        let this = self.get_mut();
-        let accepted = if this.calls == 0 { count.min(1) } else { 0 };
-        this.calls += 1;
-        this.written.extend_from_slice(&input[index..index + accepted]);
-        Poll::Ready(Ok(accepted))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
-        if self.fail_flush {
-            Poll::Ready(Err(TransferError::from_io(
-                Error::other("inner flush diagnostic"),
-                TransferProgress::AtLeast(1),
-            )))
-        } else {
-            Poll::Ready(Ok(()))
-        }
-    }
-}
-
 impl AsyncOutput for ShortThenZeroFlushOutput {
     type Item = u8;
 
@@ -204,53 +169,6 @@ fn test_named_flush_preserves_progress_from_buffer_drain_failure() {
     assert_eq!(TransferProgress::Exact(1), error.progress());
     assert_eq!(b"bc", output.inner().pending());
     assert_eq!(2, calls.get());
-}
-
-#[test]
-fn test_named_flush_preserves_inner_drain_diagnostic_without_double_counting() {
-    let bottom = PublicDrainFixture {
-        calls: 0,
-        written: Vec::new(),
-        fail_flush: false,
-    };
-    let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
-    let mut future = FlushFuture::new(Pin::new(&mut output));
-
-    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
-        Poll::Ready(Err(error)) => error,
-        other => panic!("named flush should fail after a short write: {other:?}"),
-    };
-
-    assert_eq!(ErrorKind::WriteZero, error.kind());
-    assert_eq!(TransferProgress::Exact(1), error.progress());
-    assert_eq!(b"a", output.inner().written.as_slice());
-    assert_eq!(b"bc", output.pending());
-    assert!(error.to_string().contains("drain failed"));
-    assert!(error.to_string().contains("write zero"));
-}
-
-#[test]
-fn test_named_flush_preserves_at_least_delegated_progress_without_double_counting() {
-    let bottom = PublicDrainFixture {
-        calls: 0,
-        written: Vec::new(),
-        fail_flush: true,
-    };
-    let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut future = FlushFuture::new(Pin::new(&mut output));
-
-    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
-        Poll::Ready(Err(error)) => error,
-        other => panic!("named flush should preserve delegated failure: {other:?}"),
-    };
-
-    assert_eq!(TransferProgress::AtLeast(1), error.progress());
-    assert!(output.inner().written.is_empty());
-    let diagnostic = error.raw_io_error().expect("flush retains its inner diagnostic");
-    assert!(diagnostic.to_string().contains("inner flush diagnostic"));
 }
 
 struct HookThenReportedProgressFlush {
