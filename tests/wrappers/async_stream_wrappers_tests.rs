@@ -117,11 +117,13 @@ enum FlushStep {
 
 struct ScriptedOutput {
     bytes: Vec<u8>,
+    written_observer: Rc<RefCell<Vec<u8>>>,
     write_steps: VecDeque<WriteStep>,
     flush_steps: VecDeque<FlushStep>,
     buffered: bool,
     marker: usize,
     closed: bool,
+    close_calls: usize,
     close_error: Option<ErrorKind>,
 }
 
@@ -133,11 +135,13 @@ impl ScriptedOutput {
     ) -> Self {
         Self {
             bytes: Vec::new(),
+            written_observer: Rc::new(RefCell::new(Vec::new())),
             write_steps: write_steps.into_iter().collect(),
             flush_steps: flush_steps.into_iter().collect(),
             buffered,
             marker: 0,
             closed: false,
+            close_calls: 0,
             close_error: None,
         }
     }
@@ -150,6 +154,7 @@ impl ScriptedOutput {
 
 impl AsyncClose for ScriptedOutput {
     fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        self.close_calls += 1;
         if let Some(kind) = self.close_error.take() {
             return Poll::Ready(Err(transfer_error(Error::new(kind, "scripted close failure"))));
         }
@@ -176,6 +181,7 @@ impl AsyncOutput for ScriptedOutput {
             WriteStep::Accept(maximum) => {
                 let written = count.min(maximum);
                 self.bytes.extend_from_slice(&input[index..index + written]);
+                self.written_observer.borrow_mut().extend_from_slice(&input[index..index + written]);
                 Poll::Ready(Ok(written))
             }
             WriteStep::Error(kind) => Poll::Ready(Err(transfer_error(Error::new(kind, "scripted write failure")))),
@@ -405,7 +411,12 @@ fn assert_legacy_drain_for_three<O: AsyncOutput<Item = u8> + Unpin>(output: &mut
     assert_eq!(3, delivered);
 }
 
-fn assert_named_drain_failure<O>(mut output: Pin<&mut O>, close: bool, verify: impl FnOnce(&O))
+fn assert_named_drain_failure<O>(
+    mut output: Pin<&mut O>,
+    close: bool,
+    written_observer: Rc<RefCell<Vec<u8>>>,
+    verify_after_failure: impl FnOnce(&O),
+)
 where
     O: AsyncOutput<Item = u8> + AsyncClose + Unpin,
 {
@@ -414,28 +425,26 @@ where
         output.as_mut().poll_write(&mut cx, b"abc"),
         Poll::Ready(Ok(3))
     ));
+    macro_rules! poll_named_operation {
+        ($future:expr, $operation:literal) => {{
+            let future = $future;
+            let mut future = std::pin::pin!(future);
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(b"a", written_observer.borrow().as_slice());
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(Err(error)) => error,
+                other => panic!(concat!("named ", $operation, " should fail during nested drain: {:?}"), other),
+            }
+        }};
+    }
     let error = if close {
-        let mut pinned_output = output.as_mut();
-        let future = pinned_output.close_async();
-        let mut future = std::pin::pin!(future);
-        assert!(future.as_mut().poll(&mut cx).is_pending());
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(Err(error)) => error,
-            other => panic!("named close should fail during nested drain: {other:?}"),
-        }
+        poll_named_operation!(output.as_mut().get_mut().close_async(), "close")
     } else {
-        let mut pinned_output = output.as_mut();
-        let future = pinned_output.flush_async();
-        let mut future = std::pin::pin!(future);
-        assert!(future.as_mut().poll(&mut cx).is_pending());
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(Err(error)) => error,
-            other => panic!("named flush should fail during nested drain: {other:?}"),
-        }
+        poll_named_operation!(output.as_mut().get_mut().flush_async(), "flush")
     };
     assert!(error_has_drain_progress(&error, TransferProgress::Exact(1)));
     assert!(error_chain_contains(&error, "scripted write failure"));
-    verify(output.as_ref().get_ref());
+    verify_after_failure(output.as_ref().get_ref());
 }
 
 #[test]
@@ -444,8 +453,8 @@ fn test_limit_checksum_and_digest_named_flush_and_close_drain_failures() {
         let inner = AsyncBufferedOutput::with_capacity(
             ScriptedOutput::new(
                 [
-                    WriteStep::Pending,
                     WriteStep::Accept(1),
+                    WriteStep::Pending,
                     WriteStep::Error(ErrorKind::BrokenPipe),
                 ],
                 [],
@@ -453,19 +462,21 @@ fn test_limit_checksum_and_digest_named_flush_and_close_drain_failures() {
             ),
             8,
         );
-        let mut output = AsyncLimitOutput::new(inner, 3);
-        assert_named_drain_failure(Pin::new(&mut output), close, |output| {
-            assert_eq!(0, output.remaining());
+        let written_observer = inner.inner().written_observer.clone();
+        let mut output = AsyncLimitOutput::new(inner, 4);
+        assert_named_drain_failure(Pin::new(&mut output), close, written_observer, |output| {
+            assert_eq!(1, output.remaining());
             assert_eq!(b"bc", output.inner().pending());
             assert_eq!(b"a", output.inner().inner().bytes.as_slice());
             assert!(!output.inner().inner().closed);
+            assert_eq!(0, output.inner().inner().close_calls);
         });
 
         let inner = AsyncBufferedOutput::with_capacity(
             ScriptedOutput::new(
                 [
-                    WriteStep::Pending,
                     WriteStep::Accept(1),
+                    WriteStep::Pending,
                     WriteStep::Error(ErrorKind::BrokenPipe),
                 ],
                 [],
@@ -473,15 +484,17 @@ fn test_limit_checksum_and_digest_named_flush_and_close_drain_failures() {
             ),
             8,
         );
+        let written_observer = inner.inner().written_observer.clone();
         let mut output = AsyncChecksumOutput::new(inner, DefaultHasher::new());
         let mut expected = DefaultHasher::new();
         expected.write(b"abc");
         let expected_checksum = expected.finish();
-        assert_named_drain_failure(Pin::new(&mut output), close, |output| {
+        assert_named_drain_failure(Pin::new(&mut output), close, written_observer, |output| {
             assert_eq!(expected_checksum, output.checksum());
             assert_eq!(b"bc", output.inner().pending());
             assert_eq!(b"a", output.inner().inner().bytes.as_slice());
             assert!(!output.inner().inner().closed);
+            assert_eq!(0, output.inner().inner().close_calls);
         });
 
         #[cfg(feature = "digest")]
@@ -489,8 +502,8 @@ fn test_limit_checksum_and_digest_named_flush_and_close_drain_failures() {
             let inner = AsyncBufferedOutput::with_capacity(
                 ScriptedOutput::new(
                     [
-                        WriteStep::Pending,
                         WriteStep::Accept(1),
+                        WriteStep::Pending,
                         WriteStep::Error(ErrorKind::BrokenPipe),
                     ],
                     [],
@@ -498,12 +511,15 @@ fn test_limit_checksum_and_digest_named_flush_and_close_drain_failures() {
                 ),
                 8,
             );
+            let written_observer = inner.inner().written_observer.clone();
             let mut output = AsyncDigestOutput::new(inner, sha2::Sha256::new());
-            assert_named_drain_failure(Pin::new(&mut output), close, |output| {
-                assert_eq!(sha2::Sha256::digest(b"abc"), output.digest());
+            let expected_digest = sha2::Sha256::digest(b"abc");
+            assert_named_drain_failure(Pin::new(&mut output), close, written_observer, |output| {
+                assert_eq!(expected_digest, output.digest());
                 assert_eq!(b"bc", output.inner().pending());
                 assert_eq!(b"a", output.inner().inner().bytes.as_slice());
                 assert!(!output.inner().inner().closed);
+                assert_eq!(0, output.inner().inner().close_calls);
             });
         }
     }
