@@ -248,7 +248,9 @@ pub trait AsyncOutput {
     /// # Returns
     ///
     /// [`Poll::Pending`] while buffered delivery is incomplete, or a ready
-    /// result after delivery finishes.
+    /// result after this output's legacy drain hook completes. This call does
+    /// not itself drive wrapped outputs' layered drain hooks; named operations
+    /// such as [`FlushFuture`] use `poll_drain_buffer_with_state` for that.
     ///
     /// # Errors
     ///
@@ -274,6 +276,12 @@ pub trait AsyncOutput {
     /// # Returns
     ///
     /// [`Poll::Pending`] or the ready flush result.
+    ///
+    /// This call performs the final flush stage. Manual callers that first
+    /// call `poll_drain_buffer` should combine only the progress from those
+    /// calls with [`crate::TransferError::flush_progress_after_drain`]. Named
+    /// operations such as [`FlushFuture`] use the layered drain hook before
+    /// this final stage.
     ///
     /// Before returning [`Poll::Pending`], the implementation must arrange for
     /// `cx`'s waker to be notified when flushing may progress. `WouldBlock` and

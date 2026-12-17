@@ -672,8 +672,10 @@ impl TransferError {
     /// uses delegated progress when the reports overlap. Otherwise, it adds
     /// only independent drain and flush stages measured in the same item
     /// unit. Manual pollers should call it after `poll_drain_buffer` and
-    /// `poll_flush` to obtain whole-operation progress consistently with
-    /// [`crate::FlushFuture`].
+    /// `poll_flush`, passing the count confirmed by that call to
+    /// `poll_drain_buffer`. It combines only stages those manual calls actually
+    /// drove; unlike [`crate::FlushFuture`], it does not drive a wrapped
+    /// output's layered drain hook.
     ///
     /// # Parameters
     ///

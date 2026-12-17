@@ -736,6 +736,49 @@ fn test_named_flush_combines_independent_terminal_stages_after_outer_handoff() {
 }
 
 #[test]
+fn test_manual_flush_combines_only_polled_stages() {
+    let terminal = LegacyHookThenTerminalFlush {
+        legacy_pending: b"a".to_vec(),
+        flush_pending: b"bcd".to_vec(),
+        written: Vec::new(),
+        stage_progress: TransferProgress::Exact(3),
+    };
+    let mut manual = AsyncBufferedOutput::with_capacity(terminal, 4);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut delivered = 0;
+    assert!(matches!(
+        Pin::new(&mut manual).poll_drain_buffer(&mut cx, &mut delivered),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(0, delivered);
+    let error = match Pin::new(&mut manual).poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("manual flush should fail after its final stage: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+    assert_eq!(TransferProgress::Exact(3), error.flush_progress_after_drain(delivered));
+    assert_eq!(b"bcd", manual.inner().written.as_slice());
+    assert_eq!(b"a", manual.inner().legacy_pending.as_slice());
+
+    let terminal = LegacyHookThenTerminalFlush {
+        legacy_pending: b"a".to_vec(),
+        flush_pending: b"bcd".to_vec(),
+        written: Vec::new(),
+        stage_progress: TransferProgress::Exact(3),
+    };
+    let mut named = AsyncBufferedOutput::with_capacity(terminal, 4);
+    let mut future = FlushFuture::new(Pin::new(&mut named));
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("named flush should fail after layered draining: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(4), error.progress());
+    assert_eq!(b"abcd", named.inner().written.as_slice());
+    assert!(named.inner().legacy_pending.is_empty());
+    assert!(named.inner().flush_pending.is_empty());
+}
+
+#[test]
 fn test_named_flush_adds_hook_progress_once_to_indeterminate_stage_progress() {
     let mut output = HookThenReportedProgressFlush {
         stage_progress: TransferProgress::AtLeast(0),

@@ -20,14 +20,18 @@ use crate::TransferResult;
 use crate::async_io::normalize_async_drain_error;
 use crate::async_io::normalize_async_transfer_error;
 
-/// Future that drains buffered items and flushes an [`AsyncOutput`].
+/// Future that drains buffered items through the layered drain hook and flushes
+/// an [`AsyncOutput`].
 ///
 /// Confirmed buffered delivery is retained across polls in this Future. If the
 /// Future is cancelled, its operation count is discarded with it.
 /// Manual pollers that drive [`AsyncOutput::poll_drain_buffer`] and
 /// [`AsyncOutput::poll_flush`] themselves can compose the error's counts with
-/// [`TransferError::flush_progress_after_drain`]. Only independent stages
-/// expressed in the same item unit may be added.
+/// [`TransferError::flush_progress_after_drain`], but those manual calls drive
+/// only the legacy drain hook and final flush stage they invoke. This future
+/// uses the layered drain hook, which can continue through wrapped outputs,
+/// before final flushing. Only independent stages expressed in the same item
+/// unit may be added.
 ///
 /// # Panics
 ///
