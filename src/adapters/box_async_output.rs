@@ -287,6 +287,24 @@ where
             .poll_flush(cx)
             .map(|result| result.map_err(normalize_async_transfer_error))
     }
+
+    /// Forwards buffered delivery and its operation-owned progress counter.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register interest when delivery is pending.
+    /// - `delivered`: Count of items already confirmed by this operation.
+    ///
+    /// # Returns
+    ///
+    /// Returns the wrapped output's drain result without resetting its count.
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        self.get_pin_mut().poll_drain_buffer(cx, delivered)
+    }
 }
 
 impl<O> AsyncClose for BoxAsyncOutput<O>
