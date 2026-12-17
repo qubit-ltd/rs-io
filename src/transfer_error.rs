@@ -1181,6 +1181,19 @@ mod tests {
     }
 
     #[test]
+    fn test_flush_diagnostic_retains_inner_failure_and_overlap() {
+        let failure = TransferError::from_io(Error::other("inner flush failed"), TransferProgress::AtLeast(1));
+        let diagnostic = TransferError::flush_with_diagnostic(failure, TransferProgress::Exact(3), true);
+
+        assert_eq!(TransferProgress::Exact(3), diagnostic.progress());
+        assert!(diagnostic.flush_overlaps_delivered());
+        assert_eq!(
+            "inner flush failed",
+            diagnostic.raw_io_error().expect("inner I/O failure").to_string()
+        );
+    }
+
+    #[test]
     fn test_accumulated_mirror_progress_saturates_at_usize_max() {
         let primary = TransferError::from_io(Error::other("primary"), TransferProgress::Exact(0));
         let branch = TransferError::from_io(Error::other("branch"), TransferProgress::Exact(1));
