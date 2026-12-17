@@ -832,10 +832,12 @@ where
     /// # Parameters
     ///
     /// - `cause`: The first failure whose side effects are not fully known.
-    fn mark_recovery_indeterminate(&mut self, cause: &TransferError) {
-        let cause = Arc::new(clone_transfer_error(cause));
-        self.recovery_cause = Some(Arc::clone(&cause));
+    fn mark_recovery_indeterminate(&mut self, cause: TransferError) -> TransferError {
+        let cause = Arc::new(cause);
+        let shared_view = TransferError::shared_view(&cause);
+        self.recovery_cause = Some(cause);
         self.recovery_indeterminate = true;
+        shared_view
     }
 
     /// Flushes buffered items to the wrapped writer.
@@ -885,8 +887,7 @@ where
                 Ok(written) => {
                     if let Err(error) = validate_write_count(written, available) {
                         let cause = TransferError::from_io(error, TransferProgress::AtLeast(drained));
-                        self.mark_recovery_indeterminate(&cause);
-                        return Err(cause);
+                        return Err(self.mark_recovery_indeterminate(cause));
                     }
                     self.recovery_indeterminate = false;
                     // SAFETY: The validated count is in `0..=available`.
@@ -911,8 +912,7 @@ where
                     self.buffer.compact();
                     let error = error.with_accumulated_progress(delivered_before_error, available);
                     if !progress_is_valid || !is_fully_determinate(&error) {
-                        self.mark_recovery_indeterminate(&error);
-                        return Err(error);
+                        return Err(self.mark_recovery_indeterminate(error));
                     }
                     self.recovery_indeterminate = false;
                     self.recovery_cause = None;
@@ -1006,8 +1006,7 @@ where
             Ok(written) => {
                 if let Err(error) = validate_write_count(written, count) {
                     let cause = TransferError::from_io(error, TransferProgress::AtLeast(0));
-                    self.mark_recovery_indeterminate(&cause);
-                    return Err(cause);
+                    return Err(self.mark_recovery_indeterminate(cause));
                 }
                 self.recovery_indeterminate = false;
                 self.recovery_cause = None;
@@ -1022,15 +1021,13 @@ where
                 if !progress_is_valid {
                     let cause =
                         TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(0));
-                    self.mark_recovery_indeterminate(&cause);
-                    return Err(cause);
+                    return Err(self.mark_recovery_indeterminate(cause));
                 }
                 if is_fully_determinate(&error) {
                     self.recovery_indeterminate = false;
                     self.recovery_cause = None;
                 } else {
-                    self.mark_recovery_indeterminate(&error);
-                    return Err(error);
+                    return Err(self.mark_recovery_indeterminate(error));
                 }
                 Err(error)
             }
@@ -1172,42 +1169,6 @@ where
             }
             Ok(count)
         }
-    }
-}
-
-/// Copies the structured error needed by a later recovery-required result.
-///
-/// # Parameters
-///
-/// - `error`: The transfer error to preserve for later recovery reports.
-///
-/// # Returns
-///
-/// A structured copy of the supplied error.
-fn clone_transfer_error(error: &TransferError) -> TransferError {
-    match error {
-        TransferError::Io { cause, progress } => {
-            TransferError::from_io(Error::new(cause.kind(), cause.to_string()), *progress)
-        }
-        TransferError::Drain { cause, progress } => TransferError::drain(clone_transfer_error(cause), *progress),
-        TransferError::Flush { cause, progress } => {
-            TransferError::flush(Error::new(cause.kind(), cause.to_string()), *progress)
-        }
-        TransferError::Mirror {
-            primary,
-            branch,
-            progress,
-            mirrored,
-        } => TransferError::Mirror {
-            primary: primary.as_deref().map(clone_transfer_error).map(Box::new),
-            branch: branch.as_deref().map(clone_transfer_error).map(Box::new),
-            progress: *progress,
-            mirrored: *mirrored,
-        },
-        TransferError::RecoveryRequired { cause, progress } => TransferError::RecoveryRequired {
-            cause: Arc::clone(cause),
-            progress: *progress,
-        },
     }
 }
 
