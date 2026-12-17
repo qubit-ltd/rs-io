@@ -383,12 +383,16 @@ where
     /// # Returns
     ///
     /// Returns the wrapped output and the recovery state holding items in
-    /// logical write order. An unwind during an underlying write, flush,
-    /// position query, or seek; a non-`Interrupted` write error; or an
-    /// impossible write count yields
-    /// [`BufferedOutputRecovery::Indeterminate`]. Reconcile external effects
-    /// before deciding whether retained items can be replayed; this remains
-    /// necessary even when the returned buffer is empty.
+    /// logical write order. `Pending` means the retained buffered window is
+    /// the exact unsent suffix after a normally returned operation with valid
+    /// `Exact` progress, including a direct `WriteZero` with `Exact(0)` or a wrapper-generated `WriteZero`
+    /// after a drain made no further progress. Valid partial `Exact` progress
+    /// removes its confirmed prefix and leaves the exact suffix pending. A
+    /// large write delegated directly to the inner output is not stored in the
+    /// returned buffer; its source slice remains the caller's responsibility.
+    /// `AtLeast` progress, an impossible write count, or an unwind during a
+    /// write, flush, position query, or seek yields `Indeterminate` and requires
+    /// reconciliation before replay, even if the returned buffer is empty.
     #[inline]
     #[must_use = "the returned inner output and pending buffer must be handled"]
     pub fn into_parts(self) -> (O, BufferedOutputRecovery<O::Item>) {
@@ -853,15 +857,18 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-`Interrupted` error directly returned by the wrapped
-    /// writer; it leaves recovery indeterminate because the write may have
-    /// produced external effects, including when the error kind is
-    /// [`ErrorKind::WriteZero`]. If the writer returns `Ok(0)` before all
-    /// buffered items are drained, the wrapper generates
+    /// Returns an error directly returned by the wrapped writer. A valid
+    /// `Exact` progress report, including `WriteZero` with `Exact(0)` or a
+    /// partial `Exact` prefix, leaves the remaining window in `Pending`; an
+    /// `AtLeast` report makes recovery indeterminate. If the writer returns
+    /// `Ok(0)` before all buffered items are drained, the wrapper generates
     /// [`ErrorKind::WriteZero`] after recording known zero progress, so the
     /// retained suffix remains `Pending`. Returns [`ErrorKind::InvalidData`]
     /// if the writer reports more items than the pending range contained; this
-    /// leaves recovery indeterminate.
+    /// leaves recovery indeterminate. A normally returned error from the
+    /// wrapped flush stage follows that stage's own progress contract and does
+    /// not by itself make recovery indeterminate. The zero-progress rule
+    /// above applies to one write transfer, not the flush stage.
     ///
     /// # Panics
     ///

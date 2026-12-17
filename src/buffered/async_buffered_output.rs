@@ -253,11 +253,13 @@ where
     ///
     /// Returns the wrapped output and a [`BufferedOutputRecovery`] value.
     ///
-    /// A pending drain returns `Pending(buffer)` with the definite unsent
-    /// suffix. An uncertain inner report returns `Indeterminate(buffer)`;
-    /// callers must reconcile external side effects before replaying that
-    /// buffer. The returned wrapper state is consumed
-    /// and is not available for another flush.
+    /// `Pending(buffer)` contains exactly the unsent suffix; an empty `Pending`
+    /// window may be retried or needs no replay. `Indeterminate(buffer)` means
+    /// delivery must be reconciled before replay, even when the buffer is
+    /// empty. Async buffering does not latch panic poisoning: if an inner I/O
+    /// call panicked and the panic was caught, reconcile external effects
+    /// regardless of the returned window. The returned wrapper state is
+    /// consumed and is not available for another flush.
     #[inline(always)]
     #[must_use = "the returned inner output and pending buffer must be handled"]
     pub fn into_parts(self) -> (O, BufferedOutputRecovery<O::Item>) {
