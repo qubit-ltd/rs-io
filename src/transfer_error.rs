@@ -622,11 +622,14 @@ impl TransferError {
     /// Composes this flush failure with progress reported by a separate drain
     /// hook for the same operation.
     ///
-    /// Only progress from independent stages using the same item unit may be
-    /// added. When this error marks its progress as overlapping the drain,
-    /// the wrapped delegate's progress is used instead. Manual pollers can use
-    /// this method after `poll_drain_buffer` and `poll_flush` to account for
-    /// both results consistently with [`crate::FlushFuture`].
+    /// This error's raw progress is measured in the coordinate of its failing
+    /// flush stage. Only independent drain and flush stages measured in the
+    /// same item unit may be added. When this error marks its progress as
+    /// overlapping the drain because flushing was delegated, the wrapped
+    /// cause's progress is used instead; the nested cause remains available as
+    /// a diagnostic. Manual pollers should call this method after
+    /// `poll_drain_buffer` and `poll_flush` to obtain whole-operation progress
+    /// consistently with [`crate::FlushFuture`].
     ///
     /// # Parameters
     ///

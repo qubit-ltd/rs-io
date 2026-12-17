@@ -407,11 +407,19 @@ fn test_manual_flush_composition_uses_delegate_progress_and_preserves_cause() {
         Poll::Ready(Ok(3))
     ));
 
+    let mut delivered = 0;
+    assert!(matches!(
+        Pin::new(&mut output).poll_drain_buffer(&mut cx, &mut delivered),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(3, delivered);
+
     let error = match Pin::new(&mut output).poll_flush(&mut cx) {
         Poll::Ready(Err(error)) => error,
         other => panic!("manual flush should fail after delivering a prefix: {other:?}"),
     };
-    assert_eq!(TransferProgress::Exact(1), error.flush_progress_after_drain(3));
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(TransferProgress::Exact(1), error.flush_progress_after_drain(delivered));
     assert_eq!(
         ErrorKind::WriteZero,
         error.raw_io_error().expect("original inner I/O cause").kind()
@@ -425,6 +433,9 @@ fn test_manual_flush_composition_adds_independent_same_unit_stages() {
     let failure = TransferError::from_io(Error::other("stage failed"), TransferProgress::Exact(2));
 
     assert_eq!(TransferProgress::Exact(5), failure.flush_progress_after_drain(3));
+
+    let uncertain = TransferError::from_io(Error::other("stage effect unknown"), TransferProgress::AtLeast(0));
+    assert_eq!(TransferProgress::AtLeast(3), uncertain.flush_progress_after_drain(3));
 }
 
 #[test]
