@@ -29,6 +29,14 @@ struct ProgressErrorOutput {
 impl AsyncOutput for ProgressErrorOutput {
     type Item = u8;
 
+    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, _input: &[u8]) -> Poll<TransferResult<usize>> {
+        self.calls += 1;
+        Poll::Ready(Err(TransferError::from_io(
+            std::io::Error::new(ErrorKind::BrokenPipe, "async partial count output"),
+            TransferProgress::AtLeast(3),
+        )))
+    }
+
     unsafe fn poll_write_unchecked(
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
@@ -64,6 +72,46 @@ fn test_async_counting_output_rejects_safe_overreported_count() {
     assert_eq!(0, wrapper.items_written());
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn test_async_counting_output_saturates_at_usize_max_after_boundary_crossing() {
+    struct ZeroSizedOutput;
+
+    impl AsyncOutput for ZeroSizedOutput {
+        type Item = ();
+
+        unsafe fn poll_write_unchecked(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[()],
+            _: usize,
+            count: usize,
+        ) -> Poll<TransferResult<usize>> {
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut output = AsyncCountingOutput::new(ZeroSizedOutput);
+    let mut cx = Context::from_waker(Waker::noop());
+    let ptr = std::ptr::NonNull::<()>::dangling().as_ptr();
+    // SAFETY: Zero-sized slices have no byte range; the dangling pointer is
+    // non-null and correctly aligned, including at this theoretical length.
+    let huge = unsafe { std::slice::from_raw_parts(ptr, usize::MAX - 1) };
+    assert!(
+        matches!(Pin::new(&mut output).poll_write(&mut cx, huge), Poll::Ready(Ok(count)) if count == usize::MAX - 1)
+    );
+    let two = unsafe { std::slice::from_raw_parts(ptr, 2) };
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, two),
+        Poll::Ready(Ok(2))
+    ));
+    assert_eq!(u64::MAX, output.items_written());
+}
+
 #[test]
 fn test_async_counting_output_preserves_short_progress_before_overreport() {
     let mut output = AsyncCountingOutput::new(SafeProgressThenOverreportOutput::default());
@@ -93,8 +141,8 @@ fn test_async_counting_output_rejects_nonzero_poll_error_progress() {
     };
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!(TransferProgress::Exact(0), error.progress());
-    assert_eq!(0, output.items_written());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert_eq!(3, output.items_written());
     assert_eq!(1, output.inner().calls);
 }
 

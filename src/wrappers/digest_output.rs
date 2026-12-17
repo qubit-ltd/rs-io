@@ -27,6 +27,8 @@ use crate::traits::validate_write_count;
 /// Seeking changes only the output position; it does not reset or otherwise
 /// modify the accumulated digest. The digest follows transfer order, including
 /// overwriting writes; it does not reconstruct the final file contents.
+/// Confirmed prefixes reported by failed writes are digested; unknown stream
+/// positions are latched until the output and digest state are reconciled.
 ///
 /// # Type Parameters
 ///
@@ -245,8 +247,9 @@ where
     /// Any confirmed prefix is added to the hasher. An uncertain prefix also
     /// locks subsequent writes until the output is reconciled.
     ///
-    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
-    /// updating the hasher.
+    /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
+    /// `AtLeast(0)` progress. The wrapper retains the cause and rejects later
+    /// writes until the stream and hasher are reconciled.
     ///
     /// # Safety
     ///
@@ -280,8 +283,14 @@ where
                 return Err(error);
             }
         };
-        validate_write_count(written, count)
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_write_count(written, count) {
+            let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            self.recovery_error = Some(Arc::clone(&cause));
+            return Err(TransferError::RecoveryRequired {
+                cause,
+                progress: TransferProgress::AtLeast(0),
+            });
+        }
         if written != 0 {
             self.hasher.update(&input[index..index + written]);
         }

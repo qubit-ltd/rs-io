@@ -30,6 +30,15 @@ struct ProgressErrorOutput {
 impl AsyncOutput for ProgressErrorOutput {
     type Item = u8;
 
+    fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<TransferResult<usize>> {
+        self.calls += 1;
+        self.requested.push(input.len());
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(ErrorKind::BrokenPipe, "async partial output"),
+            TransferProgress::AtLeast(3),
+        )))
+    }
+
     unsafe fn poll_write_unchecked(
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
@@ -85,8 +94,8 @@ fn test_async_limit_output_rejects_nonzero_poll_error_progress_and_locks_limit()
     };
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!(TransferProgress::Exact(0), error.progress());
-    assert_eq!(10, output.remaining());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert_eq!(7, output.remaining());
     assert_eq!(1, output.inner().calls);
     assert_eq!(vec![10], output.inner().requested);
 

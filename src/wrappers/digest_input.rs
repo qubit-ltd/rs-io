@@ -6,6 +6,7 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
+use std::io;
 use std::io::SeekFrom;
 use std::sync::Arc;
 
@@ -21,6 +22,31 @@ use crate::TransferProgress;
 use crate::TransferResult;
 use crate::traits::validate_read_count;
 
+/// Adds an operation's progress to an earlier digest prefix without wrapping.
+///
+/// # Parameters
+///
+/// - `error`: Transfer failure whose progress follows the current read.
+/// - `confirmed_before`: Confirmed bytes from earlier successful reads.
+/// - `requested`: Maximum bytes requested by the failing read.
+///
+/// # Returns
+///
+/// Returns the combined progress, saturating the lower bound at `usize::MAX`.
+fn accumulate_digest_progress(error: TransferError, confirmed_before: usize, requested: usize) -> TransferError {
+    let step = match error.progress() {
+        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+    };
+    if confirmed_before.checked_add(step).is_none() {
+        TransferError::from_io(
+            io::Error::new(io::ErrorKind::InvalidData, error),
+            TransferProgress::AtLeast(usize::MAX),
+        )
+    } else {
+        error.with_accumulated_progress(confirmed_before, requested)
+    }
+}
+
 /// Byte input wrapper that computes a digest of successfully returned bytes.
 ///
 /// Available with the `digest` feature.
@@ -28,6 +54,8 @@ use crate::traits::validate_read_count;
 /// Seeking changes only the source position; it does not reset or otherwise
 /// modify the accumulated digest. The digest follows transfer order, including
 /// repeated reads; it does not reconstruct the original file contents.
+/// Confirmed prefixes reported by failed reads are digested; unknown stream
+/// positions are latched until the input and digest state are reconciled.
 ///
 /// # Examples
 ///
@@ -142,11 +170,12 @@ where
                     if error.is_retryable_interrupted() {
                         continue;
                     }
-                    return Err(error.with_accumulated_progress(total_read, buffer.len()));
+                    return Err(accumulate_digest_progress(error, total_read, buffer.len()));
                 }
             };
-            validate_read_count(read, buffer.len())
-                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+            if let Err(error) = validate_read_count(read, buffer.len()) {
+                return Err(TransferError::from_io(error, TransferProgress::AtLeast(total_read)));
+            }
             if read == 0 {
                 return Ok(hasher.finalize());
             }
@@ -313,8 +342,9 @@ where
     /// Any confirmed prefix is added to the hasher. An uncertain prefix also
     /// locks subsequent reads until the input is reconciled.
     ///
-    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
-    /// updating the hasher.
+    /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
+    /// `AtLeast(0)` progress. The wrapper retains the cause and rejects later
+    /// reads until the stream and hasher are reconciled.
     ///
     /// # Safety
     ///
@@ -349,7 +379,14 @@ where
                 return Err(error);
             }
         };
-        validate_read_count(read, count).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_read_count(read, count) {
+            let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            self.recovery_error = Some(Arc::clone(&cause));
+            return Err(TransferError::RecoveryRequired {
+                cause,
+                progress: TransferProgress::AtLeast(0),
+            });
+        }
         if read != 0 {
             self.hasher.update(&output[index..index + read]);
         }
@@ -381,5 +418,21 @@ where
     #[inline(always)]
     fn seek_to(&mut self, position: SeekFrom) -> Result<u64, SeekError> {
         self.inner.seek_to(position)
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use std::io;
+
+    use super::accumulate_digest_progress;
+    use crate::TransferError;
+    use crate::TransferProgress;
+
+    #[test]
+    fn test_digest_progress_saturates_at_usize_max() {
+        let error = TransferError::from_io(io::Error::from(io::ErrorKind::BrokenPipe), TransferProgress::AtLeast(2));
+        let error = accumulate_digest_progress(error, usize::MAX - 1, 8);
+        assert_eq!(TransferProgress::AtLeast(usize::MAX), error.progress());
     }
 }

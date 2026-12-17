@@ -29,6 +29,7 @@ mod digest_support_tests;
 mod limit_input_tests;
 mod limit_output_tests;
 mod position_guard_tests;
+mod stateful_overreport_tests;
 mod support_tests;
 mod sync_seek_tee_input_tests;
 mod tee_input_tests;

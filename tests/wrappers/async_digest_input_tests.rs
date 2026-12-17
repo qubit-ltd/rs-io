@@ -173,17 +173,18 @@ fn test_async_digest_input_pending_partial_reads_errors_and_pinning() {
     assert_eq!(Sha256::digest(b"ab"), input.digest());
     assert_eq!(input.digest(), input.digest());
     assert!(input.as_mut().poll_read(&mut cx, &mut bytes).is_pending());
-    for expected in [
-        ErrorKind::Other,
-        ErrorKind::InvalidData,
-        ErrorKind::InvalidData,
-        ErrorKind::InvalidData,
-    ] {
-        let error = poll_error(input.as_mut().poll_read(&mut cx, &mut bytes));
-        assert_eq!(expected, error.kind());
-        assert_eq!(TransferProgress::Exact(0), error.progress());
-        assert_eq!(Sha256::digest(b"ab"), input.digest());
+    let error = poll_error(input.as_mut().poll_read(&mut cx, &mut bytes));
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    let overreport = poll_error(input.as_mut().poll_read(&mut cx, &mut bytes));
+    assert_eq!(ErrorKind::InvalidData, overreport.kind());
+    assert_eq!(TransferProgress::AtLeast(0), overreport.progress());
+    for _ in 0..3 {
+        let rejected = poll_error(input.as_mut().poll_read(&mut cx, &mut bytes));
+        assert_eq!(ErrorKind::InvalidData, rejected.kind());
+        assert_eq!(TransferProgress::Exact(0), rejected.progress());
     }
+    assert_eq!(Sha256::digest(b"ab"), input.digest());
     let retry = poll_error(input.as_mut().poll_read(&mut cx, &mut bytes));
     assert_eq!(ErrorKind::InvalidData, retry.kind());
     assert_eq!(TransferProgress::Exact(0), retry.progress());
@@ -313,7 +314,9 @@ fn test_async_digest_input_digest_all_rejects_overreport_after_progress() {
     let mut future = AsyncDigestInput::<_, Sha256>::digest_all(Pin::new(&mut input));
     let mut cx = Context::from_waker(Waker::noop());
     let result = Pin::new(&mut future).poll(&mut cx);
-    assert!(matches!(result, Poll::Ready(Err(error)) if error.kind() == ErrorKind::InvalidData));
+    assert!(
+        matches!(result, Poll::Ready(Err(error)) if error.kind() == ErrorKind::InvalidData && error.progress() == TransferProgress::AtLeast(1))
+    );
     assert!(input.transferred);
 }
 
@@ -375,7 +378,7 @@ fn test_async_digest_input_rejects_safe_overreported_count() {
     let result = AsyncInput::poll_read(Pin::new(&mut wrapper), &mut cx, &mut bytes);
     let error = poll_error(result);
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
     assert_eq!(before, wrapper.digest());
 }
 #[test]

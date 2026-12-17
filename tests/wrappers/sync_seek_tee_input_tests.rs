@@ -267,4 +267,7 @@ fn test_sync_seek_tee_input_rejects_safe_overreported_count() {
     let error = Input::read(&mut wrapper, &mut bytes).expect_err("overreported read count should be rejected");
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert!(wrapper.branch().items.is_empty());
+    let retry = Input::read(&mut wrapper, &mut bytes).expect_err("unknown primary position must stay latched");
+    assert!(retry.recovery_cause().is_some());
+    assert!(wrapper.branch().items.is_empty());
 }

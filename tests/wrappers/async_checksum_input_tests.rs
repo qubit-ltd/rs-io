@@ -8,6 +8,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
+use std::io;
 use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::Context;
@@ -16,6 +17,8 @@ use std::task::Waker;
 
 use qubit_io::AsyncChecksumInput;
 use qubit_io::AsyncInput;
+use qubit_io::TransferError;
+use qubit_io::TransferProgress;
 use qubit_io::TransferResult;
 
 use super::support_tests::TestStream;
@@ -39,6 +42,30 @@ impl Hasher for RecordingHasher {
 struct SliceInput {
     bytes: &'static [u8],
     position: usize,
+}
+
+struct ConfirmedPrefixErrorInput;
+
+impl AsyncInput for ConfirmedPrefixErrorInput {
+    type Item = u8;
+
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        output[..2].copy_from_slice(b"xy");
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::from(io::ErrorKind::BrokenPipe),
+            TransferProgress::AtLeast(2),
+        )))
+    }
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<TransferResult<usize>> {
+        panic!("safe override must be called")
+    }
 }
 
 impl AsyncInput for SliceInput {
@@ -108,6 +135,20 @@ fn test_async_checksum_input_preserves_chunks_and_skips_empty_reads() {
         Poll::Ready(Ok(2))
     ));
     assert_eq!(vec![b"a".to_vec(), b"bc".to_vec()], input.hasher().calls);
+}
+
+#[test]
+fn test_async_checksum_input_hashes_confirmed_prefix_from_poll_error() {
+    let mut input = AsyncChecksumInput::new(ConfirmedPrefixErrorInput, RecordingHasher::default());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut bytes = [0_u8; 3];
+
+    assert!(matches!(
+        Pin::new(&mut input).poll_read(&mut cx, &mut bytes),
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(b"xy", &bytes[..2]);
+    assert_eq!(vec![b"xy".to_vec()], input.hasher().calls);
 }
 #[test]
 fn test_async_checksum_input_unchecked_contract() {

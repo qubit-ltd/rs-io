@@ -66,7 +66,11 @@ impl<I> CountingInput<I> {
     /// Returns a wrapper with its item count initialized to zero.
     #[inline(always)]
     pub const fn new(inner: I) -> Self {
-        Self { inner, items_read: 0, recovery_error: None }
+        Self {
+            inner,
+            items_read: 0,
+            recovery_error: None,
+        }
     }
 
     /// Returns the saturating number of items successfully returned through

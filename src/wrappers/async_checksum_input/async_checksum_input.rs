@@ -7,7 +7,6 @@
 // =============================================================================
 
 use std::hash::Hasher;
-use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -23,8 +22,10 @@ use crate::traits::validate_read_count;
 
 /// Asynchronous byte input that hashes successfully returned bytes.
 ///
-/// Pending and failed reads do not change the hasher. The checksum algorithm
-/// and stability guarantees are those of the supplied [`Hasher`].
+/// Pending reads do not change the hasher. A failed poll contributes any
+/// confirmed prefix; an `AtLeast` result locks later reads until recovery.
+/// The checksum algorithm and stability guarantees are those of the supplied
+/// [`Hasher`].
 /// Each successful non-empty read prefix is passed to [`Hasher::write`] as a
 /// separate chunk. Chunk boundaries are preserved, and different chunkings
 /// are equivalent only when the supplied hasher guarantees that property.
@@ -251,8 +252,9 @@ where
     /// Returns an I/O error reported by the wrapped input without changing the
     /// hasher.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without updating
-    /// the hasher.
+    /// Confirmed prefixes from failed polls are added to the hasher. An
+    /// overreported count has unknown effects, returns `AtLeast(0)` progress,
+    /// and locks later reads until the stream and hasher are reconciled.
     ///
     /// # Safety
     ///
@@ -280,7 +282,12 @@ where
         match inner.poll_read(cx, destination) {
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
+                    let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    return Poll::Ready(Err(TransferError::RecoveryRequired {
+                        cause,
+                        progress: TransferProgress::AtLeast(0),
+                    }));
                 }
                 if read != 0 {
                     this.hasher.write(&output[index..index + read]);
@@ -288,29 +295,20 @@ where
                 Poll::Ready(Ok(read))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_transfer_error(error);
+                let error = normalize_async_transfer_error(error).with_accumulated_progress(0, requested);
                 let progress = error.progress();
-                let uncertain = !matches!(progress, TransferProgress::Exact(0))
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                if confirmed != 0 {
+                    this.hasher.write(&output[index..index + confirmed]);
+                }
+                let uncertain = matches!(progress, TransferProgress::AtLeast(_))
                     || matches!(&error, TransferError::RecoveryRequired { .. });
                 if uncertain {
-                    let error = if matches!(progress, TransferProgress::Exact(0)) {
-                        error
-                    } else {
-                        TransferError::from_io(
-                            io::Error::new(io::ErrorKind::InvalidData, error),
-                            TransferProgress::Exact(0),
-                        )
-                    };
                     let cause = Arc::new(error);
                     this.recovery_error = Some(Arc::clone(&cause));
-                    if matches!(progress, TransferProgress::Exact(0)) {
-                        Poll::Ready(Err(TransferError::recovery_required(cause)))
-                    } else {
-                        Poll::Ready(Err(TransferError::from_io(
-                            io::Error::new(io::ErrorKind::InvalidData, cause),
-                            TransferProgress::Exact(0),
-                        )))
-                    }
+                    Poll::Ready(Err(TransferError::RecoveryRequired { cause, progress }))
                 } else {
                     Poll::Ready(Err(error))
                 }

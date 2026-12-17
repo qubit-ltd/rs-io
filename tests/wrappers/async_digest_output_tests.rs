@@ -65,17 +65,18 @@ fn test_async_digest_output_pending_short_writes_errors_and_pinning() {
     assert_eq!(Sha256::digest(b"ab"), output.digest());
     assert_eq!(output.digest(), output.digest());
     assert!(output.as_mut().poll_write(&mut cx, b"c").is_pending());
-    for expected in [
-        ErrorKind::Other,
-        ErrorKind::InvalidData,
-        ErrorKind::InvalidData,
-        ErrorKind::InvalidData,
-    ] {
-        let error = poll_error(output.as_mut().poll_write(&mut cx, b"c"));
-        assert_eq!(expected, error.kind());
-        assert_eq!(TransferProgress::Exact(0), error.progress());
-        assert_eq!(Sha256::digest(b"ab"), output.digest());
+    let error = poll_error(output.as_mut().poll_write(&mut cx, b"c"));
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    let overreport = poll_error(output.as_mut().poll_write(&mut cx, b"c"));
+    assert_eq!(ErrorKind::InvalidData, overreport.kind());
+    assert_eq!(TransferProgress::AtLeast(0), overreport.progress());
+    for _ in 0..3 {
+        let rejected = poll_error(output.as_mut().poll_write(&mut cx, b"c"));
+        assert_eq!(ErrorKind::InvalidData, rejected.kind());
+        assert_eq!(TransferProgress::Exact(0), rejected.progress());
     }
+    assert_eq!(Sha256::digest(b"ab"), output.digest());
     let retry = poll_error(output.as_mut().poll_write(&mut cx, b"c"));
     assert_eq!(ErrorKind::InvalidData, retry.kind());
     assert_eq!(TransferProgress::Exact(0), retry.progress());
@@ -165,7 +166,7 @@ fn test_async_digest_output_rejects_safe_overreported_count() {
     let result = AsyncOutput::poll_write(Pin::new(&mut wrapper), &mut cx, b"ab");
     let error = poll_error(result);
     assert_eq!(ErrorKind::InvalidData, error.kind());
-    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
     assert_eq!(before, wrapper.digest());
 }
 #[test]
