@@ -67,3 +67,26 @@ fn test_async_limit_input_unchecked_contract() {
         qubit_io::AsyncLimitInput::new(inner, 1)
     });
 }
+
+#[test]
+fn test_async_limit_input_unchecked_empty_call_bypasses_recovery_latch() {
+    let inner = NonzeroProgressErrorInput { calls: 0 };
+    let mut input = AsyncLimitInput::new(inner, 10);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut bytes = [0_u8; 1];
+    assert!(matches!(
+        unsafe { Pin::new(&mut input).poll_read_unchecked(&mut cx, &mut bytes, 0, 1) },
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(1, input.inner().calls);
+
+    let result = unsafe { Pin::new(&mut input).poll_read_unchecked(&mut cx, &mut [], 0, 0) };
+    assert!(matches!(result, Poll::Ready(Ok(0))));
+    assert_eq!(1, input.inner().calls);
+
+    assert!(matches!(
+        unsafe { Pin::new(&mut input).poll_read_unchecked(&mut cx, &mut bytes, 0, 1) },
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(1, input.inner().calls);
+}

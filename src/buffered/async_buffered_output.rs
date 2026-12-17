@@ -770,11 +770,11 @@ where
         index: usize,
         count: usize,
     ) -> Poll<TransferResult<usize>> {
-        if let Some(error) = self.as_ref().get_ref().recovery_error() {
-            return Poll::Ready(Err(error));
-        }
         if count == 0 {
             return Poll::Ready(Ok(0));
+        }
+        if let Some(error) = self.as_ref().get_ref().recovery_error() {
+            return Poll::Ready(Err(error));
         }
 
         // SAFETY: This projection only inspects the unpinned buffer field.

@@ -263,12 +263,15 @@ where
         index: usize,
         count: usize,
     ) -> Poll<TransferResult<usize>> {
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
         if let Some(cause) = &this.recovery_error {
             return Poll::Ready(Err(TransferError::recovery_required(Arc::clone(cause))));
         }
-        if this.remaining == 0 || count == 0 {
+        if this.remaining == 0 {
             return Poll::Ready(Ok(0));
         }
         let requested = usize::try_from(this.remaining).unwrap_or(usize::MAX).min(count);
