@@ -112,6 +112,15 @@ pub enum TransferError {
 pub type TransferResult<T> = Result<T, TransferError>;
 
 impl TransferError {
+    /// Reports a shared structured transfer cause through the I/O source
+    /// chain while assigning progress to the new operation.
+    #[must_use]
+    #[inline]
+    pub(crate) fn from_shared_cause(cause: Arc<Self>, progress: TransferProgress) -> Self {
+        let kind = cause.kind();
+        Self::from_io(io::Error::new(kind, TransferErrorCause(cause)), progress)
+    }
+
     /// Wraps an I/O error with the confirmed progress of the failed operation.
     ///
     /// # Parameters
@@ -366,7 +375,12 @@ impl TransferError {
     #[inline]
     pub fn raw_io_error(&self) -> Option<&io::Error> {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => Some(cause),
+            Self::Io { cause, .. } => cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
+                .and_then(|source| source.0.raw_io_error())
+                .or(Some(cause)),
+            Self::Flush { cause, .. } => Some(cause),
             Self::Drain { cause, .. } => cause.raw_io_error(),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()
@@ -435,6 +449,22 @@ impl TransferError {
             Self::RecoveryRequired { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
+    }
+}
+
+/// Exposes a shared transfer failure as a typed source of an I/O error.
+#[derive(Debug)]
+struct TransferErrorCause(Arc<TransferError>);
+
+impl Display for TransferErrorCause {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self.0.as_ref(), formatter)
+    }
+}
+
+impl Error for TransferErrorCause {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
     }
 }
 

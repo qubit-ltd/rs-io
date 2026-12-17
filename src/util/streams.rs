@@ -18,6 +18,7 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Result as IoResult;
 use std::io::Write;
+use std::sync::Arc;
 
 use crate::Input;
 use crate::Output;
@@ -259,7 +260,7 @@ impl Streams {
             let read = match input.read(&mut buffer) {
                 Ok(read) => read,
                 Err(error) if error.is_retryable_interrupted() => continue,
-                Err(error) => return Err(add_copy_progress(error, copied, buffer.len())),
+                Err(error) => return Err(copy_source_error(error, copied)),
             };
             validate_read_count(read, buffer.len())
                 .map_err(|error| TransferError::from_io(error, copy_progress(copied, false)))?;
@@ -330,7 +331,7 @@ impl Streams {
             let read = match input.read(&mut buffer[..requested]) {
                 Ok(read) => read,
                 Err(error) if error.is_retryable_interrupted() => continue,
-                Err(error) => return Err(add_copy_progress(error, copied, requested)),
+                Err(error) => return Err(copy_source_error(error, copied)),
             };
             validate_read_count(read, requested)
                 .map_err(|error| TransferError::from_io(error, copy_progress(copied, false)))?;
@@ -405,7 +406,8 @@ impl Streams {
         loop {
             let requested = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
             // SAFETY: `requested` is a valid prefix length inside `buffer`.
-            let read = unsafe { input.read_fully_unchecked(&mut buffer, 0, requested) }?;
+            let read = unsafe { input.read_fully_unchecked(&mut buffer, 0, requested) }
+                .map_err(|error| copy_source_error(error, 0))?;
             validate_read_count(read, requested)
                 .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
             if (read as u64) > remaining {
@@ -767,4 +769,12 @@ fn add_copy_progress(error: TransferError, copied: u64, requested: usize) -> Tra
             TransferProgress::AtLeast(usize::MAX),
         ),
     }
+}
+
+/// Keeps source-read progress in the cause chain while reporting only the
+/// prefix already accepted by the destination at the top level.
+fn copy_source_error(error: TransferError, delivered: u64) -> TransferError {
+    let progress = usize::try_from(delivered)
+        .map_or(TransferProgress::AtLeast(usize::MAX), TransferProgress::Exact);
+    TransferError::from_shared_cause(Arc::new(error), progress)
 }
