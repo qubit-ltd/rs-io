@@ -91,6 +91,63 @@ impl AsyncOutput for OrdinaryErrorOutput {
     }
 }
 
+struct ExactPartialThenSuccessOutput {
+    calls: usize,
+    written: Vec<u8>,
+}
+
+impl AsyncOutput for ExactPartialThenSuccessOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        panic!("the safe poll_write override should be used")
+    }
+
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        this.calls += 1;
+        if this.calls == 1 {
+            this.written.extend_from_slice(&input[..2]);
+            Poll::Ready(Err(TransferError::from_io(
+                io::Error::other("exact partial acceptance"),
+                TransferProgress::Exact(2),
+            )))
+        } else {
+            this.written.extend_from_slice(input);
+            Poll::Ready(Ok(input.len()))
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_async_flush_retry_on_same_buffered_output_sends_only_remaining_suffix() {
+    let inner = ExactPartialThenSuccessOutput { calls: 0, written: Vec::new() };
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
+    let mut cx = context();
+    assert!(matches!(unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"abc", 0, 3) }, Poll::Ready(Ok(3))));
+
+    match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => assert_eq!(TransferProgress::Exact(2), error.progress()),
+        _ => panic!("first flush should report the accepted prefix"),
+    }
+    assert_eq!(b"c", output.pending());
+
+    assert!(matches!(output.as_mut().poll_flush(&mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(b"abc", output.inner().written.as_slice());
+    assert_eq!(2, output.inner().calls);
+    assert!(output.pending().is_empty());
+}
+
 #[test]
 fn test_buffered_output_preserves_ordinary_permission_denied_from_flush() {
     let mut wrapper = Box::pin(AsyncBufferedOutput::with_capacity(OrdinaryErrorOutput, 4));

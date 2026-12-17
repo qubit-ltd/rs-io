@@ -609,6 +609,44 @@ impl Write for ScriptedWriter {
     }
 }
 
+struct PrefixThenErrorOutput {
+    output: Vec<u8>,
+    calls: usize,
+}
+
+impl Output for PrefixThenErrorOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            self.output.extend_from_slice(&input[index..index + 2]);
+            return Err(TransferError::from_io(Error::other("partial acceptance"), TransferProgress::Exact(2)));
+        }
+        self.output.extend_from_slice(&input[index..index + count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_flush_retry_on_same_buffered_output_sends_only_remaining_suffix() {
+    let mut output = BufferedOutput::with_capacity(PrefixThenErrorOutput { output: Vec::new(), calls: 0 }, 8);
+    output.write_fully(b"abc").expect("initial write should buffer all bytes");
+
+    let error = output.flush().expect_err("first flush should report its accepted prefix");
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    assert_eq!(7, output.spare_capacity());
+
+    output.flush().expect("retry should send only the retained suffix");
+    assert_eq!(b"abc", output.inner().output.as_slice());
+    assert_eq!(2, output.inner().calls);
+    assert_eq!(8, output.spare_capacity());
+}
+
 fn flush_then_into_parts<O>(mut output: BufferedOutput<O>) -> O
 where
     O: Output,

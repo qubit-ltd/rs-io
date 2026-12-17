@@ -208,6 +208,7 @@ where
             TransferProgress::Exact(0),
         ));
     }
+    let initial_available = buffer.available();
     while buffer.available() < count {
         let available = buffer.available();
         if available == 0 {
@@ -218,8 +219,23 @@ where
                 buffer.compact();
             }
         }
-        if !read_more_impl(inner, buffer)? {
-            return Ok(false);
+        match read_more_impl(inner, buffer) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                let progress = error.progress();
+                let (confirmed, requested) = match progress {
+                    TransferProgress::Exact(value) | TransferProgress::AtLeast(value) => {
+                        let requested = buffer.spare_capacity().saturating_add(value);
+                        (value, requested)
+                    }
+                };
+                let added_before_failure = buffer
+                    .available()
+                    .saturating_sub(initial_available)
+                    .saturating_sub(confirmed);
+                return Err(error.with_accumulated_progress(added_before_failure, requested));
+            }
         }
     }
     Ok(true)
@@ -255,17 +271,19 @@ pub(in crate::buffered) fn ensure_available_impl<T>(
 where
     T: Clone + Default,
 {
+    let initial_available = buffer.available();
     if fill_until_impl(inner, buffer, count)? {
         return Ok(());
     }
     let available = buffer.available();
+    let added = available.saturating_sub(initial_available);
     // SAFETY: `available` is the current readable item count.
     unsafe {
         buffer.consume(available);
     }
     Err(TransferError::from_io(
         Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"),
-        TransferProgress::Exact(available),
+        TransferProgress::Exact(added),
     ))
 }
 
