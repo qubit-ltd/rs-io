@@ -283,6 +283,7 @@ enum DrainStep {
 struct DrainState {
     steps: VecDeque<DrainStep>,
     written: Vec<u8>,
+    offered: Vec<Vec<u8>>,
     write_calls: usize,
     flush_calls: usize,
     close_calls: usize,
@@ -306,6 +307,7 @@ impl AsyncOutput for DrainAccountingOutput {
         let this = self.get_mut();
         let mut state = this.0.borrow_mut();
         state.write_calls += 1;
+        state.offered.push(input[index..index + count].to_vec());
         match state.steps.pop_front().unwrap_or(DrainStep::Accept(usize::MAX)) {
             DrainStep::Accept(maximum) => {
                 let written = count.min(maximum);
@@ -1736,6 +1738,74 @@ fn test_bare_close_preserves_unknown_close_effect_progress() {
     assert_eq!(io::ErrorKind::InvalidData, close_error.kind());
     assert_eq!(b"abc", state.borrow().written.as_slice());
     assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_named_nested_close_tracks_each_layer_and_skips_close_after_drain_error() {
+    let state = Rc::new(RefCell::new(DrainState {
+        steps: VecDeque::from(vec![DrainStep::Accept(1), DrainStep::Pending, DrainStep::Accept(0)]),
+        ..DrainState::default()
+    }));
+    let inner = DrainAccountingOutput(Rc::clone(&state));
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(
+        AsyncBufferedOutput::with_capacity(inner, 8),
+        8,
+    ));
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+
+    assert_eq!(b"abc", output.as_ref().get_ref().pending(), "outer before poll 1");
+    assert!(
+        output.as_ref().get_ref().inner().pending().is_empty(),
+        "inner before poll 1"
+    );
+    let error = {
+        let future = output.as_mut().get_mut().close_async();
+        let mut future = std::pin::pin!(future);
+        assert!(matches!(Future::poll(future.as_mut(), &mut context()), Poll::Pending));
+        assert_eq!(
+            vec![b"abc".to_vec(), b"bc".to_vec()],
+            state.borrow().offered,
+            "bottom inputs through poll 1"
+        );
+        match Future::poll(future.as_mut(), &mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("nested close should fail while draining inner data: {other:?}"),
+        }
+    };
+
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+    assert!(error.close_details().is_none());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(
+        vec![b"abc".to_vec(), b"bc".to_vec(), b"bc".to_vec()],
+        state.borrow().offered,
+        "bottom inputs through poll 2"
+    );
+    assert_eq!(
+        b"bc",
+        output.as_ref().get_ref().inner().pending(),
+        "inner suffix after future borrow ends"
+    );
+    assert_eq!(0, state.borrow().close_calls);
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut drain_counts = Vec::new();
+    while let Some(cause) = current {
+        if let Some(TransferError::Drain { progress, .. }) = cause.downcast_ref::<TransferError>() {
+            drain_counts.push(*progress);
+        }
+        current = cause.source();
+    }
+    assert!(
+        drain_counts.contains(&TransferProgress::Exact(3)),
+        "drain counts: {drain_counts:?}"
+    );
+    assert!(
+        drain_counts.contains(&TransferProgress::Exact(1)),
+        "drain counts: {drain_counts:?}"
+    );
 }
 
 #[test]

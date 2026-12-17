@@ -618,6 +618,12 @@ impl TransferError {
         }
     }
 
+    /// Returns progress from a flush delegate diagnostic, when present.
+    ///
+    /// # Returns
+    ///
+    /// Returns the delegate's progress when this error retains a flush
+    /// diagnostic; otherwise returns `None`.
     fn flush_delegate_progress(&self) -> Option<TransferProgress> {
         let diagnostic = match self {
             Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
@@ -629,9 +635,7 @@ impl TransferError {
                 return primary.as_deref().and_then(Self::flush_delegate_progress);
             }
         }?;
-        diagnostic
-            .overlaps_delivered
-            .then(|| diagnostic.cause.progress())
+        diagnostic.overlaps_delivered.then(|| diagnostic.cause.progress())
     }
 
     /// Adds confirmed progress from earlier successful steps in a batch

@@ -17,6 +17,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::AsyncClose;
+use crate::AsyncDrainState;
 use crate::AsyncOutput;
 use crate::Buffer;
 use crate::TransferError;
@@ -727,6 +728,56 @@ where
         delivered: &mut usize,
     ) -> Poll<TransferResult<()>> {
         self.poll_drain_pending(cx, delivered)
+    }
+
+    /// Drains this buffer, then continues through any wrapped buffer layers.
+    ///
+    /// # Parameters
+    ///
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `state`: Operation-owned per-layer drain progress.
+    ///
+    /// # Returns
+    ///
+    /// Returns [`Poll::Pending`] while this layer or a wrapped layer has more
+    /// items to deliver, or a ready result after the drain completes.
+    fn poll_drain_buffer_with_state(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        state: &mut AsyncDrainState,
+    ) -> Poll<TransferResult<()>> {
+        if !state.own_complete {
+            match self.as_mut().poll_drain_pending(cx, &mut state.delivered) {
+                Poll::Pending => {
+                    state.deepest_delivered = state.delivered;
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(error)) => {
+                    state.deepest_delivered = state.delivered;
+                    let progress = error.progress();
+                    return Poll::Ready(Err(TransferError::drain(error, progress)));
+                }
+                Poll::Ready(Ok(())) => {
+                    state.own_complete = true;
+                    state.deepest_delivered = state.delivered;
+                }
+            }
+        }
+        // SAFETY: Pinning this wrapper pins its inner output for the duration
+        // of this call; the buffer and drain state are not structurally pinned.
+        let this = unsafe { self.as_mut().get_unchecked_mut() };
+        let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
+        let inner_state = state.inner();
+        let result = inner.poll_drain_buffer_with_state(cx, inner_state);
+        state.deepest_delivered = inner_state.deepest_delivered;
+        match result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(TransferError::drain(
+                error,
+                TransferProgress::Exact(state.delivered),
+            ))),
+        }
     }
 
     /// Polls one write through the retained item buffer.

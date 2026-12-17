@@ -281,10 +281,7 @@ fn test_manual_flush_composition_uses_delegate_progress_and_preserves_cause() {
         Poll::Ready(Err(error)) => error,
         other => panic!("manual flush should fail after delivering a prefix: {other:?}"),
     };
-    assert_eq!(
-        TransferProgress::Exact(1),
-        error.flush_progress_after_drain(3)
-    );
+    assert_eq!(TransferProgress::Exact(1), error.flush_progress_after_drain(3));
     assert_eq!(
         ErrorKind::WriteZero,
         error.raw_io_error().expect("original inner I/O cause").kind()
@@ -297,10 +294,7 @@ fn test_manual_flush_composition_uses_delegate_progress_and_preserves_cause() {
 fn test_manual_flush_composition_adds_independent_same_unit_stages() {
     let failure = TransferError::from_io(Error::other("stage failed"), TransferProgress::Exact(2));
 
-    assert_eq!(
-        TransferProgress::Exact(5),
-        failure.flush_progress_after_drain(3)
-    );
+    assert_eq!(TransferProgress::Exact(5), failure.flush_progress_after_drain(3));
 }
 
 #[test]

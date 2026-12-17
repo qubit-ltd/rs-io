@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 
+use crate::AsyncDrainState;
 use crate::AsyncOutput;
 use crate::TransferError;
 use crate::TransferResult;
@@ -94,7 +95,7 @@ where
     /// Output being flushed.
     output: Pin<&'a mut O>,
     /// Number of buffered items delivered by this flush operation.
-    delivered: usize,
+    drain_state: AsyncDrainState,
     /// Whether the flush operation has completed.
     completed: bool,
 }
@@ -116,7 +117,7 @@ where
     pub const fn new(output: Pin<&'a mut O>) -> Self {
         Self {
             output,
-            delivered: 0,
+            drain_state: AsyncDrainState::new(),
             completed: false,
         }
     }
@@ -152,18 +153,28 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         assert!(!this.completed, "FlushFuture polled after completion");
-        match this.output.as_mut().poll_drain_buffer(cx, &mut this.delivered) {
+        match this
+            .output
+            .as_mut()
+            .poll_drain_buffer_with_state(cx, &mut this.drain_state)
+        {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
                 this.completed = true;
-                return Poll::Ready(Err(normalize_async_drain_error(error, this.delivered)));
+                let delivered = this.drain_state.deepest_delivered;
+                let error = if delivered != this.drain_state.delivered {
+                    TransferError::drain(error, crate::TransferProgress::Exact(delivered))
+                } else {
+                    error
+                };
+                return Poll::Ready(Err(normalize_async_drain_error(error, delivered)));
             }
             Poll::Ready(Ok(())) => {}
         }
         let result = this.output.as_mut().poll_flush(cx).map(|result| {
             result.map_err(|error| {
                 let error = normalize_async_transfer_error(error);
-                let progress = error.flush_progress_after_drain(this.delivered);
+                let progress = error.flush_progress_after_drain(this.drain_state.delivered);
                 TransferError::flush(Error::new(error.kind(), error), progress)
             })
         });

@@ -124,6 +124,7 @@ pub(crate) fn normalize_async_drain_error(error: TransferError, delivered: usize
     TransferError::drain(error, progress)
 }
 
+mod async_drain_state;
 mod close_future;
 #[cfg(feature = "digest")]
 mod digest_all_future;
@@ -134,6 +135,7 @@ mod read_future;
 mod write_fully_future;
 mod write_future;
 
+pub use async_drain_state::AsyncDrainState;
 pub use close_future::CloseFuture;
 #[cfg(feature = "digest")]
 pub use digest_all_future::DigestAllFuture;
