@@ -96,6 +96,7 @@ enum DrainStep {
     Accept(usize),
     Pending,
     Error(io::Error),
+    UnknownError(io::Error),
 }
 
 #[derive(Default)]
@@ -138,6 +139,10 @@ impl AsyncOutput for DrainAccountingOutput {
                 error,
                 TransferProgress::Exact(0),
             ))),
+            DrainStep::UnknownError(error) => Poll::Ready(Err(TransferError::from_io(
+                error,
+                TransferProgress::AtLeast(0),
+            ))),
         }
     }
 
@@ -167,6 +172,47 @@ impl AsyncClose for DrainAccountingOutput {
         } else {
             Poll::Ready(Ok(()))
         }
+    }
+}
+
+struct OverreportedMirrorDrainOutput {
+    calls: Rc<Cell<usize>>,
+}
+
+impl AsyncOutput for OverreportedMirrorDrainOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the safe write override must be used")
+    }
+
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, input: &[u8]) -> Poll<TransferResult<usize>> {
+        self.calls.set(self.calls.get() + 1);
+        let primary = TransferError::from_io(
+            io::Error::new(io::ErrorKind::PermissionDenied, "mirror primary failure"),
+            TransferProgress::Exact(0),
+        );
+        let branch = TransferError::from_io(
+            io::Error::new(io::ErrorKind::BrokenPipe, "mirror branch failure"),
+            TransferProgress::Exact(0),
+        );
+        Poll::Ready(Err(TransferError::mirror(
+            Some(primary),
+            Some(branch),
+            TransferProgress::Exact(0),
+            TransferProgress::Exact(input.len() + 1),
+        )
+        .expect("both mirror causes are present")))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -329,6 +375,10 @@ fn test_close_future_drains_then_reports_same_poll_close_failure() {
             assert_eq!(io::ErrorKind::Other, error.kind());
             assert_eq!(TransferProgress::Exact(0), error.progress());
             assert!(error_chain_contains(&error, "scripted inner close error"));
+            let (delivered, close_error) = error.close_details().expect("close details");
+            assert_eq!(TransferProgress::Exact(3), delivered);
+            assert_eq!(TransferProgress::Exact(0), close_error.progress());
+            assert_eq!(io::ErrorKind::Other, close_error.kind());
         }
         _ => panic!("close should fail after draining in this poll"),
     }
@@ -336,6 +386,227 @@ fn test_close_future_drains_then_reports_same_poll_close_failure() {
     assert_eq!(b"abc", state.written.as_slice());
     assert_eq!(1, state.write_calls);
     assert_eq!(1, state.close_calls);
+}
+
+#[test]
+fn test_close_future_retains_buffered_progress_after_pending_before_close_failure() {
+    let (mut output, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Pending, DrainStep::Accept(2)],
+        false,
+        true,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+    assert!(matches!(Future::poll(future.as_mut(), &mut context()), Poll::Pending));
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("close should fail after the pending drain completes: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    let (delivered, close_error) = error.close_details().expect("close details");
+    assert_eq!(TransferProgress::Exact(3), delivered);
+    assert_eq!(io::ErrorKind::Other, close_error.kind());
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_close_drain_failure_preserves_prefix_and_skips_inner_close() {
+    let (mut output, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Error(io::Error::new(io::ErrorKind::BrokenPipe, "drain failed")),
+        ],
+        false,
+        true,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("close drain should fail after one item: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    let (delivered, drain_error) = error.close_details().expect("drain-stage details");
+    assert_eq!(TransferProgress::Exact(1), delivered);
+    assert_eq!(io::ErrorKind::BrokenPipe, drain_error.kind());
+    assert_eq!("drain failed", drain_error.raw_io_error().unwrap().to_string());
+    drop(future);
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    assert_eq!(0, state.borrow().close_calls);
+}
+
+#[test]
+fn test_flush_drain_write_zero_preserves_exact_prefix_and_retries_suffix() {
+    let (mut output, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
+        false,
+        false,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().flush_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("flush should report zero progress after one item: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert!(matches!(error, TransferError::Drain { .. }));
+    drop(future);
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+
+    drive_output(|cx| output.as_mut().poll_flush(cx));
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+}
+
+#[test]
+fn test_flush_drain_exact_zero_error_preserves_original_kind_and_prefix() {
+    let (mut output, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Error(io::Error::new(io::ErrorKind::BrokenPipe, "inner drain failed")),
+        ],
+        false,
+        false,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().flush_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("flush should retain the inner zero-progress error: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert!(matches!(error, TransferError::Drain { .. }));
+    drop(future);
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    drive_output(|cx| output.as_mut().poll_flush(cx));
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+}
+
+#[test]
+fn test_close_drain_write_zero_preserves_exact_prefix_and_retries_suffix() {
+    let (mut output, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
+        false,
+        false,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("close should report zero progress after one item: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert!(matches!(error, TransferError::Drain { .. }));
+    drop(future);
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    assert_eq!(0, state.borrow().close_calls);
+
+    drive_output(|cx| output.as_mut().poll_close(cx));
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_close_drain_exact_zero_error_preserves_original_kind_and_prefix() {
+    let (mut output, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Error(io::Error::new(io::ErrorKind::BrokenPipe, "inner drain failed")),
+        ],
+        false,
+        false,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("close should retain the inner zero-progress error: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert!(matches!(error, TransferError::Drain { .. }));
+    drop(future);
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    assert_eq!(0, state.borrow().close_calls);
+    drive_output(|cx| output.as_mut().poll_close(cx));
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_close_unknown_drain_error_keeps_confirmed_lower_bound() {
+    let (mut output, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::UnknownError(io::Error::new(io::ErrorKind::BrokenPipe, "unknown drain outcome")),
+        ],
+        false,
+        true,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unknown drain error should be returned: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert!(error_chain_contains(&error, "unknown drain outcome"));
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    assert_eq!(0, state.borrow().close_calls);
+}
+
+#[test]
+fn test_mirror_overreport_latches_before_consuming_buffered_suffix() {
+    let calls = Rc::new(Cell::new(0));
+    let inner = OverreportedMirrorDrainOutput { calls: Rc::clone(&calls) };
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 4));
+    let mut cx = context();
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+
+    let error = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("mirror overreport should fail the drain: {other:?}"),
+    };
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert!(error_chain_contains(&error, "mirror primary failure"));
+    assert_eq!(b"abc", output.pending());
+    assert_eq!(1, calls.get());
+
+    let recovery = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("indeterminate drain must block repeat send: {other:?}"),
+    };
+    assert!(matches!(recovery, TransferError::RecoveryRequired { .. }));
+    assert_eq!(TransferProgress::Exact(0), recovery.progress());
+    assert_eq!(1, calls.get());
+    assert_eq!(b"abc", output.pending());
 }
 
 struct ExactPartialThenSuccessOutput {

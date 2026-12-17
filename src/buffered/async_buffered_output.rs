@@ -23,6 +23,7 @@ use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
+use crate::async_io::normalize_async_poll_error;
 use crate::async_io::normalize_async_transfer_error;
 use crate::buffered::BufferedOutputRecovery;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
@@ -969,10 +970,11 @@ where
         match unsafe { Pin::new_unchecked(&mut this.inner) }.poll_close(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_transfer_error(error);
-                Poll::Ready(Err(TransferError::from_io(
-                    Error::new(error.kind(), error),
-                    TransferProgress::Exact(delivered),
+                let error = normalize_async_poll_error(error);
+                let details = TransferError::drain(error, TransferProgress::Exact(delivered));
+                Poll::Ready(Err(TransferError::from_shared_cause(
+                    Arc::new(details),
+                    TransferProgress::Exact(0),
                 )))
             }
             Poll::Pending => Poll::Pending,

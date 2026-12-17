@@ -81,6 +81,32 @@ fn test_close_future_preserves_close_stage_progress_after_pending_drain() {
     assert!(matches!(error, TransferError::Io { .. }));
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     assert_eq!(error.progress(), TransferProgress::Exact(0));
+    let (delivered, close_error) = error.close_details().expect("close details");
+    assert_eq!(TransferProgress::Exact(5), delivered);
+    assert_eq!(TransferProgress::Exact(0), close_error.progress());
+    assert_eq!(ErrorKind::PermissionDenied, close_error.kind());
+    assert_eq!("close failed", close_error.raw_io_error().unwrap().to_string());
+}
+
+#[test]
+fn test_close_future_retains_drain_progress_when_close_fails_in_same_poll() {
+    let mut output = DrainTrackingOutput::new(
+        [DrainPoll::Ready(3)],
+        None,
+        Some(std::io::Error::new(ErrorKind::PermissionDenied, "close failed")),
+    );
+    let mut future = CloseFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected close result: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    let (delivered, close_error) = error.close_details().expect("close details");
+    assert_eq!(TransferProgress::Exact(3), delivered);
+    assert_eq!(ErrorKind::PermissionDenied, close_error.kind());
+    assert_eq!("close failed", close_error.raw_io_error().unwrap().to_string());
 }
 
 #[test]
