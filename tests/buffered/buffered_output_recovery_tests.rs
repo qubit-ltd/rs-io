@@ -376,15 +376,19 @@ fn test_at_least_failed_progress_is_indeterminate_and_drop_does_not_replay() {
 
 #[test]
 fn test_mirror_indeterminate_failure_preserves_each_branch_through_recovery() {
+    let primary_creation_error = Error::from_raw_os_error(13);
+    let primary_kind = primary_creation_error.kind();
+    let primary_code = primary_creation_error.raw_os_error();
     let mut output = BufferedOutput::with_capacity(IndeterminateMirrorFailureSink, 8);
     output.write_fully(b"abc").expect("input should buffer");
 
     let first = output.flush().expect_err("mirror write should fail");
     let primary = first.primary_error().expect("primary branch");
     let branch = first.branch_error().expect("mirrored branch");
-    assert_eq!(ErrorKind::PermissionDenied, primary.kind());
+    assert_eq!(primary_kind, primary.kind());
     assert_eq!(ErrorKind::BrokenPipe, branch.kind());
-    assert_eq!(Some(13), primary.raw_io_error().unwrap().raw_os_error());
+    let primary_io = primary.raw_io_error().unwrap();
+    assert_eq!(primary_code, primary_io.raw_os_error());
     let branch_io = branch.raw_io_error().expect("branch I/O error");
     let payload = branch_io
         .get_ref()
@@ -395,12 +399,14 @@ fn test_mirror_indeterminate_failure_preserves_each_branch_through_recovery() {
     let second = output.flush().expect_err("indeterminate retry must be rejected");
     assert!(matches!(second, TransferError::RecoveryRequired { .. }));
     let recovery = second.recovery_cause().expect("original mirror cause");
-    assert_eq!(ErrorKind::PermissionDenied, recovery.primary_error().unwrap().kind());
+    assert_eq!(primary_kind, recovery.primary_error().unwrap().kind());
     assert_eq!(ErrorKind::BrokenPipe, recovery.branch_error().unwrap().kind());
+    let recovery_primary_io = recovery.primary_error().unwrap().raw_io_error().unwrap();
     assert_eq!(
-        Some(13),
-        recovery.primary_error().unwrap().raw_io_error().unwrap().raw_os_error()
+        primary_code,
+        recovery_primary_io.raw_os_error()
     );
+    assert!(std::ptr::eq(primary_io, recovery_primary_io));
     let recovery_payload = recovery
         .branch_error()
         .unwrap()
@@ -414,12 +420,16 @@ fn test_mirror_indeterminate_failure_preserves_each_branch_through_recovery() {
 
 #[test]
 fn test_at_least_failure_and_recovery_share_original_io_cause() {
+    let expected_error = Error::from_raw_os_error(5);
+    let expected_kind = expected_error.kind();
+    let expected_code = expected_error.raw_os_error();
     let mut output = BufferedOutput::with_capacity(RawOsAtLeastFailureSink, 8);
     output.write_fully(b"abcde").expect("input should buffer");
 
     let first = output.flush().expect_err("scripted write should fail");
     let first_io = first.raw_io_error().expect("first error should retain I/O cause");
-    assert_eq!(Some(5), first_io.raw_os_error());
+    assert_eq!(expected_kind, first.kind());
+    assert_eq!(expected_code, first_io.raw_os_error());
     assert_eq!(TransferProgress::AtLeast(2), first.progress());
     let first_shared_cause =
         transfer_error_in_source_chain(&first).expect("first error source should retain the shared transfer cause");
@@ -430,7 +440,8 @@ fn test_at_least_failure_and_recovery_share_original_io_cause() {
 
     let second = output.flush().expect_err("indeterminate output should reject retry");
     let second_io = second.raw_io_error().expect("recovery error should retain I/O cause");
-    assert_eq!(Some(5), second_io.raw_os_error());
+    assert_eq!(expected_kind, second.kind());
+    assert_eq!(expected_code, second_io.raw_os_error());
     assert!(matches!(second, TransferError::RecoveryRequired { .. }));
     assert!(std::ptr::eq(first_io, second_io));
     assert!(std::ptr::eq(

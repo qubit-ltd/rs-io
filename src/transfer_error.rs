@@ -899,8 +899,13 @@ mod tests {
 
     #[test]
     fn test_shared_cause_keeps_each_mirror_io_leaf() {
-        let primary = TransferError::from_io(Error::from_raw_os_error(13), TransferProgress::AtLeast(1));
-        let branch = TransferError::from_io(Error::from_raw_os_error(32), TransferProgress::AtLeast(2));
+        let primary_io = Error::from_raw_os_error(13);
+        let primary_kind = primary_io.kind();
+        let primary_code = primary_io.raw_os_error();
+        let branch_io = Error::new(std::io::ErrorKind::BrokenPipe, "branch payload");
+        let branch_kind = branch_io.kind();
+        let primary = TransferError::from_io(primary_io, TransferProgress::AtLeast(1));
+        let branch = TransferError::from_io(branch_io, TransferProgress::AtLeast(2));
         let error = TransferError::mirror(
             Some(primary),
             Some(branch),
@@ -910,46 +915,45 @@ mod tests {
         .expect("both mirror causes are present");
 
         let (view, stored) = TransferError::into_shared_cause(error);
+        let (root_primary_io, root_branch_io) = match stored.as_ref() {
+            TransferError::Mirror {
+                primary: Some(primary),
+                branch: Some(branch),
+                ..
+            } => (
+                primary.raw_io_error().expect("root primary I/O leaf"),
+                branch.raw_io_error().expect("root branch I/O leaf"),
+            ),
+            _ => panic!("stored root retains both mirror leaves"),
+        };
         let first_branch = view.branch_error().unwrap().raw_io_error().unwrap();
-        assert_eq!(
-            std::io::ErrorKind::PermissionDenied,
-            view.primary_error().unwrap().kind()
-        );
-        assert_eq!(std::io::ErrorKind::BrokenPipe, view.branch_error().unwrap().kind());
-        assert_eq!(
-            Some(13),
-            view.primary_error().unwrap().raw_io_error().unwrap().raw_os_error()
-        );
-        assert_eq!(Some(32), first_branch.raw_os_error());
+        let first_primary = view.primary_error().unwrap().raw_io_error().unwrap();
+        assert_eq!(primary_kind, view.primary_error().unwrap().kind());
+        assert_eq!(branch_kind, view.branch_error().unwrap().kind());
+        assert_eq!(primary_code, first_primary.raw_os_error());
+        assert_eq!(None, first_branch.raw_os_error());
+        assert!(std::ptr::eq(root_primary_io, first_primary));
+        assert!(std::ptr::eq(root_branch_io, first_branch));
 
-        let recovery = TransferError::recovery_required(stored);
-        assert_eq!(
-            Some(13),
-            recovery
-                .recovery_cause()
-                .unwrap()
-                .primary_error()
-                .unwrap()
-                .raw_io_error()
-                .unwrap()
-                .raw_os_error()
-        );
-        assert_eq!(
-            Some(32),
-            recovery
-                .recovery_cause()
-                .unwrap()
-                .branch_error()
-                .unwrap()
-                .raw_io_error()
-                .unwrap()
-                .raw_os_error()
-        );
+        let root_identity = Arc::as_ptr(&stored);
+        let recovery = TransferError::recovery_required(Arc::clone(&stored));
+        let recovery_root = recovery.recovery_cause().unwrap();
+        assert!(std::ptr::eq(root_identity, recovery_root as *const TransferError));
+        let recovery_primary = recovery_root.primary_error().unwrap();
+        let recovery_branch = recovery_root.branch_error().unwrap();
+        assert_eq!(primary_kind, recovery_primary.kind());
+        assert_eq!(branch_kind, recovery_branch.kind());
+        assert_eq!(primary_code, recovery_primary.raw_io_error().unwrap().raw_os_error());
+        assert_eq!(None, recovery_branch.raw_io_error().unwrap().raw_os_error());
+        assert!(std::ptr::eq(root_primary_io, recovery_primary.raw_io_error().unwrap()));
+        assert!(std::ptr::eq(root_branch_io, recovery_branch.raw_io_error().unwrap()));
     }
 
     #[test]
     fn test_shared_nested_flush_leaf_keeps_original_io_source() {
         let original_io = Error::from_raw_os_error(13);
+        let original_kind = original_io.kind();
+        let original_code = original_io.raw_os_error();
         let flush = TransferError::flush(original_io, TransferProgress::Exact(4));
         let mirror = TransferError::mirror(
             Some(flush),
@@ -988,8 +992,8 @@ mod tests {
         let shared_flush = mirror.as_ref();
         let raw = shared_flush.raw_io_error().expect("shared flush raw I/O error");
 
-        assert_eq!(std::io::ErrorKind::PermissionDenied, shared_flush.kind());
-        assert_eq!(Some(13), raw.raw_os_error());
+        assert_eq!(original_kind, shared_flush.kind());
+        assert_eq!(original_code, raw.raw_os_error());
         assert!(std::ptr::eq(original_io_ptr, raw));
         assert_eq!(
             format!("flush failed after exactly 4 items: {original_io_display}"),
