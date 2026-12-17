@@ -117,9 +117,11 @@ fn test_named_flush_preserves_progress_from_buffer_drain_failure() {
     assert_eq!(2, calls.get());
 }
 
-struct HookThenIndeterminateFlush;
+struct HookThenReportedProgressFlush {
+    stage_progress: TransferProgress,
+}
 
-impl AsyncOutput for HookThenIndeterminateFlush {
+impl AsyncOutput for HookThenReportedProgressFlush {
     type Item = u8;
 
     unsafe fn poll_write_unchecked(
@@ -134,9 +136,10 @@ impl AsyncOutput for HookThenIndeterminateFlush {
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         let nested = TransferError::from_io(Error::other("nested diagnostic progress"), TransferProgress::Exact(9));
+        let stage_progress = self.get_mut().stage_progress;
         Poll::Ready(Err(TransferError::flush(
             Error::other(nested),
-            TransferProgress::AtLeast(0),
+            stage_progress,
         )))
     }
 
@@ -152,7 +155,9 @@ impl AsyncOutput for HookThenIndeterminateFlush {
 
 #[test]
 fn test_named_flush_adds_hook_progress_once_to_indeterminate_stage_progress() {
-    let mut output = HookThenIndeterminateFlush;
+    let mut output = HookThenReportedProgressFlush {
+        stage_progress: TransferProgress::AtLeast(0),
+    };
     let mut future = FlushFuture::new(Pin::new(&mut output));
     let mut cx = Context::from_waker(Waker::noop());
 
@@ -163,6 +168,23 @@ fn test_named_flush_adds_hook_progress_once_to_indeterminate_stage_progress() {
 
     assert_eq!(ErrorKind::Other, error.kind());
     assert_eq!(TransferProgress::AtLeast(1), error.progress());
+}
+
+#[test]
+fn test_named_flush_adds_exact_stage_progress_to_hook_progress_once() {
+    let mut output = HookThenReportedProgressFlush {
+        stage_progress: TransferProgress::Exact(3),
+    };
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("flush should preserve exact stage progress: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(4), error.progress());
 }
 
 #[test]
