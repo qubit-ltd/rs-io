@@ -383,12 +383,9 @@ fn test_digest_all_retries_interrupted_after_multiple_buffers() {
 #[test]
 fn test_digest_all_does_not_rewind_after_non_interrupted_error() {
     let mut input = ProgressThenError { position: 0 };
-    assert_eq!(
-        ErrorKind::Other,
-        DigestInput::<_, Sha256>::digest_all(&mut input)
-            .expect_err("ordinary errors are returned")
-            .kind()
-    );
+    let error = DigestInput::<_, Sha256>::digest_all(&mut input).expect_err("ordinary errors are returned");
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(2), error.progress());
     assert_eq!(2, input.position);
 }
 
