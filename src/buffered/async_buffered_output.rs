@@ -880,7 +880,11 @@ where
                 } else {
                     TransferProgress::Exact(delivered)
                 };
-                let overlaps_delivered = delivered > 0 || error.flush_overlaps_delivered();
+                let overlaps_delivered = error.flush_overlaps_delivered()
+                    || matches!(
+                        progress,
+                        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count > 0
+                    );
                 Poll::Ready(Err(TransferError::flush_with_diagnostic(
                     error,
                     progress,
