@@ -129,10 +129,17 @@ where
     ///
     /// # Errors
     ///
-    /// Retries [`std::io::ErrorKind::Interrupted`]. Returns any other input
-    /// error, or [`std::io::ErrorKind::InvalidData`] if the input reports more
-    /// bytes than the buffer can hold. Bytes already consumed are not rewound;
-    /// no partial digest is returned.
+    /// Retries a zero-progress [`std::io::ErrorKind::Interrupted`] error.
+    /// Returns any other input error, or [`std::io::ErrorKind::InvalidData`]
+    /// if the input reports more bytes than the buffer can hold. The returned
+    /// error's progress includes confirmed bytes from earlier reads and from
+    /// the failed read: [`TransferProgress::Exact`] reports an exact prefix,
+    /// while [`TransferProgress::AtLeast`] reports only a confirmed lower
+    /// bound. Bytes already consumed are not rewound, and no partial digest is
+    /// returned on error. The input remains with the caller, who must
+    /// reconcile its position using the reported progress before reusing it;
+    /// this helper does not create a wrapper recovery latch or return wrapper
+    /// parts.
     ///
     /// This associated helper requires a sized input type. For a byte-input
     /// trait object, wrap its mutable reference in [`crate::InputRef`] and pass
