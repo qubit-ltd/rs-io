@@ -181,7 +181,9 @@ impl AsyncOutput for ScriptedOutput {
             WriteStep::Accept(maximum) => {
                 let written = count.min(maximum);
                 self.bytes.extend_from_slice(&input[index..index + written]);
-                self.written_observer.borrow_mut().extend_from_slice(&input[index..index + written]);
+                self.written_observer
+                    .borrow_mut()
+                    .extend_from_slice(&input[index..index + written]);
                 Poll::Ready(Ok(written))
             }
             WriteStep::Error(kind) => Poll::Ready(Err(transfer_error(Error::new(kind, "scripted write failure")))),
@@ -416,8 +418,7 @@ fn assert_named_drain_failure<O>(
     close: bool,
     written_observer: Rc<RefCell<Vec<u8>>>,
     verify_after_failure: impl FnOnce(&O),
-)
-where
+) where
     O: AsyncOutput<Item = u8> + AsyncClose + Unpin,
 {
     let mut cx = Context::from_waker(Waker::noop());
@@ -433,7 +434,10 @@ where
             assert_eq!(b"a", written_observer.borrow().as_slice());
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(Err(error)) => error,
-                other => panic!(concat!("named ", $operation, " should fail during nested drain: {:?}"), other),
+                other => panic!(
+                    concat!("named ", $operation, " should fail during nested drain: {:?}"),
+                    other
+                ),
             }
         }};
     }

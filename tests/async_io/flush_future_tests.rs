@@ -212,10 +212,7 @@ fn test_nested_flush_drain_failure_reports_deepest_uncertain_layer() {
         flush_error: None,
         unknown_write: true,
     };
-    let mut output = AsyncBufferedOutput::with_capacity(
-        AsyncBufferedOutput::with_capacity(bottom, 8),
-        8,
-    );
+    let mut output = AsyncBufferedOutput::with_capacity(AsyncBufferedOutput::with_capacity(bottom, 8), 8);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
         Pin::new(&mut output).poll_write(&mut cx, b"abc"),
@@ -242,10 +239,7 @@ fn test_nested_flush_same_numeric_progress_uses_deepest_layer_certainty() {
         flush_error: None,
         unknown_write: true,
     };
-    let mut output = AsyncBufferedOutput::with_capacity(
-        AsyncBufferedOutput::with_capacity(bottom, 8),
-        8,
-    );
+    let mut output = AsyncBufferedOutput::with_capacity(AsyncBufferedOutput::with_capacity(bottom, 8), 8);
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(
         Pin::new(output.inner_mut()).poll_write(&mut cx, b"bc"),

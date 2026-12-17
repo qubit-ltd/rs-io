@@ -771,8 +771,7 @@ where
         let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
         let inner_state = state.inner();
         let result = inner.poll_drain_buffer_with_state(cx, inner_state);
-        let (deepest_delivered, failure_uncertain) =
-            (inner_state.deepest_delivered, inner_state.failure_uncertain);
+        let (deepest_delivered, failure_uncertain) = (inner_state.deepest_delivered, inner_state.failure_uncertain);
         state.deepest_delivered = deepest_delivered;
         state.failure_uncertain = failure_uncertain;
         match result {

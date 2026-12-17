@@ -6,6 +6,8 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
+use crate::async_io::drain_layer_kind::DrainLayerKind;
+
 /// Operation-owned progress for one layer of an asynchronous drain.
 #[derive(Debug, Default)]
 pub struct AsyncDrainState {
@@ -21,14 +23,6 @@ pub struct AsyncDrainState {
     pub(crate) own_complete: bool,
     /// State retained for the wrapped layer.
     pub(crate) inner: Option<Box<Self>>,
-}
-
-#[derive(Debug, Default, Eq, PartialEq)]
-enum DrainLayerKind {
-    #[default]
-    Transparent,
-    Buffer,
-    TerminalDefault,
 }
 
 impl AsyncDrainState {
@@ -84,7 +78,6 @@ impl AsyncDrainState {
 
     /// Returns uncertainty recorded by the deepest failed drain layer.
     pub(crate) fn deepest_failure_uncertain(&self) -> bool {
-        self.failure_uncertain
-            || self.inner.as_deref().is_some_and(Self::deepest_failure_uncertain)
+        self.failure_uncertain || self.inner.as_deref().is_some_and(Self::deepest_failure_uncertain)
     }
 }

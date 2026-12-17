@@ -320,9 +320,16 @@ impl TransferError {
     ///
     /// # Parameters
     ///
-    /// - `deliveries`: Confirmed counts for buffering layers from outermost
-    ///   to innermost.
+    /// - `deliveries`: Confirmed counts for buffering layers from outermost to
+    ///   innermost.
     pub(crate) fn restore_close_buffer_deliveries(&mut self, deliveries: &[usize]) {
+        /// Restores one close diagnostic and its nested cause recursively.
+        ///
+        /// # Parameters
+        ///
+        /// - `error`: Error node to update.
+        /// - `deliveries`: Confirmed counts for buffer layers.
+        /// - `index`: Next count to restore.
         fn restore(error: &mut TransferError, deliveries: &[usize], index: &mut usize) {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {

@@ -1821,9 +1821,7 @@ fn test_named_nested_close_reports_completed_inner_drain() {
     ));
     assert!(matches!(
         unsafe {
-            Pin::new(output.as_mut().get_unchecked_mut().inner_mut()).poll_write_unchecked(
-                &mut context(), b"ab", 0, 2,
-            )
+            Pin::new(output.as_mut().get_unchecked_mut().inner_mut()).poll_write_unchecked(&mut context(), b"ab", 0, 2)
         },
         Poll::Ready(Ok(2))
     ));

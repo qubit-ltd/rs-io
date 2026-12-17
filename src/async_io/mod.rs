@@ -128,6 +128,7 @@ mod async_drain_state;
 mod close_future;
 #[cfg(feature = "digest")]
 mod digest_all_future;
+mod drain_layer_kind;
 mod flush_future;
 mod read_exact_future;
 mod read_fully_future;
