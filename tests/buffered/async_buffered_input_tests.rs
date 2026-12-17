@@ -377,6 +377,38 @@ fn test_async_buffered_input_async_buffered_overreport_fill_more() {
     assert!(wrapper.unread().is_empty());
 }
 
+struct NestedCoordinateErrorInput;
+
+impl AsyncInput for NestedCoordinateErrorInput {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the safe poll_read override must be used")
+    }
+
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        let nested = TransferError::from_io(io::Error::other("other read coordinate"), TransferProgress::AtLeast(1));
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::new(io::ErrorKind::InvalidData, nested),
+            TransferProgress::AtLeast(0),
+        )))
+    }
+}
+
+#[test]
+fn test_async_buffered_input_does_not_use_nested_coordinate_as_read_progress() {
+    let mut input = Box::pin(AsyncBufferedInput::with_capacity(NestedCoordinateErrorInput, 4));
+    let result = input.as_mut().poll_fill_more(&mut context());
+    assert_invalid_data(result);
+    assert!(input.unread().is_empty());
+}
+
 #[test]
 fn test_async_buffered_input_async_buffered_overreport_refill_and_direct() {
     for requested in [1, 4] {
@@ -485,12 +517,12 @@ impl AsyncInput for CountedErrorInput {
 }
 
 #[test]
-fn test_async_buffered_input_preserves_valid_error_prefix_before_latching() {
+fn test_async_buffered_input_discards_progress_from_failed_direct_poll() {
     let polls = Rc::new(Cell::new(0));
     let mut wrapper = std::pin::pin!(AsyncBufferedInput::with_capacity(
         CountedErrorInput {
             polls: Rc::clone(&polls),
-            progress: TransferProgress::Exact(1),
+            progress: TransferProgress::Exact(1)
         },
         4,
     ));
@@ -498,21 +530,18 @@ fn test_async_buffered_input_preserves_valid_error_prefix_before_latching() {
     match unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) } {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
-            assert_eq!(TransferProgress::AtLeast(1), error.progress());
+            assert_eq!(TransferProgress::AtLeast(0), error.progress());
             assert!(error_chain_contains(&error, "scripted input failure"));
         }
         _ => panic!("expected uncertain input failure"),
     }
-    let prefix = unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) };
-    assert!(matches!(prefix, Poll::Ready(Ok(1))));
-    assert_eq!([7], output);
     let second = unsafe { wrapper.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) };
     assert_invalid_data(second);
     assert_eq!(1, polls.get());
 }
 
 #[test]
-fn test_async_buffered_input_preserves_in_bounds_error_prefix_for_decomposition() {
+fn test_async_buffered_input_does_not_advance_for_failed_poll_prefix() {
     let polls = Rc::new(Cell::new(0));
     let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(
         CountedErrorInput {
@@ -524,12 +553,12 @@ fn test_async_buffered_input_preserves_in_bounds_error_prefix_for_decomposition(
     match wrapper.as_mut().poll_fill_more(&mut context()) {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
-            assert_eq!(TransferProgress::AtLeast(2), error.progress());
+            assert_eq!(TransferProgress::AtLeast(0), error.progress());
             assert!(error_chain_contains(&error, "scripted input failure"));
         }
         _ => panic!("expected invalidated source position"),
     }
-    assert_eq!([7, 7], wrapper.unread());
+    assert!(wrapper.unread().is_empty());
     match wrapper.as_mut().poll_fill_more(&mut context()) {
         Poll::Ready(Err(error)) => {
             assert_eq!(io::ErrorKind::InvalidData, error.kind());
@@ -537,10 +566,68 @@ fn test_async_buffered_input_preserves_in_bounds_error_prefix_for_decomposition(
         }
         _ => panic!("the latched position must reject another inner read"),
     }
-    assert_eq!([7, 7], wrapper.unread());
+    assert!(wrapper.unread().is_empty());
     let (inner, buffer) = Pin::into_inner(wrapper).into_parts();
     assert_eq!(1, inner.polls.get());
-    assert_eq!([7, 7], buffer.readable());
+    assert!(buffer.readable().is_empty());
+}
+
+struct ShortReadThenFailure {
+    polls: Rc<Cell<usize>>,
+}
+
+impl AsyncInput for ShortReadThenFailure {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the safe poll_read override must be used")
+    }
+
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        this.polls.set(this.polls.get() + 1);
+        if this.polls.get() == 1 {
+            output[0] = b'a';
+            Poll::Ready(Ok(1))
+        } else {
+            Poll::Ready(Err(TransferError::from_io(
+                io::Error::new(io::ErrorKind::BrokenPipe, "after short read"),
+                TransferProgress::Exact(0),
+            )))
+        }
+    }
+}
+
+#[test]
+fn test_async_buffered_input_keeps_short_success_before_zero_progress_failure() {
+    let polls = Rc::new(Cell::new(0));
+    let mut input = Box::pin(AsyncBufferedInput::with_capacity(
+        ShortReadThenFailure {
+            polls: Rc::clone(&polls),
+        },
+        4,
+    ));
+    match input.as_mut().poll_fill_until(&mut context(), 2) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
+            assert_eq!(TransferProgress::Exact(1), error.progress());
+        }
+        other => panic!("the second refill should fail after a short success: {other:?}"),
+    }
+    assert_eq!(b"a", input.unread());
+    assert_eq!(2, polls.get());
+    assert!(matches!(
+        input.as_mut().poll_fill_more(&mut context()),
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(b"a", input.unread());
+    assert_eq!(3, polls.get());
 }
 
 #[test]
@@ -571,7 +658,7 @@ fn test_async_buffered_input_exact_zero_error_does_not_latch_position() {
     let mut wrapper = std::pin::pin!(AsyncBufferedInput::with_capacity(
         CountedErrorInput {
             polls: Rc::clone(&polls),
-            progress: TransferProgress::Exact(0),
+            progress: TransferProgress::Exact(0)
         },
         4,
     ));

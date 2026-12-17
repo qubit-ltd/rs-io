@@ -23,69 +23,20 @@ use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::buffered::DEFAULT_BUFFER_CAPACITY;
 use crate::traits::validate_read_count;
 
-/// Recovers the original lower bound from the wrapper's validation error.
-///
-/// # Parameters
-///
-/// - `error`: Normalized transfer error returned by the wrapped input.
-///
-/// # Returns
-///
-/// The progress reported before position-unknown validation was applied.
-fn original_reported_progress(error: &TransferError) -> TransferProgress {
-    let direct = error.progress();
-    if direct == TransferProgress::AtLeast(0)
-        && error.kind() == ErrorKind::InvalidData
-        && let Some(raw) = error.raw_io_error()
-        && raw.kind() == ErrorKind::InvalidData
-        && let Some(nested) = raw.get_ref().and_then(|cause| cause.downcast_ref::<TransferError>())
-        && nested.progress() != TransferProgress::Exact(0)
-    {
-        return nested.progress();
-    }
-    direct
-}
-
-/// Validates the confirmed prefix reported by one failed buffered read poll.
+/// Normalizes a failed single buffered read poll without trusting its progress.
 ///
 /// # Parameters
 ///
 /// - `error`: Error reported by the wrapped input.
-/// - `requested`: Maximum number of bytes requested from that poll.
-///
 /// # Returns
 ///
-/// The normalized error and the validated confirmed-prefix length.
-fn normalize_buffered_input_error(error: TransferError, requested: usize) -> (TransferError, usize) {
-    let error = normalize_async_transfer_error(error);
-    if let Some(mirrored) = error.mirrored_progress() {
-        if error.progress() == TransferProgress::Exact(0) && mirrored == TransferProgress::Exact(0) {
-            return (error, 0);
-        }
-        return (
-            TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(0)),
-            0,
-        );
-    }
-    let reported = original_reported_progress(&error);
-    match reported {
-        TransferProgress::Exact(0) => (error, 0),
-        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) if count <= requested => (
-            TransferError::from_io(
-                Error::new(ErrorKind::InvalidData, error),
-                TransferProgress::AtLeast(count),
-            ),
-            count,
-        ),
-        TransferProgress::Exact(_) | TransferProgress::AtLeast(_) => (
-            TransferError::from_io(Error::new(ErrorKind::InvalidData, error), TransferProgress::AtLeast(0)),
-            0,
-        ),
-    }
+/// The normalized error; the failed poll confirms no items from that poll.
+fn normalize_buffered_input_error(error: TransferError) -> TransferError {
+    normalize_async_poll_error(error)
 }
 
 /// Buffered asynchronous item input.
@@ -549,12 +500,7 @@ where
                 Poll::Ready(Ok(true))
             }
             Poll::Ready(Err(error)) => {
-                let (error, confirmed) = normalize_buffered_input_error(error, requested);
-                // SAFETY: The error's confirmed prefix was validated against
-                // the offered spare range before changing the readable window.
-                unsafe {
-                    this.buffer.advance(confirmed);
-                }
+                let error = normalize_buffered_input_error(error);
                 Poll::Ready(Err(this.latch_position_unknown(error)))
             }
             Poll::Pending => Poll::Pending,
@@ -875,7 +821,7 @@ where
                     }))
                 }
                 Poll::Ready(Err(error)) => {
-                    let (error, _) = normalize_buffered_input_error(error, count);
+                    let error = normalize_buffered_input_error(error);
                     Poll::Ready(Err(this.latch_position_unknown(error)))
                 }
                 Poll::Pending => Poll::Pending,
@@ -909,12 +855,7 @@ where
                 Poll::Ready(Ok(read))
             }
             Poll::Ready(Err(error)) => {
-                let (error, confirmed) = normalize_buffered_input_error(error, requested);
-                // SAFETY: The error's confirmed prefix was validated against
-                // the offered spare range before changing the readable window.
-                unsafe {
-                    this.buffer.advance(confirmed);
-                }
+                let error = normalize_buffered_input_error(error);
                 Poll::Ready(Err(this.latch_position_unknown(error)))
             }
             Poll::Pending => Poll::Pending,
