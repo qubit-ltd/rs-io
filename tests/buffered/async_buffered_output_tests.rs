@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomPinned;
@@ -89,6 +90,171 @@ impl AsyncOutput for OrdinaryErrorOutput {
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
+}
+
+enum DrainStep {
+    Accept(usize),
+    Pending,
+}
+
+#[derive(Default)]
+struct DrainState {
+    steps: VecDeque<DrainStep>,
+    written: Vec<u8>,
+    write_calls: usize,
+    flush_calls: usize,
+    close_calls: usize,
+    fail_flush: bool,
+    fail_close: bool,
+}
+
+struct DrainAccountingOutput(Rc<RefCell<DrainState>>);
+
+impl AsyncOutput for DrainAccountingOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+        index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        let mut state = this.0.borrow_mut();
+        state.write_calls += 1;
+        match state.steps.pop_front().unwrap_or(DrainStep::Accept(usize::MAX)) {
+            DrainStep::Accept(maximum) => {
+                let written = count.min(maximum);
+                state.written.extend_from_slice(&input[index..index + written]);
+                Poll::Ready(Ok(written))
+            }
+            DrainStep::Pending => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        let mut state = self.get_mut().0.borrow_mut();
+        state.flush_calls += 1;
+        if state.fail_flush {
+            Poll::Ready(Err(TransferError::from_io(io::Error::other("scripted inner flush error"), TransferProgress::Exact(0))))
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+}
+
+impl AsyncClose for DrainAccountingOutput {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        let mut state = self.get_mut().0.borrow_mut();
+        state.close_calls += 1;
+        if state.fail_close {
+            Poll::Ready(Err(TransferError::from_io(io::Error::other("scripted inner close error"), TransferProgress::Exact(0))))
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+}
+
+fn drain_accounting_output(
+    steps: Vec<DrainStep>,
+    fail_flush: bool,
+    fail_close: bool,
+) -> (Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>, Rc<RefCell<DrainState>>) {
+    let state = Rc::new(RefCell::new(DrainState {
+        steps: VecDeque::from(steps),
+        fail_flush,
+        fail_close,
+        ..DrainState::default()
+    }));
+    (Box::pin(AsyncBufferedOutput::with_capacity(DrainAccountingOutput(Rc::clone(&state)), 8)), state)
+}
+
+fn buffer_abc(output: &mut Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>) {
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+}
+
+#[test]
+fn test_flush_future_accumulates_buffer_drain_across_pending() {
+    let (mut output, state) = drain_accounting_output(
+        vec![DrainStep::Accept(2), DrainStep::Pending, DrainStep::Accept(1)],
+        true,
+        false,
+    );
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().flush_async();
+    let mut future = std::pin::pin!(future);
+    let mut cx = context();
+
+    assert!(matches!(Future::poll(future.as_mut(), &mut cx), Poll::Pending));
+    assert_eq!(b"ab", state.borrow().written.as_slice());
+    match Future::poll(future.as_mut(), &mut cx) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::Other, error.kind());
+            assert_eq!(TransferProgress::Exact(3), error.progress());
+            assert!(error_chain_contains(&error, "scripted inner flush error"));
+        }
+        _ => panic!("flush should fail after draining the remaining item"),
+    }
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(3, state.borrow().write_calls);
+    assert_eq!(1, state.borrow().flush_calls);
+}
+
+#[test]
+fn test_cancelled_flush_restart_counts_only_its_own_buffer_drain() {
+    let (mut output, state) = drain_accounting_output(
+        vec![DrainStep::Accept(2), DrainStep::Pending, DrainStep::Accept(1)],
+        true,
+        false,
+    );
+    buffer_abc(&mut output);
+    {
+        let future = output.as_mut().get_mut().flush_async();
+        let mut future = std::pin::pin!(future);
+        assert!(matches!(Future::poll(future.as_mut(), &mut context()), Poll::Pending));
+    }
+    assert_eq!(b"ab", state.borrow().written.as_slice());
+
+    let future = output.as_mut().get_mut().flush_async();
+    let mut future = std::pin::pin!(future);
+    match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(TransferProgress::Exact(1), error.progress());
+            assert!(error_chain_contains(&error, "scripted inner flush error"));
+        }
+        _ => panic!("restarted flush should fail after draining its remaining item"),
+    }
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(3, state.borrow().write_calls);
+    assert_eq!(1, state.borrow().flush_calls);
+}
+
+#[test]
+fn test_close_future_drains_then_reports_same_poll_close_failure() {
+    let (mut output, state) = drain_accounting_output(vec![DrainStep::Accept(3)], false, true);
+    buffer_abc(&mut output);
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+
+    match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::Other, error.kind());
+            assert_eq!(TransferProgress::Exact(0), error.progress());
+            assert!(error_chain_contains(&error, "scripted inner close error"));
+        }
+        _ => panic!("close should fail after draining in this poll"),
+    }
+    let state = state.borrow();
+    assert_eq!(b"abc", state.written.as_slice());
+    assert_eq!(1, state.write_calls);
+    assert_eq!(1, state.close_calls);
 }
 
 struct ExactPartialThenSuccessOutput {
