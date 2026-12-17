@@ -216,6 +216,12 @@ pub trait AsyncOutput {
     /// `cx`'s waker to be notified when flushing may progress. `WouldBlock` and
     /// `Interrupted` must not cross this asynchronous boundary.
     ///
+    /// On error, the returned [`crate::TransferError`] progress describes only
+    /// effects from this `poll_flush` call. It must exclude items already
+    /// reported through [`Self::poll_drain_buffer`] for the same flush
+    /// operation; a caller may add those separately. Nested causes are
+    /// diagnostic and do not contribute additional progress.
+    ///
     /// # Errors
     ///
     /// Returns the flush error reported by the implementation.
