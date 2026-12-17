@@ -25,6 +25,8 @@ jobs:
       pages: write
       id-token: write
     uses: qubit-ltd/rs-infra-ci/.github/workflows/github-ci.yml@main
+    with:
+      path_dependency_snapshot: '[]'
 
   native-optional-feature-tests:
     name: Optional feature tests (${{ matrix.os }})
