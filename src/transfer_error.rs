@@ -925,7 +925,10 @@ mod tests {
             close_io.to_string()
         );
         let diagnostic = StdError::source(close_io).expect("close diagnostic is an error source");
-        assert_eq!("direct close failed", diagnostic.to_string());
+        assert_eq!(
+            "I/O failed after exactly 0 items: direct close failed",
+            diagnostic.to_string()
+        );
         assert!(StdError::source(diagnostic).is_some());
 
         let close_failure = TransferError::from_io(Error::other("close failed"), TransferProgress::Exact(0));
