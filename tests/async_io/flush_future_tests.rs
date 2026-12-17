@@ -214,7 +214,10 @@ fn test_named_flush_preserves_delegated_inner_flush_progress_and_cause() {
     };
     let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
     let mut future = FlushFuture::new(Pin::new(&mut output));
 
     let error = match Future::poll(Pin::new(&mut future), &mut cx) {
@@ -226,7 +229,10 @@ fn test_named_flush_preserves_delegated_inner_flush_progress_and_cause() {
     assert_eq!(TransferProgress::Exact(1), error.progress());
     assert_eq!(b"a", output.inner().written.as_slice());
     assert_eq!(b"bc", output.inner().pending.as_slice());
-    assert_eq!(ErrorKind::WriteZero, error.raw_io_error().expect("inner flush cause").kind());
+    assert_eq!(
+        ErrorKind::WriteZero,
+        error.raw_io_error().expect("inner flush cause").kind()
+    );
     assert!(error.to_string().contains("inner flush diagnostic"));
 }
 
@@ -239,7 +245,10 @@ fn test_named_flush_preserves_at_least_delegated_progress_without_double_countin
     };
     let mut output = AsyncBufferedOutput::with_capacity(bottom, 8);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
     let mut future = FlushFuture::new(Pin::new(&mut output));
 
     let error = match Future::poll(Pin::new(&mut future), &mut cx) {

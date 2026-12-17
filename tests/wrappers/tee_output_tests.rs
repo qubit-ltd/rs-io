@@ -455,7 +455,10 @@ fn test_tee_output_seek_failure_recovery_contract() {
 
 #[test]
 fn test_tee_output_rejects_branch_seek_position_mismatch() {
-    let branch = MisreportSeekOutput { inner: Cursor::new(vec![b'.'; 8]), mismatches_remaining: 2 };
+    let branch = MisreportSeekOutput {
+        inner: Cursor::new(vec![b'.'; 8]),
+        mismatches_remaining: 2,
+    };
     let mut output = TeeOutput::new(Cursor::new(vec![b'.'; 8]), branch);
     let error = output.seek_to(SeekFrom::Start(4)).unwrap_err();
     assert_eq!(ErrorKind::InvalidData, error.kind());

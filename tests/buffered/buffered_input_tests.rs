@@ -240,7 +240,12 @@ impl Input for OverreportedErrorInput {
         Ok(read)
     }
 
-    unsafe fn read_fully_unchecked(&mut self, _output: &mut [u8], _index: usize, count: usize) -> TransferResult<usize> {
+    unsafe fn read_fully_unchecked(
+        &mut self,
+        _output: &mut [u8],
+        _index: usize,
+        count: usize,
+    ) -> TransferResult<usize> {
         self.calls += 1;
         if self.calls == 1 {
             return Err(TransferError::from_io(
@@ -257,7 +262,11 @@ impl Seekable for OverreportedErrorInput {
 
     fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         let SeekFrom::Start(position) = position else {
-            return Err(SeekError::primary(Error::new(ErrorKind::InvalidInput, "absolute seek required"), None, None));
+            return Err(SeekError::primary(
+                Error::new(ErrorKind::InvalidInput, "absolute seek required"),
+                None,
+                None,
+            ));
         };
         self.position = position as usize;
         Ok(position)
@@ -275,9 +284,11 @@ fn test_direct_overreported_error_latches_position_until_absolute_seek() {
 
         assert_eq!(ErrorKind::InvalidData, error.kind());
         assert_eq!(TransferProgress::AtLeast(0), error.progress());
-        assert!(StdError::source(&error)
-            .and_then(StdError::source)
-            .is_some_and(|source| source.to_string().contains("overreported direct read")));
+        assert!(
+            StdError::source(&error)
+                .and_then(StdError::source)
+                .is_some_and(|source| source.to_string().contains("overreported direct read"))
+        );
         assert_eq!(
             ErrorKind::InvalidData,
             input
@@ -322,7 +333,9 @@ impl Input for PartialExactErrorInput {
 fn test_direct_partial_exact_error_progress_remains_valid() {
     let mut input = BufferedInput::with_capacity(PartialExactErrorInput { calls: 0 }, 2);
     let mut output = [0; 2];
-    let error = input.read_fully(&mut output).expect_err("source should return its partial error");
+    let error = input
+        .read_fully(&mut output)
+        .expect_err("source should return its partial error");
 
     assert_eq!(ErrorKind::Other, error.kind());
     assert_eq!(TransferProgress::Exact(1), error.progress());

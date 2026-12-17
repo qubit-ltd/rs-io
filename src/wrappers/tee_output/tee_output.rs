@@ -336,7 +336,8 @@ where
             }
             Err(error) => {
                 let branch_position = self.branch.seek_to(SeekFrom::Current(0)).ok();
-                let seek_error = SeekError::branch(io::Error::new(error.kind(), error), Some(position), branch_position);
+                let seek_error =
+                    SeekError::branch(io::Error::new(error.kind(), error), Some(position), branch_position);
                 return Err(self.failure.record_seek(seek_error));
             }
         };

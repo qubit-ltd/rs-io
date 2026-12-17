@@ -262,7 +262,10 @@ fn test_sync_seek_tee_input_seek_failure_recovery_contract() {
 
 #[test]
 fn test_sync_seek_tee_input_rejects_branch_seek_position_mismatch() {
-    let branch = MisreportSeekOutput { inner: Cursor::new(vec![b'.'; 8]), mismatches_remaining: 2 };
+    let branch = MisreportSeekOutput {
+        inner: Cursor::new(vec![b'.'; 8]),
+        mismatches_remaining: 2,
+    };
     let mut input = SyncSeekTeeInput::new(Cursor::new(b"abcdef".to_vec()), branch);
     let error = input.seek_to(SeekFrom::Start(4)).unwrap_err();
     assert_eq!(ErrorKind::InvalidData, error.kind());
@@ -274,7 +277,10 @@ fn test_sync_seek_tee_input_rejects_branch_seek_position_mismatch() {
     assert_eq!(3, input.branch().inner.position());
     assert_eq!(b"........", input.branch().inner.get_ref().as_slice());
     let mut bytes = [0; 1];
-    assert_eq!(TransferProgress::Exact(0), input.read(&mut bytes).unwrap_err().progress());
+    assert_eq!(
+        TransferProgress::Exact(0),
+        input.read(&mut bytes).unwrap_err().progress()
+    );
     let recovery_error = input.seek_to(SeekFrom::Start(4)).unwrap_err();
     assert_eq!(ErrorKind::InvalidData, recovery_error.kind());
     assert_eq!(Some(4), recovery_error.primary_position());
