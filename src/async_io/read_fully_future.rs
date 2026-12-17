@@ -13,7 +13,7 @@ use std::task::Poll;
 
 use crate::AsyncInput;
 use crate::TransferResult;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_read_count;
 
 /// Maximum successful inner operations performed by one outer poll.
@@ -202,7 +202,7 @@ where
                 Poll::Ready(Err(error)) => {
                     this.completed = true;
                     return Poll::Ready(Err(
-                        normalize_async_transfer_error(error).with_accumulated_progress(this.read, requested)
+                        normalize_async_poll_error(error).with_accumulated_progress(this.read, requested)
                     ));
                 }
                 Poll::Pending => return Poll::Pending,

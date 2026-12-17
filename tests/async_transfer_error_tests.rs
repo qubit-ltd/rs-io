@@ -15,6 +15,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
 use qubit_io::ReadExactFuture;
@@ -90,6 +91,39 @@ impl AsyncOutput for ScriptOutput {
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncClose for ScriptOutput {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct SafeOverrideInput;
+
+impl AsyncInput for SafeOverrideInput {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<qubit_io::TransferResult<usize>> {
+        unreachable!("the safe poll method is overridden")
+    }
+
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+    ) -> Poll<qubit_io::TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(ErrorKind::BrokenPipe, "safe override read failure"),
+            TransferProgress::Exact(1),
+        )))
     }
 }
 
@@ -223,4 +257,175 @@ fn test_async_write_rejects_error_progress_under_single_poll_contract() {
 
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert_eq!(error.progress(), TransferProgress::AtLeast(0));
+}
+
+fn error_chain_contains(error: &(dyn std::error::Error + 'static), message: &str) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if cause.to_string().contains(message) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+#[test]
+fn test_single_poll_normalization_keeps_the_original_fault_traceable() {
+    let mut input = ScriptInput(VecDeque::from([Step::ErrorProgress(
+        ErrorKind::BrokenPipe,
+        TransferProgress::Exact(1),
+    )]));
+    let mut bytes = [0; 2];
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Pin::new(&mut input).poll_read(&mut cx, &mut bytes) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.progress(), TransferProgress::AtLeast(0));
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "scripted read failure"));
+}
+
+#[test]
+fn test_named_single_poll_future_normalizes_safe_override_progress() {
+    let mut input = SafeOverrideInput;
+    let mut bytes = [0; 2];
+    let mut future = qubit_io::ReadFuture::new(Pin::new(&mut input), &mut bytes);
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.progress(), TransferProgress::AtLeast(0));
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "safe override read failure"));
+}
+
+#[test]
+fn test_aggregate_future_normalizes_safe_override_before_accumulating() {
+    let mut input = SafeOverrideInput;
+    let mut bytes = [0; 2];
+    let mut future = ReadFullyFuture::new(Pin::new(&mut input), &mut bytes);
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.progress(), TransferProgress::AtLeast(0));
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "safe override read failure"));
+}
+
+#[test]
+fn test_default_poll_accepts_valid_short_success() {
+    let mut input = ScriptInput(VecDeque::from([Step::Count(1)]));
+    let mut bytes = [0; 3];
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(Pin::new(&mut input).poll_read(&mut cx, &mut bytes), Poll::Ready(Ok(1))));
+}
+
+#[test]
+fn test_aggregate_future_keeps_successful_prefix_and_original_fault() {
+    let mut input = ScriptInput(VecDeque::from([
+        Step::Count(2),
+        Step::ErrorProgress(ErrorKind::BrokenPipe, TransferProgress::Exact(1)),
+    ]));
+    let mut bytes = [0; 4];
+    let mut future = ReadFullyFuture::new(Pin::new(&mut input), &mut bytes);
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.progress(), TransferProgress::AtLeast(2));
+    assert_eq!(future.items_read(), 2);
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "scripted read failure"));
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn test_tokio_read_only_advances_filled_cursor_by_validated_count() {
+    use qubit_io::TokioAsyncRead;
+    use tokio::io::AsyncRead as _;
+    use tokio::io::ReadBuf;
+
+    let mut reader = TokioAsyncRead::new(ScriptInput(VecDeque::from([Step::Count(3)])));
+    let mut storage = [0; 2];
+    let mut output = ReadBuf::new(&mut storage);
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Pin::new(&mut reader).poll_read(&mut cx, &mut output) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(output.filled().len(), 0);
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "reported"));
+}
+
+#[cfg(feature = "futures-io")]
+#[test]
+fn test_futures_bridge_normalizes_scripted_error_and_keeps_source() {
+    use futures_io::AsyncRead as _;
+    use qubit_io::FuturesAsyncRead;
+
+    let mut reader = FuturesAsyncRead::new(ScriptInput(VecDeque::from([Step::ErrorProgress(
+        ErrorKind::BrokenPipe,
+        TransferProgress::Exact(1),
+    )])));
+    let mut bytes = [0; 2];
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Pin::new(&mut reader).poll_read(&mut cx, &mut bytes) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "scripted read failure"));
+}
+
+#[cfg(feature = "futures-io")]
+#[test]
+fn test_futures_write_bridge_normalizes_scripted_error_and_keeps_source() {
+    use futures_io::AsyncWrite as _;
+    use qubit_io::FuturesAsyncWrite;
+
+    let mut writer = FuturesAsyncWrite::new(ScriptOutput(VecDeque::from([Step::ErrorProgress(
+        ErrorKind::BrokenPipe,
+        TransferProgress::Exact(1),
+    )])));
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Pin::new(&mut writer).poll_write(&mut cx, b"xy") {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "scripted write failure"));
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn test_tokio_write_bridge_normalizes_scripted_error_and_keeps_source() {
+    use qubit_io::TokioAsyncWrite;
+    use tokio::io::AsyncWrite as _;
+
+    let mut writer = TokioAsyncWrite::new(ScriptOutput(VecDeque::from([Step::ErrorProgress(
+        ErrorKind::BrokenPipe,
+        TransferProgress::Exact(1),
+    )])));
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Pin::new(&mut writer).poll_write(&mut cx, b"xy") {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error_chain_contains(&error, "scripted write failure"));
 }

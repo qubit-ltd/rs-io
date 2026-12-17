@@ -13,7 +13,7 @@ use std::task::Poll;
 
 use crate::AsyncClose;
 use crate::TransferResult;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 
 /// Future that closes an [`AsyncClose`] output.
 ///
@@ -152,7 +152,7 @@ where
             .output
             .as_mut()
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_transfer_error));
+            .map(|result| result.map_err(normalize_async_poll_error));
         if result.is_ready() {
             this.completed = true;
         }

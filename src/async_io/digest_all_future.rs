@@ -17,7 +17,7 @@ use digest::Output;
 use crate::AsyncByteInput;
 use crate::DEFAULT_COPY_BUFFER_SIZE;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_read_count;
 
 /// Future that reads the remaining bytes of an input and returns their digest.
@@ -183,7 +183,7 @@ where
                 }
                 Poll::Ready(Err(error)) => {
                     this.hasher = None;
-                    return Poll::Ready(Err(normalize_async_transfer_error(error)
+                    return Poll::Ready(Err(normalize_async_poll_error(error)
                         .with_accumulated_progress(this.bytes_read, this.buffer.len())));
                 }
                 Poll::Pending => return Poll::Pending,

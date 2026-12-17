@@ -13,7 +13,7 @@ use std::task::Poll;
 
 use crate::AsyncOutput;
 use crate::TransferResult;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_write_count;
 
 /// Future for one [`AsyncOutput`] write operation.
@@ -153,7 +153,7 @@ where
         let requested = this.input.len();
         let result = this.output.as_mut().poll_write(cx, this.input);
         let result = result.map(|result| {
-            result.map_err(normalize_async_transfer_error).and_then(|written| {
+            result.map_err(normalize_async_poll_error).and_then(|written| {
                 validate_write_count(written, requested)
                     .map_err(|error| crate::TransferError::from_io(error, crate::TransferProgress::AtLeast(0)))?;
                 Ok(written)
