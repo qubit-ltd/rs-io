@@ -30,7 +30,7 @@
       "commands": ["test"],
       "defaultFeatures": false,
       "features": ["digest", "tokio", "futures-io"],
-      "os": ["linux", "macos", "windows"]
+      "os": ["linux"]
     }
   ]
 }
