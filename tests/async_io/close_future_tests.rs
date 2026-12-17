@@ -13,9 +13,12 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use qubit_io::AsyncClose;
+use qubit_io::AsyncOutput;
 use qubit_io::CloseFuture;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
 
 use super::support_tests::DrainPoll;
 use super::support_tests::DrainTrackingOutput;
@@ -132,4 +135,62 @@ fn test_close_future_restart_starts_a_fresh_delivery_count() {
 
     assert!(matches!(error, TransferError::Drain { .. }));
     assert_eq!(error.progress(), TransferProgress::Exact(3));
+    assert!(error.close_details().is_none());
+}
+
+#[test]
+fn test_close_future_preserves_unknown_close_effect_progress() {
+    struct InvalidCloseOutput;
+
+    impl AsyncOutput for InvalidCloseOutput {
+        type Item = u8;
+
+        unsafe fn poll_write_unchecked(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _input: &[u8],
+            _index: usize,
+            _count: usize,
+        ) -> Poll<TransferResult<usize>> {
+            unreachable!("the close future only polls close")
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_drain_buffer(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            delivered: &mut usize,
+        ) -> Poll<TransferResult<()>> {
+            *delivered += 2;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncClose for InvalidCloseOutput {
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+            Poll::Ready(Err(TransferError::from_io(
+                std::io::Error::other("invalid close progress"),
+                TransferProgress::AtLeast(0),
+            )))
+        }
+    }
+
+    let mut output = InvalidCloseOutput;
+    let mut future = CloseFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("invalid close report should fail: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    let (delivered, close_error) = error.close_details().expect("typed close details");
+    assert_eq!(TransferProgress::Exact(2), delivered);
+    assert_eq!(TransferProgress::AtLeast(0), close_error.progress());
+    assert_eq!(ErrorKind::InvalidData, close_error.kind());
 }

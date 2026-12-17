@@ -22,9 +22,11 @@ use crate::async_io::normalize_async_poll_error;
 /// Future that drains buffered items and closes an [`AsyncClose`] output.
 ///
 /// Confirmed buffered delivery is retained across polls in this Future. If the
-/// Future is cancelled, its operation count is discarded with it. A close
-/// failure reports `Exact(0)` at the top level;
-/// [`TransferError::close_details`] retains the prior drain count and
+/// Future is cancelled, its operation count is discarded while processed
+/// output remains processed. A failure during pre-close delivery reports its
+/// drain stage and progress directly. A compliant close-stage failure reports
+/// `Exact(0)` progress; an invalid report retains `AtLeast(0)` to mark unknown
+/// effects. [`TransferError::close_details`] retains the prior drain count and
 /// underlying close failure.
 ///
 /// # Panics
@@ -165,15 +167,21 @@ where
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
                 this.completed = true;
-                return Poll::Ready(Err(normalize_async_drain_error(error, this.delivered)));
+                let error = normalize_async_drain_error(error, this.delivered);
+                return Poll::Ready(Err(error));
             }
             Poll::Ready(Ok(())) => {}
         }
         let result = this.output.as_mut().poll_close(cx).map(|result| {
             result.map_err(|error| {
                 let close_error = normalize_async_poll_error(error);
-                let details = TransferError::drain(close_error, TransferProgress::Exact(this.delivered));
-                TransferError::from_shared_cause(Arc::new(details), TransferProgress::Exact(0))
+                let close_progress = close_error.progress();
+                let details = TransferError::close_failure(TransferProgress::Exact(this.delivered), close_error);
+                if close_progress == TransferProgress::Exact(0) {
+                    details
+                } else {
+                    TransferError::from_shared_cause(Arc::new(details), close_progress)
+                }
             })
         });
         if result.is_ready() {

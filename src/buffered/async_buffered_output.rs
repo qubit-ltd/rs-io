@@ -919,6 +919,9 @@ where
     O::Item: Clone + Default,
 {
     /// Polls delivery of pending items followed by closing the inner output.
+    /// A failure during delivery is nested as a drain-stage cause while the
+    /// outer result reports zero close-stage progress. A failure from the
+    /// inner close operation is retained in the typed close details.
     ///
     /// # Parameters
     ///
@@ -943,7 +946,14 @@ where
         let mut delivered = 0;
         match self.as_mut().poll_drain_pending(cx, &mut delivered) {
             Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => {
+                let progress = error.progress();
+                let drain = TransferError::drain(error, progress);
+                return Poll::Ready(Err(TransferError::from_shared_cause(
+                    Arc::new(drain),
+                    TransferProgress::Exact(0),
+                )));
+            }
             Poll::Pending => return Poll::Pending,
         }
         // SAFETY: The pinned wrapper never moves `inner`.
@@ -953,11 +963,14 @@ where
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(error)) => {
                 let error = normalize_async_poll_error(error);
-                let details = TransferError::drain(error, TransferProgress::Exact(delivered));
-                Poll::Ready(Err(TransferError::from_shared_cause(
-                    Arc::new(details),
-                    TransferProgress::Exact(0),
-                )))
+                let close_progress = error.progress();
+                let details = TransferError::close_failure(TransferProgress::Exact(delivered), error);
+                let result = if close_progress == TransferProgress::Exact(0) {
+                    details
+                } else {
+                    TransferError::from_shared_cause(Arc::new(details), close_progress)
+                };
+                Poll::Ready(Err(result))
             }
             Poll::Pending => Poll::Pending,
         }

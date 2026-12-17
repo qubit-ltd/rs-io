@@ -18,6 +18,8 @@ use crate::TransferResult;
 ///
 /// Closing is distinct from dropping the Rust value. Implementations complete
 /// any required buffered output and underlying close operation asynchronously.
+/// A failure while delivering buffered output is a drain-stage error; a
+/// failure from the close operation itself has zero close-stage progress.
 /// This capability remains separate from AsyncOutput because not every output
 /// has a meaningful graceful-close operation.
 ///
@@ -73,8 +75,9 @@ pub trait AsyncClose: AsyncOutput {
     ///
     /// Before returning [`Poll::Pending`], the implementation must arrange for
     /// `cx`'s waker to be notified when closing may progress. A ready error
-    /// reports zero progress for this poll. `WouldBlock` and `Interrupted` must
-    /// not cross this asynchronous boundary. A successful
+    /// must report `Exact(0)` progress for this poll. Any other report violates
+    /// the contract and may indicate unknown effects. `WouldBlock` and
+    /// `Interrupted` must not cross this asynchronous boundary. A successful
     /// result means callers must no longer assume that writing remains valid.
     ///
     /// # Parameters
