@@ -328,6 +328,125 @@ fn test_flush_future_accumulates_buffer_drain_across_pending() {
 }
 
 #[test]
+fn test_nested_flush_preserves_inner_confirmed_progress() {
+    let (inner, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
+        false,
+        false,
+    );
+    let inner = *Pin::into_inner(inner);
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
+    let mut cx = context();
+    assert!(matches!(
+        unsafe {
+            Pin::new(output.as_mut().get_mut().inner_mut())
+                .poll_write_unchecked(&mut cx, b"abc", 0, 3)
+        },
+        Poll::Ready(Ok(3))
+    ));
+
+    let error = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("inner buffered flush should fail after a short write: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().inner().pending());
+}
+
+#[test]
+fn test_nested_flush_preserves_unknown_inner_effect_lower_bound() {
+    let (inner, state) = drain_accounting_output(
+        vec![DrainStep::UnknownError(io::Error::other("unknown inner write effect"))],
+        false,
+        false,
+    );
+    let inner = *Pin::into_inner(inner);
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
+    let mut cx = context();
+    assert!(matches!(
+        unsafe {
+            Pin::new(output.as_mut().get_mut().inner_mut())
+                .poll_write_unchecked(&mut cx, b"abc", 0, 3)
+        },
+        Poll::Ready(Ok(3))
+    ));
+
+    let error = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("inner buffered flush should preserve unknown effect: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert!(error_chain_contains(&error, "unknown inner write effect"));
+    assert!(state.borrow().written.is_empty());
+    assert_eq!(b"abc", output.as_ref().get_ref().inner().pending());
+}
+
+#[test]
+fn test_nested_flush_uses_local_progress_and_keeps_inner_diagnostic() {
+    let (inner, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
+        false,
+        false,
+    );
+    let inner = *Pin::into_inner(inner);
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
+    let mut cx = context();
+    assert!(matches!(
+        Pin::new(output.as_mut().get_mut().inner_mut())
+            .poll_write(&mut cx, b"z"),
+        Poll::Ready(Ok(1))
+    ));
+    assert!(matches!(
+        output.as_mut().poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
+
+    let error = match output.as_mut().poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("nested flush should fail after local delivery: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(3), error.progress());
+    assert!(error_chain_contains(&error, "exactly 1"));
+    assert_eq!(b"z", state.borrow().written.as_slice());
+    assert_eq!(b"abc", output.as_ref().get_ref().inner().pending());
+}
+
+#[test]
+fn test_nested_flush_future_does_not_count_the_same_batch_twice() {
+    let (inner, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
+        false,
+        false,
+    );
+    let inner = *Pin::into_inner(inner);
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
+    let mut cx = context();
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+
+    let future = output.as_mut().get_mut().flush_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("nested flush should fail after writing one byte: {other:?}"),
+    };
+
+    assert_eq!(io::ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert!(output.as_ref().get_ref().pending().is_empty());
+    assert_eq!(b"bc", output.as_ref().get_ref().inner().pending());
+}
+
+#[test]
 fn test_cancelled_flush_restart_counts_only_its_own_buffer_drain() {
     let (mut output, state) = drain_accounting_output(
         vec![DrainStep::Accept(2), DrainStep::Pending, DrainStep::Accept(1)],

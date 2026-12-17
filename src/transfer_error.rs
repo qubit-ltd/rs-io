@@ -15,11 +15,13 @@ use std::sync::Arc;
 use crate::TransferProgress;
 
 mod close_diagnostic;
+mod flush_diagnostic;
 mod pre_close_diagnostic;
 mod transfer_error_cause;
 mod transfer_error_path;
 
 use self::close_diagnostic::CloseDiagnostic;
+use self::flush_diagnostic::FlushDiagnostic;
 use self::pre_close_diagnostic::PreCloseDiagnostic;
 use self::transfer_error_cause::TransferErrorCause;
 use self::transfer_error_path::TransferErrorPath;
@@ -369,6 +371,98 @@ impl TransferError {
         Self::Flush { cause, progress }
     }
 
+    /// Wraps an inner flush failure with progress and overlap metadata.
+    pub(crate) fn flush_with_diagnostic(
+        cause: Self,
+        progress: TransferProgress,
+        overlaps_delivered: bool,
+    ) -> Self {
+        let kind = cause.kind();
+        Self::flush(
+            io::Error::new(
+                kind,
+                FlushDiagnostic {
+                    cause: Box::new(cause),
+                    overlaps_delivered,
+                },
+            ),
+            progress,
+        )
+    }
+
+    /// Returns whether this flush progress overlaps a prior drain-hook count.
+    pub(crate) fn flush_overlaps_delivered(&self) -> bool {
+        match self {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
+                .is_some_and(|diagnostic| diagnostic.overlaps_delivered),
+            Self::Drain { cause, .. } => cause.flush_overlaps_delivered(),
+            Self::RecoveryRequired { cause, .. } => cause.flush_overlaps_delivered(),
+            Self::Mirror { primary, branch, .. } => primary
+                .as_deref()
+                .is_some_and(Self::flush_overlaps_delivered)
+                || branch.as_deref().is_some_and(Self::flush_overlaps_delivered),
+        }
+    }
+
+    /// Marks a structured flush failure whose progress overlaps a drain hook.
+    pub(crate) fn with_flush_overlap(self) -> Self {
+        match self {
+            Self::Io { cause, progress } => {
+                let kind = cause.kind();
+                Self::from_io(
+                    io::Error::new(
+                        kind,
+                        FlushDiagnostic {
+                            cause: Box::new(Self::from_io(cause, progress)),
+                            overlaps_delivered: true,
+                        },
+                    ),
+                    progress,
+                )
+            }
+            Self::Flush { cause, progress } => {
+                let kind = cause.kind();
+                Self::flush(
+                    io::Error::new(
+                        kind,
+                        FlushDiagnostic {
+                            cause: Box::new(Self::flush(cause, progress)),
+                            overlaps_delivered: true,
+                        },
+                    ),
+                    progress,
+                )
+            }
+            Self::Drain { cause, progress } => Self::drain(cause.with_flush_overlap(), progress),
+            Self::Mirror {
+                primary,
+                branch,
+                progress,
+                mirrored,
+            } => Self::Mirror {
+                primary: primary.map(|cause| Box::new(cause.with_flush_overlap())),
+                branch: branch.map(|cause| Box::new(cause.with_flush_overlap())),
+                progress,
+                mirrored,
+            },
+            Self::RecoveryRequired { cause, progress } => {
+                let kind = cause.kind();
+                Self::from_io(
+                    io::Error::new(
+                        kind,
+                        FlushDiagnostic {
+                            cause: Box::new(Self::RecoveryRequired { cause, progress }),
+                            overlaps_delivered: true,
+                        },
+                    ),
+                    progress,
+                )
+            }
+        }
+    }
+
     /// Creates a mirrored failure and rejects a failure without either cause.
     ///
     /// Returning an error for an empty cause pair keeps callers from creating
@@ -574,11 +668,23 @@ impl TransferError {
                 .get_ref()
                 .and_then(|source| source.downcast_ref::<TransferErrorCause>())
                 .and_then(TransferErrorCause::io_error)
+                .or_else(|| {
+                    cause
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
+                        .and_then(FlushDiagnostic::raw_io_error)
+                })
                 .or(Some(cause)),
             Self::Flush { cause, .. } => cause
                 .get_ref()
                 .and_then(|source| source.downcast_ref::<TransferErrorCause>())
                 .and_then(TransferErrorCause::io_error)
+                .or_else(|| {
+                    cause
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
+                        .and_then(FlushDiagnostic::raw_io_error)
+                })
                 .or(Some(cause)),
             Self::Drain { cause, .. } => cause.raw_io_error(),
             Self::Mirror { primary, branch, .. } => primary
