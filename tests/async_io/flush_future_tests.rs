@@ -7,18 +7,70 @@
 // =============================================================================
 
 use std::any::type_name;
+use std::cell::Cell;
 use std::future::Future;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use qubit_io::AsyncBufferedOutput;
+use qubit_io::AsyncCountingOutput;
 use qubit_io::AsyncOutput;
 use qubit_io::FlushFuture;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
+use qubit_io::TransferResult;
+
+struct AcceptOneThenZero {
+    calls: Rc<Cell<usize>>,
+}
+
+impl AsyncOutput for AcceptOneThenZero {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        let calls = this.calls.get();
+        this.calls.set(calls + 1);
+        Poll::Ready(Ok(if calls == 0 { count.min(1) } else { 0 }))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn buffered_counting_output() -> (
+    AsyncCountingOutput<AsyncBufferedOutput<AcceptOneThenZero>>,
+    Rc<Cell<usize>>,
+) {
+    let calls = Rc::new(Cell::new(0));
+    let inner = AcceptOneThenZero {
+        calls: Rc::clone(&calls),
+    };
+    (
+        AsyncCountingOutput::new(AsyncBufferedOutput::with_capacity(inner, 4)),
+        calls,
+    )
+}
+
+fn buffer_abc(output: &mut AsyncCountingOutput<AsyncBufferedOutput<AcceptOneThenZero>>) {
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
+}
 
 use super::support_tests::DrainPoll;
 use super::support_tests::DrainTrackingOutput;
@@ -28,6 +80,111 @@ use super::support_tests::TestOutput;
 #[test]
 fn test_flush_future_type_is_public() {
     assert!(type_name::<FlushFuture<'static, TestOutput>>().contains("FlushFuture"));
+}
+
+#[test]
+fn test_bare_flush_preserves_progress_from_buffer_drain_failure() {
+    let (mut output, calls) = buffered_counting_output();
+    buffer_abc(&mut output);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Pin::new(&mut output).poll_flush(&mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("flush should fail after a zero write: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"bc", output.inner().pending());
+    assert_eq!(2, calls.get());
+}
+
+#[test]
+fn test_named_flush_preserves_progress_from_buffer_drain_failure() {
+    let (mut output, calls) = buffered_counting_output();
+    buffer_abc(&mut output);
+    let mut future = output.flush_async();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("flush should fail after a zero write: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"bc", output.inner().pending());
+    assert_eq!(2, calls.get());
+}
+
+struct HookThenReportedProgressFlush {
+    stage_progress: TransferProgress,
+}
+
+impl AsyncOutput for HookThenReportedProgressFlush {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the fixture only exercises flush")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        let nested = TransferError::from_io(Error::other("nested diagnostic progress"), TransferProgress::Exact(9));
+        let stage_progress = self.get_mut().stage_progress;
+        Poll::Ready(Err(TransferError::flush(
+            Error::other(nested),
+            stage_progress,
+        )))
+    }
+
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        *delivered += 1;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_named_flush_adds_hook_progress_once_to_indeterminate_stage_progress() {
+    let mut output = HookThenReportedProgressFlush {
+        stage_progress: TransferProgress::AtLeast(0),
+    };
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("flush should preserve indeterminate stage progress: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+}
+
+#[test]
+fn test_named_flush_adds_exact_stage_progress_to_hook_progress_once() {
+    let mut output = HookThenReportedProgressFlush {
+        stage_progress: TransferProgress::Exact(3),
+    };
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("flush should preserve exact stage progress: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(4), error.progress());
 }
 
 #[test]

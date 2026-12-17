@@ -17,7 +17,7 @@ use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
 use crate::async_io::normalize_async_drain_error;
-use crate::async_io::normalize_async_poll_error;
+use crate::async_io::normalize_async_transfer_error;
 
 /// Future that drains buffered items and flushes an [`AsyncOutput`].
 ///
@@ -159,8 +159,11 @@ where
         }
         let result = this.output.as_mut().poll_flush(cx).map(|result| {
             result.map_err(|error| {
-                let error = normalize_async_poll_error(error);
-                TransferError::flush(Error::new(error.kind(), error), TransferProgress::Exact(this.delivered))
+                let error = normalize_async_transfer_error(error);
+                let progress = TransferProgress::Exact(this.delivered)
+                    .checked_add(error.progress())
+                    .unwrap_or(TransferProgress::AtLeast(usize::MAX));
+                TransferError::flush(Error::new(error.kind(), error), progress)
             })
         });
         if result.is_ready() {
