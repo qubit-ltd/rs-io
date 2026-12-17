@@ -64,6 +64,12 @@ impl TransferErrorCause {
     /// The original I/O error for an I/O node, or the first I/O error nested
     /// below a structured node.
     pub(super) fn io_error(&self) -> Option<&std::io::Error> {
+        /// Searches an error subtree for its first I/O cause, preferring the
+        /// primary mirror branch.
+        ///
+        /// # Returns
+        ///
+        /// The first original I/O error, or `None` when the subtree has none.
         fn find(error: &TransferError) -> Option<&std::io::Error> {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => Some(cause),

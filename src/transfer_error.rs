@@ -796,7 +796,12 @@ mod tests {
             .and_then(|source| source.downcast_ref::<super::transfer_error_cause::TransferErrorCause>())
             .expect("shared source wrapper");
         let reported_source = StdError::source(diagnostic).expect("shared wrapper exposes original I/O source");
-        assert!(std::ptr::eq(original_io_ptr, reported_source.downcast_ref::<Error>().unwrap()));
+        assert!(std::ptr::eq(
+            original_io_ptr,
+            reported_source
+                .downcast_ref::<Error>()
+                .expect("reported source retains the original I/O error type")
+        ));
     }
 
     #[test]
