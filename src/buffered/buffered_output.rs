@@ -523,14 +523,14 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any I/O error produced while flushing pending items or writing a
-    /// large input directly to the wrapped writer. Flush failures include
-    /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
-    /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
-    /// it reports more items than the requested range contained. A large
-    /// request bypassing the buffer passes through `Ok(0)` unchanged. Returns
-    /// [`ErrorKind::Other`] if an inner I/O operation has indeterminate
-    /// recovery.
+    /// Returns errors produced while draining pending items or writing a large
+    /// input directly. Draining converts an underlying `Ok(0)` into
+    /// [`ErrorKind::WriteZero`] and an impossible count into
+    /// [`ErrorKind::InvalidData`]; these known outcomes keep the unwritten
+    /// suffix pending. Direct writes return the wrapped writer's `Ok(0)` or
+    /// error unchanged, and a non-`Interrupted` direct error makes recovery
+    /// indeterminate. Returns [`ErrorKind::Other`] when recovery is already
+    /// indeterminate on entry.
     ///
     /// # Panics
     ///
@@ -575,12 +575,13 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any I/O error produced while flushing pending items or writing a
-    /// large input directly to the wrapped writer. Returns
-    /// [`ErrorKind::InvalidData`] if the wrapped writer reports accepting more
-    /// items than requested, or [`ErrorKind::Other`] if an inner I/O operation
-    /// has indeterminate recovery. A directly returned non-`Interrupted` write
-    /// error makes recovery indeterminate.
+    /// Returns errors produced while draining pending items or writing a large
+    /// input directly. Draining converts an underlying `Ok(0)` into
+    /// [`ErrorKind::WriteZero`] and an impossible count into
+    /// [`ErrorKind::InvalidData`]; exact progress leaves the unwritten suffix
+    /// pending. Direct writes return an underlying error unchanged, and a
+    /// non-`Interrupted` direct error makes recovery indeterminate. Returns
+    /// [`ErrorKind::Other`] when recovery is already indeterminate on entry.
     ///
     /// # Panics
     ///
@@ -833,8 +834,7 @@ where
     ///
     /// - `cause`: The first failure whose side effects are not fully known.
     fn mark_recovery_indeterminate(&mut self, cause: TransferError) -> TransferError {
-        let cause = Arc::new(cause);
-        let shared_view = TransferError::shared_view(&cause);
+        let (shared_view, cause) = TransferError::into_shared_cause(cause);
         self.recovery_cause = Some(cause);
         self.recovery_indeterminate = true;
         shared_view
