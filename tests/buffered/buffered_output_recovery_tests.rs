@@ -204,7 +204,9 @@ struct AtLeastFailureOnceSink {
     state: Arc<Mutex<PanicState>>,
 }
 
-struct RawOsAtLeastFailureSink;
+struct RawOsAtLeastFailureSink {
+    cause: Option<Error>,
+}
 
 #[derive(Debug)]
 struct CustomIoPayload {
@@ -234,7 +236,9 @@ impl std::error::Error for CustomIoPayload {
     }
 }
 
-struct IndeterminateMirrorFailureSink;
+struct IndeterminateMirrorFailureSink {
+    primary_cause: Option<Error>,
+}
 
 impl Output for IndeterminateMirrorFailureSink {
     type Item = u8;
@@ -242,7 +246,9 @@ impl Output for IndeterminateMirrorFailureSink {
     unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
         Err(TransferError::mirror(
             Some(TransferError::from_io(
-                Error::from_raw_os_error(13),
+                self.primary_cause
+                    .take()
+                    .expect("primary raw OS cause is available for the first write"),
                 TransferProgress::AtLeast(1),
             )),
             Some(TransferError::from_io(
@@ -272,7 +278,9 @@ impl Output for RawOsAtLeastFailureSink {
 
     unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
         Err(TransferError::from_io(
-            Error::from_raw_os_error(5),
+            self.cause
+                .take()
+                .expect("raw OS cause is available for the first write"),
             TransferProgress::AtLeast(2),
         ))
     }
@@ -379,7 +387,12 @@ fn test_mirror_indeterminate_failure_preserves_each_branch_through_recovery() {
     let primary_creation_error = Error::from_raw_os_error(13);
     let primary_kind = primary_creation_error.kind();
     let primary_code = primary_creation_error.raw_os_error();
-    let mut output = BufferedOutput::with_capacity(IndeterminateMirrorFailureSink, 8);
+    let mut output = BufferedOutput::with_capacity(
+        IndeterminateMirrorFailureSink {
+            primary_cause: Some(primary_creation_error),
+        },
+        8,
+    );
     output.write_fully(b"abc").expect("input should buffer");
 
     let first = output.flush().expect_err("mirror write should fail");
@@ -423,7 +436,12 @@ fn test_at_least_failure_and_recovery_share_original_io_cause() {
     let expected_error = Error::from_raw_os_error(5);
     let expected_kind = expected_error.kind();
     let expected_code = expected_error.raw_os_error();
-    let mut output = BufferedOutput::with_capacity(RawOsAtLeastFailureSink, 8);
+    let mut output = BufferedOutput::with_capacity(
+        RawOsAtLeastFailureSink {
+            cause: Some(expected_error),
+        },
+        8,
+    );
     output.write_fully(b"abcde").expect("input should buffer");
 
     let first = output.flush().expect_err("scripted write should fail");
