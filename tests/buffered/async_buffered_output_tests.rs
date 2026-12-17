@@ -23,6 +23,7 @@ use std::task::Waker;
 use qubit_atomic::atomic::primitive::AtomicBool;
 use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
+use qubit_io::AsyncCountingOutput;
 use qubit_io::AsyncOutput;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
@@ -1385,6 +1386,64 @@ fn test_bare_close_reports_drain_failure_as_nested_drain_progress() {
     assert_eq!(Some(TransferProgress::Exact(1)), drain_progress);
     assert_eq!(b"a", state.borrow().written.as_slice());
     assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    assert_eq!(2, state.borrow().write_calls);
+    assert_eq!(0, state.borrow().close_calls);
+}
+
+#[test]
+fn test_double_layer_bare_close_skips_close_after_zero_progress_drain() {
+    let (inner, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
+        false,
+        false,
+    );
+    let mut output = std::pin::pin!(AsyncBufferedOutput::with_capacity(
+        AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8),
+        8,
+    ));
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+
+    let error = match output.as_mut().poll_close(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("double-layer close should report its drain failure: {other:?}"),
+    };
+
+    assert!(error.close_details().is_none());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().inner().inner().pending());
+    assert_eq!(2, state.borrow().write_calls);
+    assert_eq!(0, state.borrow().close_calls);
+}
+
+#[test]
+fn test_counted_named_close_skips_close_after_zero_progress_drain() {
+    let (inner, state) = drain_accounting_output(
+        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
+        false,
+        false,
+    );
+    let buffered = AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8);
+    let mut output = Box::pin(AsyncCountingOutput::new(buffered));
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("counted named close should report its drain failure: {other:?}"),
+    };
+    drop(future);
+
+    assert_eq!(3, output.as_ref().get_ref().items_written());
+    assert!(error.close_details().is_none());
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().inner().inner().pending());
     assert_eq!(2, state.borrow().write_calls);
     assert_eq!(0, state.borrow().close_calls);
 }
