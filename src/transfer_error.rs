@@ -15,10 +15,12 @@ use std::sync::Arc;
 use crate::TransferProgress;
 
 mod close_diagnostic;
+mod pre_close_diagnostic;
 mod transfer_error_cause;
 mod transfer_error_path;
 
 use self::close_diagnostic::CloseDiagnostic;
+use self::pre_close_diagnostic::PreCloseDiagnostic;
 use self::transfer_error_cause::TransferErrorCause;
 use self::transfer_error_path::TransferErrorPath;
 
@@ -270,6 +272,9 @@ impl TransferError {
     /// A zero-progress error carrying a private typed close diagnostic.
     #[allow(dead_code)] // The async close implementation consumes this in T4.
     pub(crate) fn close_failure(delivered: TransferProgress, cause: Self) -> Self {
+        if cause.is_pre_close_failure() {
+            return Self::pre_close_failure(cause);
+        }
         let kind = cause.kind();
         Self::from_io(
             io::Error::new(
@@ -281,6 +286,34 @@ impl TransferError {
             ),
             TransferProgress::Exact(0),
         )
+    }
+
+    /// Marks a failure that occurred before the wrapped output was closed.
+    pub(crate) fn pre_close_failure(cause: Self) -> Self {
+        let kind = cause.kind();
+        Self::from_io(
+            io::Error::new(kind, PreCloseDiagnostic(Box::new(cause))),
+            TransferProgress::Exact(0),
+        )
+    }
+
+    fn is_pre_close_failure(&self) -> bool {
+        match self {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                .get_ref()
+                .is_some_and(|source| {
+                    source.downcast_ref::<PreCloseDiagnostic>().is_some()
+                        || source
+                            .downcast_ref::<TransferErrorCause>()
+                            .is_some_and(|source| source.leaf().is_pre_close_failure())
+                }),
+            Self::Drain { cause, .. } => cause.is_pre_close_failure(),
+            Self::RecoveryRequired { cause, .. } => cause.is_pre_close_failure(),
+            Self::Mirror { primary, branch, .. } => primary
+                .as_deref()
+                .is_some_and(Self::is_pre_close_failure)
+                || branch.as_deref().is_some_and(Self::is_pre_close_failure),
+        }
     }
 
     /// Wraps an I/O error with the confirmed progress of the failed operation.
@@ -628,16 +661,25 @@ impl TransferError {
     pub fn close_details(&self) -> Option<(TransferProgress, &Self)> {
         match self {
             Self::Drain { cause, .. } => cause.close_details(),
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<CloseDiagnostic>())
-                .map(|details| (details.delivered, details.cause.as_ref()))
-                .or_else(|| {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => {
+                if cause
+                    .get_ref()
+                    .is_some_and(|source| source.downcast_ref::<PreCloseDiagnostic>().is_some())
+                {
+                    None
+                } else {
                     cause
                         .get_ref()
-                        .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                        .and_then(|source| source.cause.close_details())
-                }),
+                        .and_then(|source| source.downcast_ref::<CloseDiagnostic>())
+                        .map(|details| (details.delivered, details.cause.as_ref()))
+                        .or_else(|| {
+                            cause
+                                .get_ref()
+                                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
+                                .and_then(|source| source.leaf().close_details())
+                        })
+                }
+            }
             Self::RecoveryRequired { cause, .. } => cause.close_details(),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()
@@ -752,6 +794,30 @@ mod tests {
                 .close_details()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_shared_pre_close_failure_stays_pre_close_when_wrapped_again() {
+        let before_close = TransferError::pre_close_failure(TransferError::drain(
+            TransferError::from_io(Error::other("drain failed"), TransferProgress::Exact(0)),
+            TransferProgress::Exact(1),
+        ));
+        let (shared, _root) = TransferError::into_shared_cause(before_close);
+
+        let wrapped = TransferError::close_failure(TransferProgress::Exact(1), shared);
+
+        assert!(wrapped.close_details().is_none());
+        assert!(matches!(wrapped, TransferError::Io { .. }));
+        let mut source = StdError::source(&wrapped);
+        let mut drain_progress = None;
+        while let Some(error) = source {
+            if let Some(TransferError::Drain { progress, .. }) = error.downcast_ref::<TransferError>() {
+                drain_progress = Some(*progress);
+                break;
+            }
+            source = StdError::source(error);
+        }
+        assert_eq!(Some(TransferProgress::Exact(1)), drain_progress);
     }
 
     #[test]
@@ -889,6 +955,14 @@ mod tests {
 
         let (shared, _shared_root) = TransferError::into_shared_cause(mirror);
         assert!(matches!(shared, TransferError::Mirror { .. }));
+        assert!(shared.primary_error().unwrap().close_details().is_none());
+        let (branch_delivered, branch_close) = shared.branch_error().unwrap().close_details().unwrap();
+        assert_eq!(TransferProgress::AtLeast(2), branch_delivered);
+        assert_eq!("branch close failed", branch_close.raw_io_error().unwrap().to_string());
+        assert_eq!(
+            "branch close failed",
+            shared.close_details().unwrap().1.raw_io_error().unwrap().to_string()
+        );
         assert_eq!(
             TransferProgress::Exact(0),
             shared.primary_error().expect("shared primary cause").progress()
