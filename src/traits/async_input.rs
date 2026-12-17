@@ -121,8 +121,8 @@ pub trait AsyncInput {
     /// Returns the input error reported by the implementation. A valid error
     /// reports `Exact(0)` progress; a [`crate::TransferError::Mirror`] must
     /// report `Exact(0)` on both lanes. The safe [`Self::poll_read`] method
-    /// normalizes `WouldBlock` and `Interrupted` to `InvalidData`, retaining the
-    /// original error as its cause. Invalid progress is normalized to
+    /// normalizes `WouldBlock` and `Interrupted` to `InvalidData`, retaining
+    /// the original error as its cause. Invalid progress is normalized to
     /// `InvalidData` with `AtLeast(0)`, also retaining the original error.
     ///
     /// # Safety
@@ -152,9 +152,9 @@ pub trait AsyncInput {
     /// progress is preserved, except `WouldBlock` and `Interrupted` become
     /// `InvalidData` with `Exact(0)`; the original error is retained as cause.
     /// Invalid progress, including a `Mirror` whose lanes are not both
-    /// `Exact(0)`, becomes `InvalidData` with `AtLeast(0)`, retaining its cause.
-    /// A future spanning multiple polls may include progress from earlier
-    /// successful polls in its aggregate error.
+    /// `Exact(0)`, becomes `InvalidData` with `AtLeast(0)`, retaining its
+    /// cause. A future spanning multiple polls may include progress from
+    /// earlier successful polls in its aggregate error.
     ///
     /// # Errors
     ///

@@ -181,10 +181,7 @@ where
             result.map_err(|error| {
                 let close_error = normalize_async_poll_error(error);
                 if close_error.is_pre_close_failure() {
-                    return TransferError::drain(
-                        close_error,
-                        TransferProgress::Exact(this.drain_state.delivered),
-                    );
+                    return TransferError::drain(close_error, TransferProgress::Exact(this.drain_state.delivered));
                 }
                 let close_progress = close_error.progress();
                 let details =

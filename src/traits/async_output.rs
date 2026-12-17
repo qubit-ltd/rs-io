@@ -117,8 +117,8 @@ pub trait AsyncOutput {
     /// Returns the output error reported by the implementation. A valid error
     /// reports `Exact(0)` progress; a [`crate::TransferError::Mirror`] must
     /// report `Exact(0)` on both lanes. The safe [`Self::poll_write`] method
-    /// normalizes `WouldBlock` and `Interrupted` to `InvalidData`, retaining the
-    /// original error as its cause. Invalid progress is normalized to
+    /// normalizes `WouldBlock` and `Interrupted` to `InvalidData`, retaining
+    /// the original error as its cause. Invalid progress is normalized to
     /// `InvalidData` with `AtLeast(0)`, also retaining the original error.
     ///
     /// # Safety

@@ -954,27 +954,23 @@ impl Error for TransferError {
 mod tests {
     use std::error::Error as StdError;
     use std::io::Error;
-    use std::io::ErrorKind;
     use std::sync::Arc;
 
-    use super::flush_diagnostic::FlushDiagnostic;
     use super::TransferError;
+    use super::flush_diagnostic::FlushDiagnostic;
     use crate::TransferProgress;
 
     #[test]
     fn test_mirror_flush_progress_ignores_branch_overlap_diagnostic() {
         let primary = TransferError::from_io(Error::other("primary failure"), TransferProgress::Exact(4));
         let branch = TransferError::from_io(
-            Error::new(
-                ErrorKind::Other,
-                FlushDiagnostic {
-                    cause: Box::new(TransferError::from_io(
-                        Error::other("branch delegate failure"),
-                        TransferProgress::Exact(2),
-                    )),
-                    overlaps_delivered: true,
-                },
-            ),
+            Error::other(FlushDiagnostic {
+                cause: Box::new(TransferError::from_io(
+                    Error::other("branch delegate failure"),
+                    TransferProgress::Exact(2),
+                )),
+                overlaps_delivered: true,
+            }),
             TransferProgress::Exact(2),
         );
         let mirror = TransferError::mirror(
