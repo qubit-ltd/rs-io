@@ -11,6 +11,7 @@ use std::future::Future;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -21,9 +22,11 @@ use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
 use qubit_io::ReadExactFuture;
 use qubit_io::ReadFullyFuture;
+use qubit_io::ReadFuture;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::WriteFullyFuture;
+use qubit_io::WriteFuture;
 
 enum Step {
     Pending,
@@ -104,6 +107,64 @@ impl AsyncOutput for ScriptOutput {
 }
 
 impl AsyncClose for ScriptOutput {
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct RecoveryInput(ErrorKind);
+
+impl AsyncInput for RecoveryInput {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<qubit_io::TransferResult<usize>> {
+        let kind = self.get_mut().0;
+        let cause = TransferError::from_io(
+            Error::new(kind, "recognizable recovery source"),
+            TransferProgress::Exact(0),
+        );
+        Poll::Ready(Err(TransferError::RecoveryRequired {
+            cause: Arc::new(cause),
+            progress: TransferProgress::Exact(0),
+        }))
+    }
+}
+
+struct RecoveryOutput(ErrorKind);
+
+impl AsyncOutput for RecoveryOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<qubit_io::TransferResult<usize>> {
+        let kind = self.get_mut().0;
+        let cause = TransferError::from_io(
+            Error::new(kind, "recognizable recovery source"),
+            TransferProgress::Exact(0),
+        );
+        Poll::Ready(Err(TransferError::RecoveryRequired {
+            cause: Arc::new(cause),
+            progress: TransferProgress::Exact(0),
+        }))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncClose for RecoveryOutput {
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
@@ -277,6 +338,93 @@ fn error_chain_contains(error: &(dyn std::error::Error + 'static), message: &str
         current = cause.source();
     }
     false
+}
+
+fn assert_recovery_error(error: &TransferError, expected: ErrorKind) {
+    assert_eq!(error.kind(), expected);
+    assert_eq!(error.progress(), TransferProgress::Exact(0));
+    assert!(matches!(error, TransferError::RecoveryRequired { .. }));
+    assert!(error_chain_contains(error, "recognizable recovery source"));
+}
+
+#[test]
+fn test_async_recovery_read_normalizes_forbidden_cause_kinds_at_safe_and_future_boundaries() {
+    for kind in [ErrorKind::Interrupted, ErrorKind::WouldBlock] {
+        let mut input = RecoveryInput(kind);
+        let mut bytes = [0; 1];
+        let mut cx = Context::from_waker(Waker::noop());
+        let error = match Pin::new(&mut input).poll_read(&mut cx, &mut bytes) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_recovery_error(&error, ErrorKind::InvalidData);
+
+        let mut input = RecoveryInput(kind);
+        let mut bytes = [0; 1];
+        let mut future = ReadFuture::new(Pin::new(&mut input), &mut bytes);
+        let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_recovery_error(&error, ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn test_async_recovery_write_normalizes_forbidden_cause_kinds_at_safe_and_future_boundaries() {
+    for kind in [ErrorKind::Interrupted, ErrorKind::WouldBlock] {
+        let mut output = RecoveryOutput(kind);
+        let mut cx = Context::from_waker(Waker::noop());
+        let error = match Pin::new(&mut output).poll_write(&mut cx, b"x") {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_recovery_error(&error, ErrorKind::InvalidData);
+
+        let mut output = RecoveryOutput(kind);
+        let mut future = WriteFuture::new(Pin::new(&mut output), b"x");
+        let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_recovery_error(&error, ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn test_async_recovery_keeps_ordinary_broken_pipe_kind_and_cause() {
+    let mut input = RecoveryInput(ErrorKind::BrokenPipe);
+    let mut bytes = [0; 1];
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Pin::new(&mut input).poll_read(&mut cx, &mut bytes) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_recovery_error(&error, ErrorKind::BrokenPipe);
+
+    let mut output = RecoveryOutput(ErrorKind::BrokenPipe);
+    let error = match Pin::new(&mut output).poll_write(&mut cx, b"x") {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_recovery_error(&error, ErrorKind::BrokenPipe);
+
+    let mut input = RecoveryInput(ErrorKind::BrokenPipe);
+    let mut bytes = [0; 1];
+    let mut future = ReadFuture::new(Pin::new(&mut input), &mut bytes);
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_recovery_error(&error, ErrorKind::BrokenPipe);
+
+    let mut output = RecoveryOutput(ErrorKind::BrokenPipe);
+    let mut future = WriteFuture::new(Pin::new(&mut output), b"x");
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert_recovery_error(&error, ErrorKind::BrokenPipe);
 }
 
 #[test]

@@ -260,6 +260,32 @@ impl TransferError {
         )
     }
 
+    /// Creates a reason view with a normalized I/O kind while retaining the
+    /// original structured error in the source chain.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Shared owner of the original structured error.
+    /// - `kind`: I/O kind reported by the new reason view.
+    ///
+    /// # Returns
+    ///
+    /// An I/O transfer error with zero reason progress and a source link to
+    /// the original structured error. The caller assigns operation progress
+    /// on its outer transfer error.
+    pub(crate) fn shared_reason_view(cause: Arc<Self>, kind: io::ErrorKind) -> Self {
+        Self::from_io(
+            io::Error::new(
+                kind,
+                TransferErrorCause {
+                    cause,
+                    path: Vec::new(),
+                },
+            ),
+            TransferProgress::Exact(0),
+        )
+    }
+
     /// Wraps a close-stage failure with the preceding delivered drain amount.
     ///
     /// # Parameters

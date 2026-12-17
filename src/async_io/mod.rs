@@ -53,7 +53,14 @@ pub(crate) fn normalize_async_transfer_error(error: TransferError) -> TransferEr
             progress,
             mirrored,
         },
-        TransferError::RecoveryRequired { cause, progress } => TransferError::RecoveryRequired { cause, progress },
+        TransferError::RecoveryRequired { cause, progress } => {
+            let cause = if matches!(cause.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+                std::sync::Arc::new(TransferError::shared_reason_view(cause, ErrorKind::InvalidData))
+            } else {
+                cause
+            };
+            TransferError::RecoveryRequired { cause, progress }
+        }
     }
 }
 
