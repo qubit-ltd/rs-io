@@ -10,6 +10,7 @@ use std::collections::TryReserveError;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use crate::Buffer;
 use crate::Input;
@@ -47,9 +48,9 @@ use internal::read_unchecked_impl;
 ///
 /// If a delegated seek or position query fails while items remain in the
 /// retained window, the window is discarded and position-dependent operations
-/// fail with [`ErrorKind::InvalidData`] until an absolute seek succeeds. This
-/// prevents prefetched items from being combined with data at an uncertain
-/// wrapped-input position.
+/// fail with [`ErrorKind::InvalidData`] until an absolute seek succeeds. An
+/// uncertain read failure latches the same guard while retaining any confirmed
+/// unread prefix for consumption or decomposition.
 ///
 /// # Examples
 ///
@@ -80,6 +81,8 @@ where
     buffer: Buffer<I::Item>,
     /// Whether a failed seek made the retained window's position uncertain.
     position_invalid: bool,
+    /// Original uncertain read failure retained for later rejection errors.
+    position_error: Option<Arc<TransferError>>,
 }
 
 impl<I> BufferedInput<I>
@@ -131,6 +134,7 @@ where
             inner,
             buffer: Buffer::with_capacity(capacity),
             position_invalid: false,
+            position_error: None,
         }
     }
 
@@ -161,6 +165,7 @@ where
             inner,
             buffer: Buffer::try_with_capacity(capacity)?,
             position_invalid: false,
+            position_error: None,
         })
     }
 
@@ -419,7 +424,8 @@ where
     #[inline(always)]
     pub fn fill_more(&mut self) -> Result<bool> {
         self.ensure_position_valid()?;
-        fill_more_impl(&mut self.inner, &mut self.buffer)
+        let result = fill_more_impl(&mut self.inner, &mut self.buffer);
+        result.map_err(|error| self.latch_position_unknown(error))
     }
 
     /// Refills the buffer until at least `count` unread items are available.
@@ -457,10 +463,11 @@ where
         if count > self.capacity() {
             return fill_until_impl(&mut self.inner, &mut self.buffer, count);
         }
-        if count != 0 {
+        if count != 0 && self.buffer.available() < count {
             self.ensure_position_valid()?;
         }
-        fill_until_impl(&mut self.inner, &mut self.buffer, count)
+        let result = fill_until_impl(&mut self.inner, &mut self.buffer, count);
+        result.map_err(|error| self.latch_position_unknown(error))
     }
 
     /// Ensures that at least `count` unread items are available.
@@ -495,10 +502,11 @@ where
         if count > self.capacity() {
             return ensure_available_impl(&mut self.inner, &mut self.buffer, count);
         }
-        if count != 0 {
+        if count != 0 && self.buffer.available() < count {
             self.ensure_position_valid()?;
         }
-        ensure_available_impl(&mut self.inner, &mut self.buffer, count)
+        let result = ensure_available_impl(&mut self.inner, &mut self.buffer, count);
+        result.map_err(|error| self.latch_position_unknown(error))
     }
 
     /// Reads items through the internal buffer into an indexed output range.
@@ -548,11 +556,12 @@ where
         output_index: usize,
         count: usize,
     ) -> Result<usize> {
-        if count != 0 {
+        if count != 0 && self.buffer.available() == 0 {
             self.ensure_position_valid()?;
         }
         // SAFETY: Forwarded from the caller.
-        unsafe { read_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) }
+        let result = unsafe { read_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) };
+        result.map_err(|error| self.latch_position_unknown(error))
     }
 
     /// Reads items into the full output slice.
@@ -624,11 +633,12 @@ where
         output_index: usize,
         count: usize,
     ) -> Result<usize> {
-        if count != 0 {
+        if count != 0 && self.buffer.available() < count {
             self.ensure_position_valid()?;
         }
         // SAFETY: Forwarded from the caller.
-        unsafe { read_fully_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) }
+        let result = unsafe { read_fully_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) };
+        result.map_err(|error| self.latch_position_unknown(error))
     }
 
     /// Reads items into the full output slice until it is full or EOF is
@@ -692,6 +702,7 @@ where
                     Ok(position) => {
                         self.discard_buffer();
                         self.position_invalid = false;
+                        self.position_error = None;
                         Ok(position)
                     }
                     Err(error) => Err(error),
@@ -729,6 +740,7 @@ where
                     let Some(logical_position) = physical_position.checked_sub(target_unread as u64) else {
                         self.discard_buffer();
                         self.position_invalid = true;
+                        self.position_error = None;
                         return Err(SeekError::primary(
                             Error::new(
                                 ErrorKind::InvalidData,
@@ -829,12 +841,26 @@ where
     /// unknown.
     fn ensure_position_valid(&self) -> Result<()> {
         if self.position_invalid {
-            Err(TransferError::from_io(
-                self.position_invalid_error(),
-                TransferProgress::Exact(0),
-            ))
+            let error = self.position_error.as_ref().map_or_else(
+                || self.position_invalid_error(),
+                |cause| Error::new(ErrorKind::InvalidData, TransferError::recovery_required(Arc::clone(cause))),
+            );
+            Err(TransferError::from_io(error, TransferProgress::Exact(0)))
         } else {
             Ok(())
+        }
+    }
+
+    /// Latches an unknown wrapped-input position after an uncertain read.
+    fn latch_position_unknown(&mut self, error: TransferError) -> TransferError {
+        if matches!(error.progress(), TransferProgress::AtLeast(_)) {
+            self.position_invalid = true;
+            let progress = error.progress();
+            let cause = Arc::new(error);
+            self.position_error = Some(Arc::clone(&cause));
+            TransferError::from_shared_cause(cause, progress)
+        } else {
+            error
         }
     }
 
@@ -852,6 +878,7 @@ where
         self.discard_buffer();
         if has_unread_items {
             self.position_invalid = true;
+            self.position_error = None;
         }
     }
 

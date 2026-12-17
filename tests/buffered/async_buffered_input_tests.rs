@@ -101,6 +101,116 @@ fn test_buffered_input_preserves_ordinary_permission_denied_from_fill_more() {
     assert!(wrapper.unread().is_empty());
 }
 
+struct UncertainAsyncInput {
+    calls: Rc<Cell<usize>>,
+}
+
+impl AsyncInput for UncertainAsyncInput {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        output: &mut [u8],
+        index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == 1 {
+            output[index] = b'x';
+            Poll::Ready(Ok(1.min(count)))
+        } else {
+            Poll::Ready(Err(TransferError::from_io(
+                io::Error::other("uncertain async source"),
+                TransferProgress::AtLeast(0),
+            )))
+        }
+    }
+}
+
+#[test]
+fn test_async_buffered_input_latches_uncertain_refill_and_keeps_prefix() {
+    let calls = Rc::new(Cell::new(0));
+    let mut input = Box::pin(AsyncBufferedInput::with_capacity(
+        UncertainAsyncInput { calls: Rc::clone(&calls) },
+        4,
+    ));
+    assert!(matches!(input.as_mut().poll_fill_more(&mut context()), Poll::Ready(Ok(true))));
+    match input.as_mut().poll_fill_more(&mut context()) {
+        Poll::Ready(Err(error)) => assert_eq!(TransferProgress::AtLeast(0), error.progress()),
+        _ => panic!("uncertain refill should fail"),
+    }
+    assert_eq!(b"x", input.as_ref().get_ref().unread());
+    let mut output = [0];
+    assert!(matches!(unsafe { input.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) }, Poll::Ready(Ok(1))));
+    assert_eq!([b'x'], output);
+    match input.as_mut().poll_fill_more(&mut context()) {
+        Poll::Ready(Err(error)) => {
+            assert_eq!(io::ErrorKind::InvalidData, error.kind());
+            assert!(error_chain_contains(&error, "uncertain async source"));
+        }
+        _ => panic!("the latched source position should reject another refill"),
+    }
+    assert_eq!(2, calls.get());
+}
+
+struct RefillAcrossPendingInput {
+    calls: Rc<Cell<usize>>,
+}
+
+impl AsyncInput for RefillAcrossPendingInput {
+    type Item = u8;
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        panic!("the safe poll_read override should be used")
+    }
+
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        output: &mut [u8],
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        let call = this.calls.get() + 1;
+        this.calls.set(call);
+        match call {
+            1 => {
+                output[0] = b'x';
+                Poll::Ready(Ok(1))
+            }
+            2 => Poll::Pending,
+            _ => Poll::Ready(Err(TransferError::from_io(
+                io::Error::other("failure after pending"),
+                TransferProgress::AtLeast(0),
+            ))),
+        }
+    }
+}
+
+#[test]
+fn test_async_ensure_accumulates_refill_progress_across_pending() {
+    let calls = Rc::new(Cell::new(0));
+    let mut input = AsyncBufferedInput::with_capacity(RefillAcrossPendingInput { calls: Rc::clone(&calls) }, 4);
+    {
+        let future = input.ensure_available_async(3);
+        let mut future = std::pin::pin!(future);
+        let mut cx = context();
+        assert!(matches!(Future::poll(future.as_mut(), &mut cx), Poll::Pending));
+        match Future::poll(future.as_mut(), &mut cx) {
+            Poll::Ready(Err(error)) => assert_eq!(TransferProgress::AtLeast(1), error.progress()),
+            _ => panic!("the retry should return the scripted refill error"),
+        }
+    }
+    assert_eq!(b"x", input.unread());
+    assert_eq!(3, calls.get());
+}
+
 #[test]
 fn test_buffered_input_normalizes_forbidden_error_from_fill_more() {
     let mut wrapper = Box::pin(AsyncBufferedInput::with_capacity(ForbiddenInput, 4));

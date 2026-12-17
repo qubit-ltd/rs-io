@@ -11,6 +11,7 @@ use std::future::poll_fn;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -29,8 +30,11 @@ use crate::traits::validate_read_count;
 /// Buffered asynchronous item input.
 ///
 /// This wrapper preserves unread items across [`Poll::Pending`] and performs
-/// no runtime-specific work. The wrapped input can be `!Unpin`; pin projection
-/// is kept internal and the input is never moved while this wrapper is pinned.
+/// no runtime-specific work. An uncertain read failure preserves the confirmed
+/// window and blocks later source reads until the caller reconciles the input
+/// through [`Self::into_parts`]. The wrapped input can be `!Unpin`; pin
+/// projection is kept internal and the input is never moved while this
+/// wrapper is pinned.
 ///
 /// # Examples
 ///
@@ -80,6 +84,10 @@ where
     inner: I,
     /// Storage retaining fetched but unread items.
     buffer: Buffer<I::Item>,
+    /// Whether a failed read made the wrapped input position uncertain.
+    source_position_invalid: bool,
+    /// Original uncertain read error shared with repeated rejection results.
+    source_position_error: Option<Arc<TransferError>>,
 }
 
 // The buffer is not structurally pinned.
@@ -88,6 +96,34 @@ where
     I: AsyncInput + Unpin,
     I::Item: Clone + Default,
 {
+}
+
+impl<I> AsyncBufferedInput<I>
+where
+    I: AsyncInput,
+    I::Item: Clone + Default,
+{
+    /// Retains an uncertain source failure and returns its first error result.
+    fn latch_position_unknown(&mut self, error: TransferError) -> TransferError {
+        if matches!(error.progress(), TransferProgress::AtLeast(_)) {
+            self.source_position_invalid = true;
+            let progress = error.progress();
+            let cause = Arc::new(error);
+            self.source_position_error = Some(Arc::clone(&cause));
+            TransferError::from_shared_cause(cause, progress)
+        } else {
+            error
+        }
+    }
+
+    /// Repeats the latched diagnostic without calling the wrapped input.
+    fn position_invalid_error(&self) -> TransferError {
+        let error = self.source_position_error.as_ref().map_or_else(
+            || Error::new(ErrorKind::InvalidData, "buffered input position is invalid; reconcile the wrapped input before reading"),
+            |cause| Error::new(ErrorKind::InvalidData, TransferError::recovery_required(Arc::clone(cause))),
+        );
+        TransferError::from_io(error, TransferProgress::Exact(0))
+    }
 }
 
 impl<I> AsyncBufferedInput<I>
@@ -134,6 +170,8 @@ where
         Self {
             inner,
             buffer: Buffer::with_capacity(capacity),
+            source_position_invalid: false,
+            source_position_error: None,
         }
     }
 
@@ -162,6 +200,8 @@ where
         Ok(Self {
             inner,
             buffer: Buffer::try_with_capacity(capacity)?,
+            source_position_invalid: false,
+            source_position_error: None,
         })
     }
 
@@ -389,6 +429,9 @@ where
     pub fn poll_fill_more(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<bool>> {
         // SAFETY: `inner` remains pinned for the duration of this projection.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
+        if this.source_position_invalid {
+            return Poll::Ready(Err(this.position_invalid_error()));
+        }
         if this.buffer.available() == 0 {
             this.buffer.clear();
         } else if this.buffer.spare_capacity() == 0 {
@@ -438,7 +481,7 @@ where
                 unsafe {
                     this.buffer.advance(confirmed);
                 }
-                Poll::Ready(Err(normalize_async_transfer_error(error)))
+                Poll::Ready(Err(this.latch_position_unknown(normalize_async_transfer_error(error))))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -482,6 +525,7 @@ where
             )));
         }
         let mut ready_operations = 0;
+        let initial_available = self.as_ref().get_ref().buffer.available();
         while self.as_ref().get_ref().buffer.available() < count {
             match self.as_mut().poll_fill_more(cx) {
                 Poll::Ready(Ok(true)) => {
@@ -494,7 +538,21 @@ where
                     }
                 }
                 Poll::Ready(Ok(false)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Err(error)) => {
+                    // SAFETY: The pinned input remains in place while only
+                    // its unpinned buffer metadata is inspected.
+                    let this = unsafe { self.as_mut().get_unchecked_mut() };
+                    let confirmed = match error.progress() {
+                        TransferProgress::Exact(value) | TransferProgress::AtLeast(value) => value,
+                    };
+                    let added_before_failure = this
+                        .buffer
+                        .available()
+                        .saturating_sub(initial_available)
+                        .saturating_sub(confirmed);
+                    let requested = this.buffer.spare_capacity().saturating_add(confirmed);
+                    return Poll::Ready(Err(error.with_accumulated_progress(added_before_failure, requested)));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -536,18 +594,20 @@ where
         cx: &mut Context<'_>,
         count: usize,
     ) -> Poll<TransferResult<()>> {
+        let initial_available = self.as_ref().get_ref().buffer.available();
         match self.as_mut().poll_fill_until(cx, count) {
             Poll::Ready(Ok(true)) => Poll::Ready(Ok(())),
             Poll::Ready(Ok(false)) => {
                 // SAFETY: The complete unread window is available for discard.
                 let this = unsafe { self.as_mut().get_unchecked_mut() };
                 let available = this.buffer.available();
+                let added = available.saturating_sub(initial_available);
                 unsafe {
                     this.buffer.consume(available);
                 }
                 Poll::Ready(Err(TransferError::from_io(
                     Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"),
-                    TransferProgress::Exact(available),
+                    TransferProgress::Exact(added),
                 )))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -593,7 +653,23 @@ where
     /// Returns an error when `count` exceeds the buffer capacity or when the
     /// wrapped input returns an error.
     pub async fn fill_until_async(&mut self, count: usize) -> TransferResult<bool> {
-        poll_fn(|cx| Pin::new(&mut *self).poll_fill_until(cx, count)).await
+        let mut added_before_pending = 0usize;
+        poll_fn(|cx| {
+            let before = self.buffer.available();
+            let result = Pin::new(&mut *self).poll_fill_until(cx, count);
+            let after = self.buffer.available();
+            match result {
+                Poll::Pending => {
+                    added_before_pending = added_before_pending.saturating_add(after.saturating_sub(before));
+                    Poll::Pending
+                }
+                Poll::Ready(Err(error)) if added_before_pending != 0 => Poll::Ready(Err(
+                    error.with_accumulated_progress(added_before_pending, self.buffer.capacity()),
+                )),
+                other => other,
+            }
+        })
+        .await
     }
 
     /// Asynchronously ensures that the unread buffer contains at least `count`
@@ -614,7 +690,23 @@ where
     /// [`ErrorKind::InvalidInput`] when `count` exceeds the buffer capacity, or
     /// an error from the wrapped input.
     pub async fn ensure_available_async(&mut self, count: usize) -> TransferResult<()> {
-        poll_fn(|cx| Pin::new(&mut *self).poll_ensure_available(cx, count)).await
+        let mut added_before_pending = 0usize;
+        poll_fn(|cx| {
+            let before = self.buffer.available();
+            let result = Pin::new(&mut *self).poll_ensure_available(cx, count);
+            let after = self.buffer.available();
+            match result {
+                Poll::Pending => {
+                    added_before_pending = added_before_pending.saturating_add(after.saturating_sub(before));
+                    Poll::Pending
+                }
+                Poll::Ready(Err(error)) if added_before_pending != 0 => Poll::Ready(Err(
+                    error.with_accumulated_progress(added_before_pending, self.buffer.capacity()),
+                )),
+                other => other,
+            }
+        })
+        .await
     }
 }
 
@@ -693,6 +785,10 @@ where
             return Poll::Ready(Ok(read));
         }
 
+        if this.source_position_invalid {
+            return Poll::Ready(Err(this.position_invalid_error()));
+        }
+
         this.buffer.clear();
         if count >= this.buffer.capacity() {
             let destination = &mut output[index..index + count];
@@ -704,7 +800,9 @@ where
                         .map(|()| read)
                         .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0))),
                 ),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(normalize_async_transfer_error(error))),
+                Poll::Ready(Err(error)) => {
+                    Poll::Ready(Err(this.latch_position_unknown(normalize_async_transfer_error(error))))
+                }
                 Poll::Pending => Poll::Pending,
             };
         }
@@ -757,7 +855,7 @@ where
                         this.buffer.consume(read);
                     }
                 }
-                Poll::Ready(Err(normalize_async_transfer_error(error)))
+                Poll::Ready(Err(this.latch_position_unknown(normalize_async_transfer_error(error))))
             }
             Poll::Pending => Poll::Pending,
         }
