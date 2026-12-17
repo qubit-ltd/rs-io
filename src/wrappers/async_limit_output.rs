@@ -6,7 +6,6 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -21,6 +20,8 @@ use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
 /// Asynchronous output that accepts at most a fixed number of items.
+/// Confirmed prefixes reduce the remaining limit. Unknown stream positions are
+/// latched until recovery installs a known limit and output position.
 ///
 /// # Examples
 ///
@@ -100,7 +101,7 @@ where
     /// # Errors
     ///
     /// Returns an error reported by the wrapped output. Invalid asynchronous
-    /// error kinds are normalized to [`io::ErrorKind::InvalidData`].
+    /// error kinds are normalized to [`std::io::ErrorKind::InvalidData`].
     #[inline(always)]
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
@@ -245,8 +246,9 @@ where
     /// Returns an I/O error reported by the wrapped output without consuming
     /// the remaining limit.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without reducing
-    /// the remaining limit.
+    /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
+    /// `AtLeast(0)` progress, retains the cause and rejects later writes until
+    /// recovery installs a known remaining limit.
     ///
     /// # Safety
     ///
@@ -273,35 +275,31 @@ where
         match inner.poll_write(cx, source) {
             Poll::Ready(Ok(written)) => {
                 if let Err(error) = validate_write_count(written, requested) {
-                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
+                    let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    return Poll::Ready(Err(TransferError::RecoveryRequired {
+                        cause,
+                        progress: TransferProgress::AtLeast(0),
+                    }));
                 }
                 this.remaining -= written as u64;
                 Poll::Ready(Ok(written))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_transfer_error(error);
+                let error = normalize_async_transfer_error(error).with_accumulated_progress(0, requested);
                 let progress = error.progress();
-                let uncertain = !matches!(progress, TransferProgress::Exact(0))
-                    || matches!(&error, TransferError::RecoveryRequired { .. });
-                let error = if uncertain && !matches!(progress, TransferProgress::Exact(0)) {
-                    TransferError::from_io(
-                        io::Error::new(io::ErrorKind::InvalidData, error),
-                        TransferProgress::Exact(0),
-                    )
-                } else {
-                    error
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
                 };
+                if confirmed != 0 {
+                    this.remaining = this.remaining.saturating_sub(confirmed as u64);
+                }
+                let uncertain = matches!(progress, TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. });
                 if uncertain {
                     let cause = Arc::new(error);
                     this.recovery_error = Some(Arc::clone(&cause));
-                    if matches!(progress, TransferProgress::Exact(0)) {
-                        Poll::Ready(Err(TransferError::recovery_required(cause)))
-                    } else {
-                        Poll::Ready(Err(TransferError::from_io(
-                            io::Error::new(io::ErrorKind::InvalidData, cause),
-                            TransferProgress::Exact(0),
-                        )))
-                    }
+                    Poll::Ready(Err(TransferError::RecoveryRequired { cause, progress }))
                 } else {
                     Poll::Ready(Err(error))
                 }
@@ -324,7 +322,7 @@ where
     /// # Errors
     ///
     /// Returns an error reported by the wrapped output. Invalid asynchronous
-    /// error kinds are normalized to [`io::ErrorKind::InvalidData`].
+    /// error kinds are normalized to [`std::io::ErrorKind::InvalidData`].
     #[inline(always)]
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.

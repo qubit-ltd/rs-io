@@ -88,6 +88,31 @@ impl Input for OverreportedRead {
     }
 }
 
+struct PrefixThenOverreportedRead {
+    read_prefix: bool,
+    position: usize,
+}
+
+impl Input for PrefixThenOverreportedRead {
+    type Item = u8;
+
+    fn read(&mut self, output: &mut [u8]) -> TransferResult<usize> {
+        if self.read_prefix {
+            self.position += 1;
+            self.read_prefix = false;
+            output[0] = b'a';
+            Ok(1)
+        } else {
+            self.position += output.len();
+            Ok(output.len() + 1)
+        }
+    }
+
+    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> TransferResult<usize> {
+        panic!("safe override must be used")
+    }
+}
+
 struct LargeInterruptedSource {
     position: usize,
     interrupted: bool,
@@ -311,6 +336,18 @@ fn test_digest_all_rejects_overreported_read_count() {
             .expect_err("overreported read counts are invalid data")
             .kind()
     );
+}
+
+#[test]
+fn test_digest_all_preserves_confirmed_prefix_when_later_read_overreports() {
+    let mut input = PrefixThenOverreportedRead {
+        read_prefix: true,
+        position: 0,
+    };
+    let error = DigestInput::<_, Sha256>::digest_all(&mut input).unwrap_err();
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert_eq!(1 + DEFAULT_COPY_BUFFER_SIZE, input.position);
 }
 
 #[test]

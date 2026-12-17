@@ -217,7 +217,15 @@ where
                 (confirmed, Some(error))
             }
         };
-        validate_read_count(read, count).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_read_count(read, count) {
+            let error = TransferError::from_io(error, TransferProgress::AtLeast(0));
+            return Err(self.failure.mirror(
+                Some(error),
+                None,
+                TransferProgress::AtLeast(0),
+                TransferProgress::Exact(0),
+            ));
+        }
         let branch_error = if read == 0 {
             None
         } else {

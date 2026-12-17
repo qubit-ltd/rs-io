@@ -197,8 +197,16 @@ where
                 (confirmed, Some(error))
             }
         };
-        validate_write_count(written, count)
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_write_count(written, count) {
+            let error = TransferError::from_io(error, TransferProgress::AtLeast(0));
+            let failure = self.failure.mirror(
+                Some(error),
+                None,
+                TransferProgress::AtLeast(0),
+                TransferProgress::Exact(0),
+            );
+            return Err(failure);
+        }
         let branch_error = if written == 0 {
             None
         } else {

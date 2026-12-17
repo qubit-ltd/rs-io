@@ -36,6 +36,40 @@ fn test_async_counting_input_rejects_safe_overreported_count() {
     assert_eq!(0, wrapper.items_read());
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn test_async_counting_input_saturates_at_usize_max_after_boundary_crossing() {
+    struct ZeroSizedInput;
+
+    impl AsyncInput for ZeroSizedInput {
+        type Item = ();
+
+        unsafe fn poll_read_unchecked(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [()],
+            _: usize,
+            count: usize,
+        ) -> Poll<qubit_io::TransferResult<usize>> {
+            Poll::Ready(Ok(count))
+        }
+    }
+
+    let mut input = AsyncCountingInput::new(ZeroSizedInput);
+    let mut cx = Context::from_waker(Waker::noop());
+    let ptr = std::ptr::NonNull::<()>::dangling().as_ptr();
+    // SAFETY: Zero-sized slices have no byte range; the dangling pointer is
+    // non-null and correctly aligned, including at this theoretical length.
+    let huge = unsafe { std::slice::from_raw_parts_mut(ptr, usize::MAX - 1) };
+    assert!(matches!(Pin::new(&mut input).poll_read(&mut cx, huge), Poll::Ready(Ok(count)) if count == usize::MAX - 1));
+    let two = unsafe { std::slice::from_raw_parts_mut(ptr, 2) };
+    assert!(matches!(
+        Pin::new(&mut input).poll_read(&mut cx, two),
+        Poll::Ready(Ok(2))
+    ));
+    assert_eq!(u64::MAX, input.items_read());
+}
+
 #[test]
 fn test_async_counting_input_preserves_short_progress_before_overreport() {
     let mut input = AsyncCountingInput::new(SafeProgressThenOverreportInput::default());

@@ -15,6 +15,8 @@ use crate::TransferResult;
 use crate::traits::validate_read_count;
 
 /// Input wrapper that exposes at most a fixed number of items.
+/// Confirmed read prefixes reduce the remaining limit. An unknown stream
+/// position is latched until the input and remaining limit are reconciled.
 ///
 /// # Examples
 ///
@@ -171,8 +173,8 @@ where
     /// Any confirmed prefix reduces the remaining limit; an uncertain prefix
     /// also locks subsequent reads until the input is reconciled.
     ///
-    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
-    /// reducing the remaining limit.
+    /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
+    /// `AtLeast(0)` progress and locks subsequent reads until recovery.
     ///
     /// # Safety
     ///
@@ -213,8 +215,14 @@ where
                 return Err(error);
             }
         };
-        validate_read_count(read, requested)
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_read_count(read, requested) {
+            let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            self.recovery_error = Some(Arc::clone(&cause));
+            return Err(TransferError::RecoveryRequired {
+                cause,
+                progress: TransferProgress::AtLeast(0),
+            });
+        }
         self.remaining -= u64::try_from(read).unwrap_or(u64::MAX);
         Ok(read)
     }

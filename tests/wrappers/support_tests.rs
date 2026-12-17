@@ -373,6 +373,61 @@ impl Input for SafeOverreportInput {
     }
 }
 
+impl Seekable for SafeOverreportInput {
+    type Unit = ();
+
+    fn seek_to(&mut self, _: SeekFrom) -> Result<u64, SeekError> {
+        Ok(0)
+    }
+}
+
+/// Safe input that changes position before returning an overreported count.
+#[derive(Debug, Default)]
+pub(crate) struct StatefulOverreportInput {
+    pub(crate) calls: usize,
+    pub(crate) position: usize,
+}
+
+impl Input for StatefulOverreportInput {
+    type Item = u8;
+
+    fn read(&mut self, output: &mut [u8]) -> TransferResult<usize> {
+        self.calls += 1;
+        self.position += output.len();
+        output.fill(b'x');
+        Ok(output.len() + 1)
+    }
+
+    unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> TransferResult<usize> {
+        panic!("safe override must be called")
+    }
+}
+
+impl AsyncInput for StatefulOverreportInput {
+    type Item = u8;
+
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        output: &mut [u8],
+    ) -> std::task::Poll<TransferResult<usize>> {
+        self.calls += 1;
+        self.position += output.len();
+        output.fill(b'x');
+        std::task::Poll::Ready(Ok(output.len() + 1))
+    }
+
+    unsafe fn poll_read_unchecked(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut [u8],
+        _: usize,
+        _: usize,
+    ) -> std::task::Poll<TransferResult<usize>> {
+        panic!("safe override must be called")
+    }
+}
+
 impl AsyncInput for SafeOverreportInput {
     type Item = u8;
 
@@ -411,6 +466,62 @@ impl Output for SafeOverreportOutput {
 
     fn flush(&mut self) -> TransferResult<()> {
         Ok(())
+    }
+}
+
+/// Safe output that accepts data before returning an overreported count.
+#[derive(Debug, Default)]
+pub(crate) struct StatefulOverreportOutput {
+    pub(crate) calls: usize,
+    pub(crate) accepted: Vec<u8>,
+}
+
+impl Output for StatefulOverreportOutput {
+    type Item = u8;
+
+    fn write(&mut self, input: &[u8]) -> TransferResult<usize> {
+        self.calls += 1;
+        self.accepted.extend_from_slice(input);
+        Ok(input.len() + 1)
+    }
+
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> TransferResult<usize> {
+        panic!("safe override must be called")
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+impl AsyncOutput for StatefulOverreportOutput {
+    type Item = u8;
+
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        input: &[u8],
+    ) -> std::task::Poll<TransferResult<usize>> {
+        self.calls += 1;
+        self.accepted.extend_from_slice(input);
+        std::task::Poll::Ready(Ok(input.len() + 1))
+    }
+
+    unsafe fn poll_write_unchecked(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> std::task::Poll<TransferResult<usize>> {
+        panic!("safe override must be called")
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<TransferResult<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 }
 

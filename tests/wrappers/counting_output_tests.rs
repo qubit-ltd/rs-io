@@ -72,6 +72,36 @@ fn test_counting_output_rejects_safe_overreported_count() {
     let error = Output::write(&mut wrapper, b"ab").unwrap_err();
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(0, wrapper.items_written());
+    let retry = Output::write(&mut wrapper, b"ab").unwrap_err();
+    assert!(matches!(retry, qubit_io::TransferError::RecoveryRequired { .. }));
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn test_counting_output_saturates_at_usize_max_after_boundary_crossing() {
+    struct ZeroSizedOutput;
+
+    impl Output for ZeroSizedOutput {
+        type Item = ();
+
+        unsafe fn write_unchecked(&mut self, _: &[()], _: usize, count: usize) -> qubit_io::TransferResult<usize> {
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> qubit_io::TransferResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = CountingOutput::new(ZeroSizedOutput);
+    let ptr = std::ptr::NonNull::<()>::dangling().as_ptr();
+    // SAFETY: Zero-sized slices have no byte range; the dangling pointer is
+    // non-null and correctly aligned, including at this theoretical length.
+    let huge = unsafe { std::slice::from_raw_parts(ptr, usize::MAX - 1) };
+    assert_eq!(usize::MAX - 1, output.write(huge).unwrap());
+    let two = unsafe { std::slice::from_raw_parts(ptr, 2) };
+    assert_eq!(2, output.write(two).unwrap());
+    assert_eq!(u64::MAX, output.items_written());
 }
 
 #[test]

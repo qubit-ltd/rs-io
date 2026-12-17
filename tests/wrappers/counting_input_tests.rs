@@ -77,6 +77,32 @@ fn test_counting_input_rejects_safe_overreported_count() {
     let error = qubit_io::Input::read(&mut wrapper, &mut bytes).unwrap_err();
     assert_eq!(std::io::ErrorKind::InvalidData, error.kind());
     assert_eq!(0, wrapper.items_read());
+    let retry = qubit_io::Input::read(&mut wrapper, &mut bytes).unwrap_err();
+    assert!(matches!(retry, qubit_io::TransferError::RecoveryRequired { .. }));
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn test_counting_input_saturates_at_usize_max_after_boundary_crossing() {
+    struct ZeroSizedInput;
+
+    impl Input for ZeroSizedInput {
+        type Item = ();
+
+        unsafe fn read_unchecked(&mut self, _: &mut [()], _: usize, count: usize) -> qubit_io::TransferResult<usize> {
+            Ok(count)
+        }
+    }
+
+    let mut input = CountingInput::new(ZeroSizedInput);
+    let ptr = std::ptr::NonNull::<()>::dangling().as_ptr();
+    // SAFETY: Zero-sized slices have no byte range; the dangling pointer is
+    // non-null and correctly aligned, including at this theoretical length.
+    let huge = unsafe { std::slice::from_raw_parts_mut(ptr, usize::MAX - 1) };
+    assert_eq!(usize::MAX - 1, input.read(huge).unwrap());
+    let two = unsafe { std::slice::from_raw_parts_mut(ptr, 2) };
+    assert_eq!(2, input.read(two).unwrap());
+    assert_eq!(u64::MAX, input.items_read());
 }
 
 #[test]

@@ -7,6 +7,7 @@
 // =============================================================================
 
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use crate::ByteInput;
 use crate::Input;
@@ -19,8 +20,10 @@ use crate::traits::validate_read_count;
 
 /// Input wrapper that counts successfully returned items.
 ///
-/// Failed reads and invalid counts reported by the wrapped input do not change
-/// the counter. The counter saturates at [`u64::MAX`].
+/// Failed reads add their confirmed prefix to the counter. An unknown stream
+/// position, including an overreported count, is latched; recover the input
+/// externally and rebuild the wrapper before reading again. The counter
+/// saturates at [`u64::MAX`].
 ///
 /// # Type Parameters
 ///
@@ -47,6 +50,8 @@ pub struct CountingInput<I> {
     inner: I,
     /// Saturating count of returned items.
     items_read: u64,
+    /// Failure retained while the underlying stream position is unknown.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<I> CountingInput<I> {
@@ -61,7 +66,11 @@ impl<I> CountingInput<I> {
     /// Returns a wrapper with its item count initialized to zero.
     #[inline(always)]
     pub const fn new(inner: I) -> Self {
-        Self { inner, items_read: 0 }
+        Self {
+            inner,
+            items_read: 0,
+            recovery_error: None,
+        }
     }
 
     /// Returns the saturating number of items successfully returned through
@@ -163,8 +172,10 @@ where
     /// Returns an error from the wrapped input, including
     /// [`std::io::ErrorKind::InvalidData`] when it reports an impossible count.
     ///
-    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
-    /// changing the counter.
+    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] with an
+    /// unknown progress lower bound and latches the wrapper. Later reads return
+    /// `RecoveryRequired` without calling the wrapped input; use
+    /// [`into_inner`](Self::into_inner) to reconcile it externally.
     ///
     /// # Safety
     ///
@@ -176,6 +187,9 @@ where
         index: usize,
         count: usize,
     ) -> TransferResult<usize> {
+        if let Some(cause) = &self.recovery_error {
+            return Err(TransferError::recovery_required(Arc::clone(cause)));
+        }
         let destination = &mut output[index..index + count];
         let read = match self
             .inner
@@ -190,11 +204,24 @@ where
                 self.items_read = self
                     .items_read
                     .saturating_add(u64::try_from(confirmed).unwrap_or(u64::MAX));
+                if matches!(error.progress(), TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. })
+                {
+                    let cause = Arc::new(error);
+                    self.recovery_error = Some(Arc::clone(&cause));
+                    return Err(TransferError::recovery_required(cause));
+                }
                 return Err(error);
             }
         };
-        validate_read_count(read, destination.len())
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_read_count(read, destination.len()) {
+            let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            self.recovery_error = Some(Arc::clone(&cause));
+            return Err(TransferError::RecoveryRequired {
+                cause,
+                progress: TransferProgress::AtLeast(0),
+            });
+        }
         let read_u64 = u64::try_from(read).unwrap_or(u64::MAX);
         self.items_read = self.items_read.saturating_add(read_u64);
         Ok(read)

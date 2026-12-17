@@ -28,7 +28,9 @@ use crate::traits::validate_write_count;
 /// a separate chunk. Chunk boundaries are preserved, and whether different
 /// chunkings produce the same checksum depends on the supplied hasher. Empty
 /// writes do not update the hasher. Use a digest API when a content fingerprint
-/// independent of write boundaries is required.
+/// independent of write boundaries is required. Confirmed prefixes reported by
+/// failed writes are hashed; unknown stream positions are latched until the
+/// output and hasher are reconciled.
 ///
 /// # Type Parameters
 ///
@@ -226,8 +228,9 @@ where
     /// Any confirmed prefix is added to the hasher. An uncertain prefix also
     /// locks subsequent writes until the output is reconciled.
     ///
-    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
-    /// updating the hasher.
+    /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
+    /// `AtLeast(0)` progress. The wrapper retains the cause and rejects later
+    /// writes until the stream and hasher are reconciled.
     ///
     /// # Safety
     ///
@@ -261,8 +264,14 @@ where
                 return Err(error);
             }
         };
-        validate_write_count(written, count)
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_write_count(written, count) {
+            let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            self.recovery_error = Some(Arc::clone(&cause));
+            return Err(TransferError::RecoveryRequired {
+                cause,
+                progress: TransferProgress::AtLeast(0),
+            });
+        }
         if written != 0 {
             self.hasher.write(&input[index..index + written]);
         }

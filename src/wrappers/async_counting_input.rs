@@ -6,8 +6,8 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
-use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -19,7 +19,10 @@ use crate::TransferResult;
 use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_read_count;
 
-/// Asynchronous input that counts successfully returned items.
+/// Asynchronous input that counts confirmed returned items. An unknown stream
+/// position, including an overreported count, is latched; take the inner input
+/// with [`into_inner`](Self::into_inner), reconcile it externally, then rebuild
+/// the wrapper before reading again.
 ///
 /// # Examples
 ///
@@ -82,6 +85,8 @@ pub struct AsyncCountingInput<I> {
     inner: I,
     /// Saturating count of returned items.
     items_read: u64,
+    /// Failure retained while the underlying stream position is unknown.
+    recovery_error: Option<Arc<TransferError>>,
 }
 
 impl<I> AsyncCountingInput<I> {
@@ -96,7 +101,11 @@ impl<I> AsyncCountingInput<I> {
     /// Returns an input whose item count starts at zero.
     #[inline(always)]
     pub const fn new(inner: I) -> Self {
-        Self { inner, items_read: 0 }
+        Self {
+            inner,
+            items_read: 0,
+            recovery_error: None,
+        }
     }
 
     /// Returns the successfully returned item count.
@@ -199,8 +208,8 @@ where
     /// Returns an I/O error reported by the wrapped input without changing the
     /// count.
     ///
-    /// An invalid count returns [`io::ErrorKind::InvalidData`] without changing
-    /// the counter.
+    /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
+    /// `AtLeast(0)` progress and locks later reads until external recovery.
     ///
     /// # Safety
     ///
@@ -218,6 +227,9 @@ where
 
         // SAFETY: `inner` is never moved while projecting this pinned wrapper.
         let this = unsafe { self.as_mut().get_unchecked_mut() };
+        if let Some(cause) = &this.recovery_error {
+            return Poll::Ready(Err(TransferError::recovery_required(Arc::clone(cause))));
+        }
         let destination = &mut output[index..index + count];
         let requested = destination.len();
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
@@ -225,21 +237,34 @@ where
         match inner.poll_read(cx, destination) {
             Poll::Ready(Ok(read)) => {
                 if let Err(error) = validate_read_count(read, requested) {
-                    return Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0))));
+                    let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    return Poll::Ready(Err(TransferError::RecoveryRequired {
+                        cause,
+                        progress: TransferProgress::AtLeast(0),
+                    }));
                 }
                 let read_u64 = u64::try_from(read).unwrap_or(u64::MAX);
                 this.items_read = this.items_read.saturating_add(read_u64);
                 Poll::Ready(Ok(read))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_transfer_error(error);
-                if matches!(error.progress(), TransferProgress::Exact(0)) {
-                    Poll::Ready(Err(error))
+                let error = normalize_async_transfer_error(error).with_accumulated_progress(0, requested);
+                let progress = error.progress();
+                let confirmed = match progress {
+                    TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,
+                };
+                this.items_read = this
+                    .items_read
+                    .saturating_add(u64::try_from(confirmed).unwrap_or(u64::MAX));
+                if matches!(progress, TransferProgress::AtLeast(_))
+                    || matches!(&error, TransferError::RecoveryRequired { .. })
+                {
+                    let cause = Arc::new(error);
+                    this.recovery_error = Some(Arc::clone(&cause));
+                    Poll::Ready(Err(TransferError::RecoveryRequired { cause, progress }))
                 } else {
-                    Poll::Ready(Err(TransferError::from_io(
-                        io::Error::new(io::ErrorKind::InvalidData, error),
-                        TransferProgress::Exact(0),
-                    )))
+                    Poll::Ready(Err(error))
                 }
             }
             Poll::Pending => Poll::Pending,

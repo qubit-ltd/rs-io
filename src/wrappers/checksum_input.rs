@@ -28,7 +28,9 @@ use crate::traits::validate_read_count;
 /// separate chunk. Chunk boundaries are preserved, and whether different
 /// chunkings produce the same checksum depends on the supplied hasher. Empty
 /// reads do not update the hasher. Use a digest API when a content fingerprint
-/// independent of read boundaries is required.
+/// independent of read boundaries is required. Confirmed prefixes reported by
+/// failed reads are hashed; unknown stream positions are latched until the
+/// input and hasher are reconciled.
 ///
 /// # Examples
 ///
@@ -221,8 +223,9 @@ where
     /// Any confirmed prefix is added to the hasher. An uncertain prefix also
     /// locks subsequent reads until the input is reconciled.
     ///
-    /// An invalid count returns [`std::io::ErrorKind::InvalidData`] without
-    /// updating the hasher.
+    /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
+    /// `AtLeast(0)` progress. The wrapper retains the cause and rejects later
+    /// reads until the stream and hasher are reconciled.
     ///
     /// # Safety
     ///
@@ -256,7 +259,14 @@ where
                 return Err(error);
             }
         };
-        validate_read_count(read, count).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        if let Err(error) = validate_read_count(read, count) {
+            let cause = Arc::new(TransferError::from_io(error, TransferProgress::AtLeast(0)));
+            self.recovery_error = Some(Arc::clone(&cause));
+            return Err(TransferError::RecoveryRequired {
+                cause,
+                progress: TransferProgress::AtLeast(0),
+            });
+        }
         if read != 0 {
             self.hasher.write(&output[index..index + read]);
         }
