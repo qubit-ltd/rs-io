@@ -355,11 +355,12 @@ fn test_at_least_failure_and_recovery_share_original_io_cause() {
     let first_io = first.raw_io_error().expect("first error should retain I/O cause");
     assert_eq!(Some(5), first_io.raw_os_error());
     assert_eq!(TransferProgress::AtLeast(2), first.progress());
+    let first_shared_cause = std::error::Error::source(&first)
+        .and_then(|source| source.downcast_ref::<TransferError>())
+        .expect("first error source should retain the shared transfer cause");
     assert!(std::ptr::eq(
-        std::error::Error::source(&first)
-            .and_then(|source| source.downcast_ref::<Error>())
-            .expect("first error source should be its original I/O error"),
         first_io,
+        first_shared_cause.raw_io_error().expect("shared source I/O cause"),
     ));
 
     let second = output.flush().expect_err("indeterminate output should reject retry");
@@ -369,9 +370,9 @@ fn test_at_least_failure_and_recovery_share_original_io_cause() {
     assert!(std::ptr::eq(first_io, second_io));
     assert!(std::ptr::eq(
         std::error::Error::source(&second)
-            .and_then(|source| source.downcast_ref::<Error>())
-            .expect("recovery source should be the original I/O error"),
-        second_io,
+            .and_then(|source| source.downcast_ref::<TransferError>())
+            .expect("recovery source should retain the shared transfer cause"),
+        second.recovery_cause().expect("original recovery cause"),
     ));
 }
 
@@ -397,10 +398,13 @@ fn test_at_least_failure_and_recovery_retain_custom_payload_source_chain() {
         TransferError::Io { progress: TransferProgress::AtLeast(2), .. }
     ));
     let first_io = first.raw_io_error().expect("first error should retain I/O cause");
-    let first_source_io = std::error::Error::source(&first)
-        .and_then(|source| source.downcast_ref::<Error>())
-        .expect("first error source should be its original I/O error");
-    assert!(std::ptr::eq(first_io, first_source_io));
+    let first_shared_cause = std::error::Error::source(&first)
+        .and_then(|source| source.downcast_ref::<TransferError>())
+        .expect("first error source should retain the shared transfer cause");
+    assert!(std::ptr::eq(
+        first_io,
+        first_shared_cause.raw_io_error().expect("shared source I/O cause"),
+    ));
     let first_payload = first_io
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<CustomIoPayload>())
@@ -410,7 +414,7 @@ fn test_at_least_failure_and_recovery_retain_custom_payload_source_chain() {
         .expect("first custom payload should expose its source");
     assert!(std::ptr::eq(
         first_payload_source,
-        std::error::Error::source(first_source_io)
+        std::error::Error::source(first_io)
             .and_then(|source| source.downcast_ref::<CustomPayloadSource>())
             .expect("original I/O error should expose the payload source"),
     ));
@@ -429,10 +433,12 @@ fn test_at_least_failure_and_recovery_retain_custom_payload_source_chain() {
         second.recovery_cause().expect("original cause").progress()
     );
     let second_io = second.raw_io_error().expect("recovery error should retain I/O cause");
-    let second_source_io = std::error::Error::source(&second)
-        .and_then(|source| source.downcast_ref::<Error>())
-        .expect("recovery source should be the original I/O error");
-    assert!(std::ptr::eq(second_io, second_source_io));
+    assert!(std::ptr::eq(
+        std::error::Error::source(&second)
+            .and_then(|source| source.downcast_ref::<TransferError>())
+            .expect("recovery source should retain the shared transfer cause"),
+        second.recovery_cause().expect("original recovery cause"),
+    ));
     let second_payload = second_io
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<CustomIoPayload>())
@@ -445,7 +451,7 @@ fn test_at_least_failure_and_recovery_retain_custom_payload_source_chain() {
     assert!(std::ptr::eq(first_payload_source, second_payload_source));
     assert!(std::ptr::eq(
         second_payload_source,
-        std::error::Error::source(second_source_io)
+        std::error::Error::source(second_io)
             .and_then(|source| source.downcast_ref::<CustomPayloadSource>())
             .expect("recovery I/O error should expose the payload source"),
     ));
