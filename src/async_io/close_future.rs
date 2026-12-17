@@ -20,6 +20,15 @@ use crate::TransferResult;
 use crate::async_io::normalize_async_drain_error;
 use crate::async_io::normalize_async_poll_error;
 
+fn collect_completed_buffer_deliveries(state: &AsyncDrainState, deliveries: &mut Vec<usize>) {
+    if state.own_complete {
+        deliveries.push(state.delivered);
+    }
+    if let Some(inner) = state.inner.as_deref() {
+        collect_completed_buffer_deliveries(inner, deliveries);
+    }
+}
+
 /// Future that drains buffered items and closes an [`AsyncClose`] output.
 ///
 /// Confirmed buffered delivery is retained across polls in this Future. If the
@@ -184,8 +193,13 @@ where
                     return TransferError::drain(close_error, TransferProgress::Exact(this.drain_state.delivered));
                 }
                 let close_progress = close_error.progress();
-                let details =
-                    TransferError::close_failure(TransferProgress::Exact(this.drain_state.delivered), close_error);
+                let mut details = TransferError::close_failure(
+                    TransferProgress::Exact(this.drain_state.delivered),
+                    close_error,
+                );
+                let mut deliveries = Vec::new();
+                collect_completed_buffer_deliveries(&this.drain_state, &mut deliveries);
+                details.restore_close_buffer_deliveries(&deliveries);
                 if close_progress == TransferProgress::Exact(0) {
                     details
                 } else {

@@ -316,6 +316,35 @@ impl TransferError {
         )
     }
 
+    /// Restores per-buffer close counts recorded by a named close operation.
+    ///
+    /// # Parameters
+    ///
+    /// - `deliveries`: Confirmed counts for buffering layers from outermost
+    ///   to innermost.
+    pub(crate) fn restore_close_buffer_deliveries(&mut self, deliveries: &[usize]) {
+        fn restore(error: &mut TransferError, deliveries: &[usize], index: &mut usize) {
+            match error {
+                TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
+                    if let Some(diagnostic) = cause
+                        .get_mut()
+                        .and_then(|source| source.downcast_mut::<CloseDiagnostic>())
+                    {
+                        if let Some(delivered) = deliveries.get(*index) {
+                            diagnostic.set_delivered(TransferProgress::Exact(*delivered));
+                            *index += 1;
+                        }
+                        restore(&mut diagnostic.cause, deliveries, index);
+                    }
+                }
+                TransferError::Drain { cause, .. } => restore(cause, deliveries, index),
+                TransferError::RecoveryRequired { .. } | TransferError::Mirror { .. } => {}
+            }
+        }
+
+        restore(self, deliveries, &mut 0);
+    }
+
     /// Marks a failure that occurred before the wrapped output was closed.
     ///
     /// # Parameters

@@ -38,3 +38,14 @@ impl Error for CloseDiagnostic {
         Some(self.cause.as_ref())
     }
 }
+
+impl CloseDiagnostic {
+    /// Replaces the drain count while preserving the close failure cause.
+    ///
+    /// # Parameters
+    ///
+    /// - `delivered`: Confirmed amount delivered by this buffering layer.
+    pub(super) fn set_delivered(&mut self, delivered: crate::TransferProgress) {
+        self.delivered = delivered;
+    }
+}
