@@ -261,6 +261,61 @@ fn test_sync_seek_tee_input_seek_failure_recovery_contract() {
 }
 
 #[test]
+fn test_sync_seek_tee_input_rejects_branch_seek_position_mismatch() {
+    let branch = MisreportSeekOutput { inner: Cursor::new(vec![b'.'; 8]), mismatches_remaining: 2 };
+    let mut input = SyncSeekTeeInput::new(Cursor::new(b"abcdef".to_vec()), branch);
+    let error = input.seek_to(SeekFrom::Start(4)).unwrap_err();
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(Some(4), error.primary_position());
+    assert_eq!(Some(3), error.branch_position());
+    assert!(error.to_string().contains("requested position 4"));
+    assert!(error.to_string().contains("reached 3"));
+    assert_eq!(4, input.inner().position());
+    assert_eq!(3, input.branch().inner.position());
+    assert_eq!(b"........", input.branch().inner.get_ref().as_slice());
+    let mut bytes = [0; 1];
+    assert_eq!(TransferProgress::Exact(0), input.read(&mut bytes).unwrap_err().progress());
+    let recovery_error = input.seek_to(SeekFrom::Start(4)).unwrap_err();
+    assert_eq!(ErrorKind::InvalidData, recovery_error.kind());
+    assert_eq!(Some(4), recovery_error.primary_position());
+    assert_eq!(Some(3), recovery_error.branch_position());
+    assert_eq!(4, input.seek_to(SeekFrom::Start(4)).unwrap());
+    input.read_exactly(&mut bytes).unwrap();
+    assert_eq!(b"e", &bytes);
+    assert_eq!(5, input.inner().position());
+    assert_eq!(5, input.branch().inner.position());
+}
+
+struct MisreportSeekOutput {
+    inner: Cursor<Vec<u8>>,
+    mismatches_remaining: usize,
+}
+
+impl Output for MisreportSeekOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
+        unsafe { Output::write_unchecked(&mut self.inner, input, index, count) }
+    }
+
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
+        Output::flush(&mut self.inner)
+    }
+}
+
+impl Seekable for MisreportSeekOutput {
+    type Unit = u8;
+
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, qubit_io::SeekError> {
+        if self.mismatches_remaining > 0 && position == SeekFrom::Start(4) {
+            self.mismatches_remaining -= 1;
+            return self.inner.seek_to(SeekFrom::Start(3));
+        }
+        self.inner.seek_to(position)
+    }
+}
+
+#[test]
 fn test_sync_seek_tee_input_rejects_safe_overreported_count() {
     let mut wrapper = SyncSeekTeeInput::new(SafeOverreportInput, ScriptedOutput::<u8>::accepting());
     let mut bytes = [0_u8; 2];

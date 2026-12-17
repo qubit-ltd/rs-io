@@ -454,6 +454,61 @@ fn test_tee_output_seek_failure_recovery_contract() {
 }
 
 #[test]
+fn test_tee_output_rejects_branch_seek_position_mismatch() {
+    let branch = MisreportSeekOutput { inner: Cursor::new(vec![b'.'; 8]), mismatches_remaining: 2 };
+    let mut output = TeeOutput::new(Cursor::new(vec![b'.'; 8]), branch);
+    let error = output.seek_to(SeekFrom::Start(4)).unwrap_err();
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(Some(4), error.primary_position());
+    assert_eq!(Some(3), error.branch_position());
+    assert!(error.to_string().contains("requested position 4"));
+    assert!(error.to_string().contains("reached 3"));
+    assert_eq!(4, output.inner().position());
+    assert_eq!(3, output.branch().inner.position());
+    assert_eq!(b"........", output.branch().inner.get_ref().as_slice());
+    assert_eq!(TransferProgress::Exact(0), output.write(b"x").unwrap_err().progress());
+    let recovery_error = output.seek_to(SeekFrom::Start(4)).unwrap_err();
+    assert_eq!(ErrorKind::InvalidData, recovery_error.kind());
+    assert_eq!(Some(4), recovery_error.primary_position());
+    assert_eq!(Some(3), recovery_error.branch_position());
+    assert_eq!(4, output.seek_to(SeekFrom::Start(4)).unwrap());
+    output.write_fully(b"y").unwrap();
+    assert_eq!(5, output.inner().position());
+    assert_eq!(5, output.branch().inner.position());
+    assert_eq!(b"....y...", output.inner().get_ref().as_slice());
+    assert_eq!(b"....y...", output.branch().inner.get_ref().as_slice());
+}
+
+struct MisreportSeekOutput {
+    inner: Cursor<Vec<u8>>,
+    mismatches_remaining: usize,
+}
+
+impl Output for MisreportSeekOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
+        unsafe { Output::write_unchecked(&mut self.inner, input, index, count) }
+    }
+
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
+        Output::flush(&mut self.inner)
+    }
+}
+
+impl Seekable for MisreportSeekOutput {
+    type Unit = u8;
+
+    fn seek_to(&mut self, position: SeekFrom) -> Result<u64, qubit_io::SeekError> {
+        if self.mismatches_remaining > 0 && position == SeekFrom::Start(4) {
+            self.mismatches_remaining -= 1;
+            return self.inner.seek_to(SeekFrom::Start(3));
+        }
+        self.inner.seek_to(position)
+    }
+}
+
+#[test]
 fn test_tee_output_rejects_safe_overreported_count() {
     let mut wrapper = TeeOutput::new(SafeOverreportOutput, ScriptedOutput::<u8>::accepting());
     let error = unsafe { Output::write_unchecked(&mut wrapper, b"abcd", 1, 2) }.unwrap_err();
