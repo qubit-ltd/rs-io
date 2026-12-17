@@ -175,6 +175,9 @@ where
         let result = this.output.as_mut().poll_close(cx).map(|result| {
             result.map_err(|error| {
                 let close_error = normalize_async_poll_error(error);
+                if close_error.is_pre_close_failure() {
+                    return TransferError::drain(close_error, TransferProgress::Exact(this.delivered));
+                }
                 let close_progress = close_error.progress();
                 let details = TransferError::close_failure(TransferProgress::Exact(this.delivered), close_error);
                 if close_progress == TransferProgress::Exact(0) {

@@ -1639,8 +1639,15 @@ fn test_double_layer_bare_close_skips_close_after_zero_progress_drain() {
 }
 
 #[test]
-fn test_counted_named_close_skips_close_after_zero_progress_drain() {
-    let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(1), DrainStep::Accept(0)], false, false);
+fn test_counted_named_close_skips_close_after_nested_pre_close_drain_failure() {
+    let (inner, state) = drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Error(io::Error::new(io::ErrorKind::BrokenPipe, "inner drain failed")),
+        ],
+        false,
+        false,
+    );
     let inner_buffered = AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8);
     let buffered = AsyncBufferedOutput::with_capacity(inner_buffered, 8);
     let mut output = Box::pin(AsyncCountingOutput::new(buffered));
@@ -1659,11 +1666,28 @@ fn test_counted_named_close_skips_close_after_zero_progress_drain() {
     };
 
     assert_eq!(3, output.as_ref().get_ref().items_written());
+    assert!(matches!(
+        &error,
+        TransferError::Drain {
+            progress: TransferProgress::Exact(0),
+            ..
+        }
+    ));
     assert!(error.close_details().is_none());
     assert_eq!(b"a", state.borrow().written.as_slice());
     assert_eq!(b"bc", output.as_ref().get_ref().inner().inner().inner().pending());
     assert_eq!(2, state.borrow().write_calls);
     assert_eq!(0, state.borrow().close_calls);
+    let mut source = std::error::Error::source(&error);
+    let mut inner_drain_progress = None;
+    while let Some(cause) = source {
+        if let Some(TransferError::Drain { progress, .. }) = cause.downcast_ref::<TransferError>() {
+            inner_drain_progress = Some(*progress);
+            break;
+        }
+        source = cause.source();
+    }
+    assert_eq!(Some(TransferProgress::Exact(1)), inner_drain_progress);
 }
 
 #[test]
