@@ -913,6 +913,18 @@ mod tests {
 
     #[test]
     fn test_close_details_reads_drain_progress_from_shared_cause() {
+        let direct_close = TransferError::close_failure(
+            TransferProgress::Exact(2),
+            TransferError::from_io(Error::other("direct close failed"), TransferProgress::Exact(0)),
+        );
+        let close_io = StdError::source(&direct_close)
+            .and_then(|source| source.downcast_ref::<Error>())
+            .expect("close error retains its I/O wrapper");
+        assert_eq!("direct close failed", close_io.to_string());
+        let diagnostic = StdError::source(close_io).expect("close diagnostic is an error source");
+        assert_eq!("direct close failed", diagnostic.to_string());
+        assert!(StdError::source(diagnostic).is_some());
+
         let close_failure = TransferError::from_io(Error::other("close failed"), TransferProgress::Exact(0));
         let details = TransferError::drain(close_failure, TransferProgress::AtLeast(3));
         let close_error = TransferError::from_shared_cause(Arc::new(details), TransferProgress::Exact(0));
