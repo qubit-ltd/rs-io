@@ -200,11 +200,15 @@ where
                     return TransferError::drain(close_error, TransferProgress::Exact(this.drain_state.delivered));
                 }
                 let close_progress = close_error.progress();
-                let mut details =
-                    TransferError::close_failure(TransferProgress::Exact(this.drain_state.delivered), close_error);
                 let mut deliveries = Vec::new();
                 collect_completed_buffer_deliveries(&this.drain_state, &mut deliveries);
-                details.restore_close_buffer_deliveries(&deliveries);
+                let mut close_error = close_error;
+                close_error.restore_close_buffer_deliveries(&deliveries);
+                let delivered = deliveries
+                    .first()
+                    .copied()
+                    .unwrap_or(this.drain_state.delivered);
+                let details = TransferError::close_failure(TransferProgress::Exact(delivered), close_error);
                 if close_progress == TransferProgress::Exact(0) {
                     details
                 } else {
