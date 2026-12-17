@@ -385,14 +385,15 @@ where
     /// Returns the wrapped output and the recovery state holding items in
     /// logical write order. `Pending` means the retained buffered window is
     /// the exact unsent suffix after a normally returned operation with valid
-    /// `Exact` progress, including a direct `WriteZero` with `Exact(0)` or a wrapper-generated `WriteZero`
-    /// after a drain made no further progress. Valid partial `Exact` progress
-    /// removes its confirmed prefix and leaves the exact suffix pending. A
-    /// large write delegated directly to the inner output is not stored in the
-    /// returned buffer; its source slice remains the caller's responsibility.
-    /// `AtLeast` progress, an impossible write count, or an unwind during a
-    /// write, flush, position query, or seek yields `Indeterminate` and requires
-    /// reconciliation before replay, even if the returned buffer is empty.
+    /// `Exact` progress, including a direct `WriteZero` with `Exact(0)` or a
+    /// wrapper-generated `WriteZero` after a drain made no further progress.
+    /// Valid partial `Exact` progress removes its confirmed prefix and leaves
+    /// the exact suffix pending. A large write delegated directly to the inner
+    /// output is not stored in the returned buffer; its source slice remains
+    /// the caller's responsibility. `AtLeast` progress, an impossible write
+    /// count, or an unwind during a write, flush, position query, or seek
+    /// yields `Indeterminate` and requires reconciliation before replay, even
+    /// if the returned buffer is empty.
     #[inline]
     #[must_use = "the returned inner output and pending buffer must be handled"]
     pub fn into_parts(self) -> (O, BufferedOutputRecovery<O::Item>) {

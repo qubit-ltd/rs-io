@@ -415,10 +415,7 @@ fn test_mirror_indeterminate_failure_preserves_each_branch_through_recovery() {
     assert_eq!(primary_kind, recovery.primary_error().unwrap().kind());
     assert_eq!(ErrorKind::BrokenPipe, recovery.branch_error().unwrap().kind());
     let recovery_primary_io = recovery.primary_error().unwrap().raw_io_error().unwrap();
-    assert_eq!(
-        primary_code,
-        recovery_primary_io.raw_os_error()
-    );
+    assert_eq!(primary_code, recovery_primary_io.raw_os_error());
     assert!(std::ptr::eq(primary_io, recovery_primary_io));
     let recovery_payload = recovery
         .branch_error()

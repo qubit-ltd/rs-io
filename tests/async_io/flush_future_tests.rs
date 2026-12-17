@@ -95,8 +95,7 @@ impl AsyncOutput for ShortThenZeroFlushOutput {
         let this = self.get_mut();
         let accepted = if this.calls == 0 { count.min(1) } else { 0 };
         this.calls += 1;
-        this.written
-            .extend_from_slice(&input[index..index + accepted]);
+        this.written.extend_from_slice(&input[index..index + accepted]);
         Poll::Ready(Ok(accepted))
     }
 

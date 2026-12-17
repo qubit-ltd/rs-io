@@ -92,7 +92,11 @@ fn test_async_recovery_preserves_drain_payload_and_pending_suffix() {
         Poll::Ready(Err(error)) => error,
         other => panic!("latched recovery should reject another drain: {other:?}"),
     };
-    assert!(recovery.recovery_cause().is_some_and(|cause| error_chain_has_payload(cause)));
+    assert!(
+        recovery
+            .recovery_cause()
+            .is_some_and(|cause| error_chain_has_payload(cause))
+    );
     assert_eq!(calls, state.borrow().write_calls);
     assert_eq!(b"bc", output.as_ref().get_ref().pending());
 }
@@ -133,7 +137,7 @@ fn test_async_recovery_preserves_direct_write_system_code() {
     let inner = SystemCodeOutput {
         calls: Rc::clone(&calls),
     };
-    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 4));
+    let mut output = std::pin::pin!(AsyncBufferedOutput::with_capacity(inner, 4));
     let mut cx = context();
     let first = unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"large", 0, 5) };
     let first = match first {
@@ -145,7 +149,11 @@ fn test_async_recovery_preserves_direct_write_system_code() {
         Poll::Ready(Err(error)) => error,
         other => panic!("latched recovery should reject another write: {other:?}"),
     };
-    assert!(recovery.recovery_cause().is_some_and(|cause| error_chain_has_system_code(cause, 13)));
+    assert!(
+        recovery
+            .recovery_cause()
+            .is_some_and(|cause| error_chain_has_system_code(cause, 13))
+    );
     assert_eq!(1, calls.get());
 }
 
@@ -445,19 +453,12 @@ fn test_flush_future_accumulates_buffer_drain_across_pending() {
 
 #[test]
 fn test_nested_flush_preserves_inner_confirmed_progress() {
-    let (inner, state) = drain_accounting_output(
-        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
-        false,
-        false,
-    );
+    let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(1), DrainStep::Accept(0)], false, false);
     let inner = *Pin::into_inner(inner);
     let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
     let mut cx = context();
     assert!(matches!(
-        unsafe {
-            Pin::new(output.as_mut().get_mut().inner_mut())
-                .poll_write_unchecked(&mut cx, b"abc", 0, 3)
-        },
+        unsafe { Pin::new(output.as_mut().get_mut().inner_mut()).poll_write_unchecked(&mut cx, b"abc", 0, 3) },
         Poll::Ready(Ok(3))
     ));
 
@@ -483,10 +484,7 @@ fn test_nested_flush_preserves_unknown_inner_effect_lower_bound() {
     let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
     let mut cx = context();
     assert!(matches!(
-        unsafe {
-            Pin::new(output.as_mut().get_mut().inner_mut())
-                .poll_write_unchecked(&mut cx, b"abc", 0, 3)
-        },
+        unsafe { Pin::new(output.as_mut().get_mut().inner_mut()).poll_write_unchecked(&mut cx, b"abc", 0, 3) },
         Poll::Ready(Ok(3))
     ));
 
@@ -503,17 +501,12 @@ fn test_nested_flush_preserves_unknown_inner_effect_lower_bound() {
 
 #[test]
 fn test_nested_flush_uses_local_progress_and_keeps_inner_diagnostic() {
-    let (inner, state) = drain_accounting_output(
-        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
-        false,
-        false,
-    );
+    let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(1), DrainStep::Accept(0)], false, false);
     let inner = *Pin::into_inner(inner);
     let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
     let mut cx = context();
     assert!(matches!(
-        Pin::new(output.as_mut().get_mut().inner_mut())
-            .poll_write(&mut cx, b"z"),
+        Pin::new(output.as_mut().get_mut().inner_mut()).poll_write(&mut cx, b"z"),
         Poll::Ready(Ok(1))
     ));
     assert!(matches!(
@@ -535,11 +528,7 @@ fn test_nested_flush_uses_local_progress_and_keeps_inner_diagnostic() {
 
 #[test]
 fn test_nested_flush_future_does_not_count_the_same_batch_twice() {
-    let (inner, state) = drain_accounting_output(
-        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
-        false,
-        false,
-    );
+    let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(1), DrainStep::Accept(0)], false, false);
     let inner = *Pin::into_inner(inner);
     let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
     let mut cx = context();
@@ -1627,11 +1616,7 @@ fn test_bare_close_reports_drain_failure_as_nested_drain_progress() {
 
 #[test]
 fn test_double_layer_bare_close_skips_close_after_zero_progress_drain() {
-    let (inner, state) = drain_accounting_output(
-        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
-        false,
-        false,
-    );
+    let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(1), DrainStep::Accept(0)], false, false);
     let mut output = std::pin::pin!(AsyncBufferedOutput::with_capacity(
         AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8),
         8,
@@ -1655,11 +1640,7 @@ fn test_double_layer_bare_close_skips_close_after_zero_progress_drain() {
 
 #[test]
 fn test_counted_named_close_skips_close_after_zero_progress_drain() {
-    let (inner, state) = drain_accounting_output(
-        vec![DrainStep::Accept(1), DrainStep::Accept(0)],
-        false,
-        false,
-    );
+    let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(1), DrainStep::Accept(0)], false, false);
     let inner_buffered = AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8);
     let buffered = AsyncBufferedOutput::with_capacity(inner_buffered, 8);
     let mut output = Box::pin(AsyncCountingOutput::new(buffered));
@@ -1669,20 +1650,18 @@ fn test_counted_named_close_skips_close_after_zero_progress_drain() {
     ));
 
     let future = output.as_mut().get_mut().close_async();
-    let mut future = std::pin::pin!(future);
-    let error = match Future::poll(future.as_mut(), &mut context()) {
-        Poll::Ready(Err(error)) => error,
-        other => panic!("counted named close should report its drain failure: {other:?}"),
+    let error = {
+        let mut future = std::pin::pin!(future);
+        match Future::poll(future.as_mut(), &mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("counted named close should report its drain failure: {other:?}"),
+        }
     };
-    drop(future);
 
     assert_eq!(3, output.as_ref().get_ref().items_written());
     assert!(error.close_details().is_none());
     assert_eq!(b"a", state.borrow().written.as_slice());
-    assert_eq!(
-        b"bc",
-        output.as_ref().get_ref().inner().inner().inner().pending()
-    );
+    assert_eq!(b"bc", output.as_ref().get_ref().inner().inner().inner().pending());
     assert_eq!(2, state.borrow().write_calls);
     assert_eq!(0, state.borrow().close_calls);
 }

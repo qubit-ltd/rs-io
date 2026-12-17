@@ -12,7 +12,8 @@ use std::fmt::Formatter;
 
 use super::TransferError;
 
-/// Retains an inner flush failure and identifies progress shared with a drain hook.
+/// Retains an inner flush failure and identifies progress shared with a drain
+/// hook.
 #[derive(Debug)]
 pub(super) struct FlushDiagnostic {
     /// Structured failure returned by the wrapped output.
@@ -23,6 +24,14 @@ pub(super) struct FlushDiagnostic {
 
 impl Display for FlushDiagnostic {
     /// Formats the retained structured failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `formatter`: Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// The formatter result.
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         Display::fmt(self.cause.as_ref(), formatter)
     }
@@ -30,6 +39,10 @@ impl Display for FlushDiagnostic {
 
 impl Error for FlushDiagnostic {
     /// Returns the retained structured failure.
+    ///
+    /// # Returns
+    ///
+    /// The retained failure as an error source.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.cause.as_ref())
     }

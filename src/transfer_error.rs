@@ -317,30 +317,41 @@ impl TransferError {
     }
 
     /// Marks a failure that occurred before the wrapped output was closed.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Structured error that prevented the close operation.
+    ///
+    /// # Returns
+    ///
+    /// A zero-progress error retaining the pre-close failure.
     pub(crate) fn pre_close_failure(cause: Self) -> Self {
         let kind = cause.kind();
         Self::from_io(
-            io::Error::new(kind, PreCloseDiagnostic(Box::new(cause))),
+            io::Error::new(kind, PreCloseDiagnostic { cause: Box::new(cause) }),
             TransferProgress::Exact(0),
         )
     }
 
+    /// Reports whether this error contains a failure from before close.
+    ///
+    /// # Returns
+    ///
+    /// `true` when a nested cause marks a pre-close failure.
     fn is_pre_close_failure(&self) -> bool {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                .get_ref()
-                .is_some_and(|source| {
-                    source.downcast_ref::<PreCloseDiagnostic>().is_some()
-                        || source
-                            .downcast_ref::<TransferErrorCause>()
-                            .is_some_and(|source| source.leaf().is_pre_close_failure())
-                }),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause.get_ref().is_some_and(|source| {
+                source.downcast_ref::<PreCloseDiagnostic>().is_some()
+                    || source
+                        .downcast_ref::<TransferErrorCause>()
+                        .is_some_and(|source| source.leaf().is_pre_close_failure())
+            }),
             Self::Drain { cause, .. } => cause.is_pre_close_failure(),
             Self::RecoveryRequired { cause, .. } => cause.is_pre_close_failure(),
-            Self::Mirror { primary, branch, .. } => primary
-                .as_deref()
-                .is_some_and(Self::is_pre_close_failure)
-                || branch.as_deref().is_some_and(Self::is_pre_close_failure),
+            Self::Mirror { primary, branch, .. } => {
+                primary.as_deref().is_some_and(Self::is_pre_close_failure)
+                    || branch.as_deref().is_some_and(Self::is_pre_close_failure)
+            }
         }
     }
 
@@ -398,11 +409,18 @@ impl TransferError {
     }
 
     /// Wraps an inner flush failure with progress and overlap metadata.
-    pub(crate) fn flush_with_diagnostic(
-        cause: Self,
-        progress: TransferProgress,
-        overlaps_delivered: bool,
-    ) -> Self {
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Structured failure returned by the inner flush.
+    /// - `progress`: Confirmed progress associated with the failure.
+    /// - `overlaps_delivered`: Whether that progress overlaps a drain-hook
+    ///   count.
+    ///
+    /// # Returns
+    ///
+    /// A flush error retaining the inner failure and overlap state.
+    pub(crate) fn flush_with_diagnostic(cause: Self, progress: TransferProgress, overlaps_delivered: bool) -> Self {
         let kind = cause.kind();
         Self::flush(
             io::Error::new(
@@ -425,10 +443,10 @@ impl TransferError {
                 .is_some_and(|diagnostic| diagnostic.overlaps_delivered),
             Self::Drain { cause, .. } => cause.flush_overlaps_delivered(),
             Self::RecoveryRequired { cause, .. } => cause.flush_overlaps_delivered(),
-            Self::Mirror { primary, branch, .. } => primary
-                .as_deref()
-                .is_some_and(Self::flush_overlaps_delivered)
-                || branch.as_deref().is_some_and(Self::flush_overlaps_delivered),
+            Self::Mirror { primary, branch, .. } => {
+                primary.as_deref().is_some_and(Self::flush_overlaps_delivered)
+                    || branch.as_deref().is_some_and(Self::flush_overlaps_delivered)
+            }
         }
     }
 

@@ -927,9 +927,10 @@ where
             Poll::Ready(Err(error)) => {
                 let progress = error.progress();
                 let drain = TransferError::drain(error, progress);
-                return Poll::Ready(Err(TransferError::pre_close_failure(
-                    TransferError::from_shared_cause(Arc::new(drain), TransferProgress::Exact(0)),
-                )));
+                return Poll::Ready(Err(TransferError::pre_close_failure(TransferError::from_shared_cause(
+                    Arc::new(drain),
+                    TransferProgress::Exact(0),
+                ))));
             }
             Poll::Pending => return Poll::Pending,
         }
