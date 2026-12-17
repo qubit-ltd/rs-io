@@ -224,6 +224,118 @@ fn test_absolute_seek_recovers_after_uncertain_direct_read() {
     assert_eq!(2, input.inner().calls);
 }
 
+struct OverreportedErrorInput {
+    calls: usize,
+    position: usize,
+}
+
+impl Input for OverreportedErrorInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        let read = count.min(b"abcd".len().saturating_sub(self.position));
+        output[index..index + read].copy_from_slice(&b"abcd"[self.position..self.position + read]);
+        self.position += read;
+        Ok(read)
+    }
+
+    unsafe fn read_fully_unchecked(&mut self, _output: &mut [u8], _index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            return Err(TransferError::from_io(
+                Error::other("overreported direct read"),
+                TransferProgress::Exact(count + 1),
+            ));
+        }
+        Ok(0)
+    }
+}
+
+impl Seekable for OverreportedErrorInput {
+    type Unit = u8;
+
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
+        let SeekFrom::Start(position) = position else {
+            return Err(SeekError::primary(Error::new(ErrorKind::InvalidInput, "absolute seek required"), None, None));
+        };
+        self.position = position as usize;
+        Ok(position)
+    }
+}
+
+#[test]
+fn test_direct_overreported_error_latches_position_until_absolute_seek() {
+    for (capacity, requested) in [(2, 2), (2, 3)] {
+        let inner = OverreportedErrorInput { calls: 0, position: 0 };
+        let mut input = BufferedInput::with_capacity(inner, capacity);
+        let error = input
+            .read_fully(&mut vec![0; requested])
+            .expect_err("overreported exact progress should be rejected");
+
+        assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(TransferProgress::AtLeast(0), error.progress());
+        assert!(StdError::source(&error)
+            .and_then(StdError::source)
+            .is_some_and(|source| source.to_string().contains("overreported direct read")));
+        assert_eq!(
+            ErrorKind::InvalidData,
+            input
+                .read(&mut [0])
+                .expect_err("latched position should reject subsequent reads")
+                .kind()
+        );
+        assert_eq!(1, input.inner().calls);
+
+        input.seek_to(SeekFrom::Start(0)).expect("absolute seek should recover");
+        let mut output = [0; 1];
+        assert_eq!(1, input.read(&mut output).expect("read should resume after recovery"));
+        assert_eq!([b'a'], output);
+    }
+}
+
+struct PartialExactErrorInput {
+    calls: usize,
+}
+
+impl Input for PartialExactErrorInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        panic!("large direct read should use read_fully_unchecked")
+    }
+
+    unsafe fn read_fully_unchecked(&mut self, output: &mut [u8], index: usize, _count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            output[index] = b'a';
+            return Err(TransferError::from_io(
+                Error::other("partial direct read"),
+                TransferProgress::Exact(1),
+            ));
+        }
+        Ok(0)
+    }
+}
+
+#[test]
+fn test_direct_partial_exact_error_progress_remains_valid() {
+    let mut input = BufferedInput::with_capacity(PartialExactErrorInput { calls: 0 }, 2);
+    let mut output = [0; 2];
+    let error = input.read_fully(&mut output).expect_err("source should return its partial error");
+
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!([b'a', 0], output);
+    assert_eq!(
+        0,
+        input
+            .read_fully(&mut [0; 2])
+            .expect("exact progress does not invalidate position")
+    );
+    assert_eq!(2, input.inner().calls);
+}
+
 #[test]
 fn test_buffered_input_try_with_capacity_reports_allocation_failure() {
     let input = Cursor::new(Vec::<u8>::new());

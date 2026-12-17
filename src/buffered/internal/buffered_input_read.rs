@@ -449,7 +449,7 @@ unsafe fn read_direct_fully<T>(
                 return Ok(read);
             }
             Err(error) if error.is_retryable_interrupted() => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.with_accumulated_progress(0, count)),
         }
     }
 }
