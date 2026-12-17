@@ -893,7 +893,7 @@ where
         let mut delivered = 0;
         match self.as_mut().poll_drain_pending(cx, &mut delivered) {
             Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error.with_flush_overlap())),
             Poll::Pending => return Poll::Pending,
         }
         // SAFETY: The pinned wrapper never moves `inner`.
@@ -903,9 +903,18 @@ where
             Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(error)) => {
                 let error = normalize_async_transfer_error(error);
-                Poll::Ready(Err(TransferError::flush(
-                    Error::new(error.kind(), error),
-                    TransferProgress::Exact(delivered),
+                let progress = if delivered == 0 {
+                    error.progress()
+                } else if matches!(error.progress(), TransferProgress::AtLeast(_)) {
+                    TransferProgress::AtLeast(delivered)
+                } else {
+                    TransferProgress::Exact(delivered)
+                };
+                let overlaps_delivered = delivered > 0 || error.flush_overlaps_delivered();
+                Poll::Ready(Err(TransferError::flush_with_diagnostic(
+                    error,
+                    progress,
+                    overlaps_delivered,
                 )))
             }
             Poll::Pending => Poll::Pending,

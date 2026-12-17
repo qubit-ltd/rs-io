@@ -77,6 +77,61 @@ use super::support_tests::DrainTrackingOutput;
 use super::support_tests::ForbiddenErrorOutput;
 use super::support_tests::TestOutput;
 
+struct ShortThenZeroFlushOutput {
+    calls: usize,
+    written: Vec<u8>,
+}
+
+impl AsyncOutput for ShortThenZeroFlushOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        input: &[u8],
+        index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        let accepted = if this.calls == 0 { count.min(1) } else { 0 };
+        this.calls += 1;
+        this.written
+            .extend_from_slice(&input[index..index + accepted]);
+        Poll::Ready(Ok(accepted))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_nested_flush_future_counts_delivered_batch_once() {
+    let bottom = ShortThenZeroFlushOutput {
+        calls: 0,
+        written: Vec::new(),
+    };
+    let inner = AsyncBufferedOutput::with_capacity(bottom, 8);
+    let mut output = AsyncBufferedOutput::with_capacity(inner, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("nested flush should fail after a short write: {other:?}"),
+    };
+
+    assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!(b"a", output.inner().inner().written.as_slice());
+    assert!(output.pending().is_empty());
+    assert_eq!(b"bc", output.inner().pending());
+}
+
 #[test]
 fn test_flush_future_type_is_public() {
     assert!(type_name::<FlushFuture<'static, TestOutput>>().contains("FlushFuture"));
