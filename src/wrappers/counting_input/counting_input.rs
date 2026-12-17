@@ -20,10 +20,14 @@ use crate::traits::validate_read_count;
 
 /// Input wrapper that counts successfully returned items.
 ///
-/// Failed reads add their confirmed prefix to the counter. An unknown stream
-/// position, including an overreported count, is latched; recover the input
-/// externally and rebuild the wrapper before reading again. The counter
-/// saturates at [`u64::MAX`].
+/// Failed reads add their confirmed prefix to the counter, including when the
+/// error reports only an [`AtLeast`](crate::TransferProgress::AtLeast) lower
+/// bound. An unknown stream position, including an overreported count, is
+/// latched and further reads fail until recovery. Use
+/// [`into_inner`](Self::into_inner) to take the input, reconcile its position
+/// using the error's progress, then rebuild the wrapper before reading again;
+/// retain this wrapper's count separately if it is needed after rebuilding.
+/// The counter saturates at [`u64::MAX`].
 ///
 /// # Type Parameters
 ///
