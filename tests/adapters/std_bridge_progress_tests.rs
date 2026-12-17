@@ -285,3 +285,170 @@ fn test_std_write_into_parts_returns_deferred_error_without_io() {
     let transfer_error = pending_error.expect("pending error must be recoverable");
     assert_eq!(TransferProgress::Exact(2), transfer_error.progress());
 }
+
+struct NestedInterruptedInput {
+    calls: usize,
+}
+
+impl NestedInterruptedInput {
+    fn failure() -> TransferError {
+        TransferError::drain(
+            TransferError::from_io(Error::new(ErrorKind::Interrupted, "nested read interrupt"), TransferProgress::Exact(0)),
+            TransferProgress::Exact(0),
+        )
+    }
+}
+
+impl Input for NestedInterruptedInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        Err(Self::failure())
+    }
+
+    fn read_vectored(&mut self, _buffers: &mut [&mut [u8]]) -> TransferResult<usize> {
+        self.calls += 1;
+        Err(Self::failure())
+    }
+}
+
+unsafe impl ExactReadProgress for NestedInterruptedInput {}
+
+struct PrefixInterruptedInput {
+    calls: usize,
+}
+
+impl Input for PrefixInterruptedInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        let accepted = count.min(1);
+        output[index..index + accepted].copy_from_slice(b"a");
+        Err(TransferError::from_io(
+            Error::new(ErrorKind::Interrupted, "deferred read interrupt"),
+            TransferProgress::Exact(accepted),
+        ))
+    }
+}
+
+unsafe impl ExactReadProgress for PrefixInterruptedInput {}
+
+struct PrefixInterruptedOutput {
+    calls: usize,
+    accepted: Vec<u8>,
+}
+
+impl Output for PrefixInterruptedOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        let accepted = count.min(1);
+        self.accepted.extend_from_slice(&input[index..index + accepted]);
+        Err(TransferError::from_io(
+            Error::new(ErrorKind::Interrupted, "deferred write interrupt"),
+            TransferProgress::Exact(accepted),
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+unsafe impl ExactWriteProgress for PrefixInterruptedOutput {}
+
+fn assert_non_retryable_interruption(error: &Error, message: &str) {
+    assert_eq!(ErrorKind::Other, error.kind());
+    let transfer_error = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<TransferError>())
+        .expect("standard I/O error must retain its structured transfer error");
+    let raw_error = transfer_error.raw_io_error().expect("original I/O error must remain in the chain");
+    assert_eq!(message, raw_error.to_string());
+    assert_eq!(ErrorKind::Interrupted, raw_error.kind());
+}
+
+#[test]
+fn test_std_read_scalar_nested_interruption_is_not_retryable() {
+    let mut reader = StdRead::new(NestedInterruptedInput { calls: 0 });
+    let error = Read::read(&mut reader, &mut [0; 1]).unwrap_err();
+
+    assert_non_retryable_interruption(&error, "nested read interrupt");
+    assert_eq!(1, reader.get_ref().calls);
+}
+
+#[test]
+fn test_std_read_vectored_nested_interruption_is_not_retryable() {
+    let mut reader = StdRead::new(NestedInterruptedInput { calls: 0 });
+    let mut first = [0; 1];
+    let mut second = [0; 1];
+    let error = Read::read_vectored(
+        &mut reader,
+        &mut [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)],
+    )
+    .unwrap_err();
+
+    assert_non_retryable_interruption(&error, "nested read interrupt");
+    assert_eq!(1, reader.get_ref().calls);
+}
+
+#[test]
+fn test_read_exact_does_not_retry_interruption_after_prefix() {
+    let mut reader = StdRead::new(PrefixInterruptedInput { calls: 0 });
+    let mut output = [0; 2];
+    let error = Read::read_exact(&mut reader, &mut output).unwrap_err();
+
+    assert_non_retryable_interruption(&error, "deferred read interrupt");
+    assert_eq!(b"a\0", &output);
+    assert_eq!(1, reader.get_ref().calls);
+}
+
+#[test]
+fn test_write_all_does_not_retry_interruption_after_prefix() {
+    let mut writer = StdWrite::new(PrefixInterruptedOutput {
+        calls: 0,
+        accepted: Vec::new(),
+    });
+    let error = Write::write_all(&mut writer, b"ab").unwrap_err();
+
+    assert_non_retryable_interruption(&error, "deferred write interrupt");
+    assert_eq!(b"a", writer.get_ref().accepted.as_slice());
+    assert_eq!(1, writer.get_ref().calls);
+}
+
+struct RetryInterruptedInput {
+    calls: usize,
+}
+
+impl Input for RetryInterruptedInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            return Err(TransferError::from_io(
+                Error::new(ErrorKind::Interrupted, "ordinary read interrupt"),
+                TransferProgress::Exact(0),
+            ));
+        }
+        let read = count.min(1);
+        output[index..index + read].copy_from_slice(b"a");
+        Ok(read)
+    }
+}
+
+unsafe impl ExactReadProgress for RetryInterruptedInput {}
+
+#[test]
+fn test_read_exact_retains_standard_retry_for_ordinary_zero_progress_interruption() {
+    let mut reader = StdRead::new(RetryInterruptedInput { calls: 0 });
+    let mut output = [0; 1];
+
+    Read::read_exact(&mut reader, &mut output).unwrap();
+
+    assert_eq!(b"a", &output);
+    assert_eq!(2, reader.get_ref().calls);
+}
