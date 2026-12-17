@@ -206,12 +206,62 @@ struct AtLeastFailureOnceSink {
 
 struct RawOsAtLeastFailureSink;
 
+#[derive(Debug)]
+struct CustomIoPayload {
+    source: CustomPayloadSource,
+}
+
+#[derive(Debug)]
+struct CustomPayloadSource;
+
+impl std::fmt::Display for CustomPayloadSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("custom payload source")
+    }
+}
+
+impl std::error::Error for CustomPayloadSource {}
+
+impl std::fmt::Display for CustomIoPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("custom lower-level payload")
+    }
+}
+
+impl std::error::Error for CustomIoPayload {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+struct CustomPayloadAtLeastFailureSink;
+
 impl Output for RawOsAtLeastFailureSink {
     type Item = u8;
 
     unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
         Err(TransferError::from_io(
             Error::from_raw_os_error(5),
+            TransferProgress::AtLeast(2),
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+impl Output for CustomPayloadAtLeastFailureSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        Err(TransferError::from_io(
+            Error::new(
+                ErrorKind::Other,
+                CustomIoPayload {
+                    source: CustomPayloadSource,
+                },
+            ),
             TransferProgress::AtLeast(2),
         ))
     }
@@ -311,6 +361,66 @@ fn test_at_least_failure_and_recovery_share_original_io_cause() {
     assert_eq!(Some(5), second_io.raw_os_error());
     assert!(matches!(second, TransferError::RecoveryRequired { .. }));
     assert!(std::ptr::eq(first_io, second_io));
+}
+
+fn custom_payload_in_source_chain<'a>(
+    mut error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a CustomIoPayload> {
+    loop {
+        if let Some(payload) = error.downcast_ref::<CustomIoPayload>() {
+            return Some(payload);
+        }
+        error = error.source()?;
+    }
+}
+
+#[test]
+fn test_at_least_failure_and_recovery_retain_custom_payload_source_chain() {
+    let mut output = BufferedOutput::with_capacity(CustomPayloadAtLeastFailureSink, 8);
+    output.write_fully(b"abcde").expect("input should buffer");
+
+    let first = output.flush().expect_err("scripted write should fail");
+    assert!(matches!(
+        &first,
+        TransferError::Io { progress: TransferProgress::AtLeast(2), .. }
+    ));
+    let first_io = first.raw_io_error().expect("first error should retain I/O cause");
+    let first_payload = first_io
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<CustomIoPayload>())
+        .expect("first I/O error should retain its custom payload");
+    assert!(std::ptr::eq(
+        first_payload,
+        custom_payload_in_source_chain(&first).expect("first error chain should reach custom payload"),
+    ));
+    let first_payload_source = std::error::Error::source(first_payload)
+        .and_then(|source| source.downcast_ref::<CustomPayloadSource>())
+        .expect("first custom payload should expose its source");
+
+    let second = output.flush().expect_err("indeterminate output should reject retry");
+    assert!(matches!(
+        &second,
+        TransferError::RecoveryRequired { progress: TransferProgress::Exact(0), .. }
+    ));
+    assert_eq!(
+        TransferProgress::AtLeast(2),
+        second.recovery_cause().expect("original cause").progress()
+    );
+    let second_io = second.raw_io_error().expect("recovery error should retain I/O cause");
+    let second_payload = second_io
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<CustomIoPayload>())
+        .expect("recovery I/O error should retain the same custom payload");
+    assert!(std::ptr::eq(first_io, second_io));
+    assert!(std::ptr::eq(first_payload, second_payload));
+    assert!(std::ptr::eq(
+        first_payload,
+        custom_payload_in_source_chain(&second).expect("recovery error chain should reach custom payload"),
+    ));
+    let second_payload_source = std::error::Error::source(second_payload)
+        .and_then(|source| source.downcast_ref::<CustomPayloadSource>())
+        .expect("recovery custom payload should expose its source");
+    assert!(std::ptr::eq(first_payload_source, second_payload_source));
 }
 
 #[derive(Default)]
