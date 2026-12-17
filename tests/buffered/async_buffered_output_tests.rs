@@ -1859,8 +1859,7 @@ fn test_named_nested_close_preserves_details_after_invalid_terminal_report() {
     let mut output = std::pin::pin!(AsyncBufferedOutput::with_capacity(inner_output, 8));
     assert!(matches!(
         unsafe {
-            Pin::new(output.as_mut().get_unchecked_mut().inner_mut())
-                .poll_write_unchecked(&mut context(), b"ab", 0, 2)
+            Pin::new(output.as_mut().get_unchecked_mut().inner_mut()).poll_write_unchecked(&mut context(), b"ab", 0, 2)
         },
         Poll::Ready(Ok(2))
     ));

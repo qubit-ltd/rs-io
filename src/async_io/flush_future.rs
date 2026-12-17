@@ -183,10 +183,7 @@ where
                     .then(|| this.drain_state.legacy_terminal_delivery())
                     .flatten()
                     .filter(|_| !error.flush_has_actual_overlap());
-                let progress = if terminal_hook
-                    && independent_legacy_delivery.is_some()
-                {
-                    let delivered = independent_legacy_delivery.expect("checked above");
+                let progress = if let (true, Some(delivered)) = (terminal_hook, independent_legacy_delivery) {
                     let combined = TransferProgress::Exact(delivered)
                         .checked_add(error.progress())
                         .unwrap_or(TransferProgress::AtLeast(usize::MAX));

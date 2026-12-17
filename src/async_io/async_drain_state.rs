@@ -95,8 +95,7 @@ impl AsyncDrainState {
             .as_deref()
             .and_then(Self::legacy_terminal_delivery)
             .or_else(|| {
-                (self.layer_kind == DrainLayerKind::TerminalLegacy && self.delivered > 0)
-                    .then_some(self.delivered)
+                (self.layer_kind == DrainLayerKind::TerminalLegacy && self.delivered > 0).then_some(self.delivered)
             })
     }
 

@@ -502,7 +502,8 @@ impl TransferError {
         }
     }
 
-    /// Returns whether a flush diagnostic explicitly reports overlapping drain progress.
+    /// Returns whether a flush diagnostic explicitly reports overlapping drain
+    /// progress.
     pub(crate) fn flush_has_actual_overlap(&self) -> bool {
         match self {
             Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
