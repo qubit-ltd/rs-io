@@ -339,7 +339,12 @@ where
         buffer.clear();
         if count >= buffer.capacity() {
             // SAFETY: Forwarded from the caller.
-            let read = unsafe { inner.read_unchecked(output, output_index, count) }?;
+            let read = match unsafe { inner.read_unchecked(output, output_index, count) } {
+                Ok(read) => read,
+                Err(error) => {
+                    return Err(error.with_accumulated_progress(0, count));
+                }
+            };
             if let Err(error) = validate_read_count(read, count) {
                 return Err(TransferError::from_io(error, TransferProgress::AtLeast(0)));
             }

@@ -305,6 +305,81 @@ fn test_direct_overreported_error_latches_position_until_absolute_seek() {
     }
 }
 
+struct OverreportedReadErrorInput {
+    calls: usize,
+    position: usize,
+}
+
+impl Input for OverreportedReadErrorInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            return Err(TransferError::from_io(
+                Error::other("overreported single read"),
+                TransferProgress::Exact(count + 1),
+            ));
+        }
+        Ok(0)
+    }
+
+    unsafe fn read_fully_unchecked(
+        &mut self,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> TransferResult<usize> {
+        panic!("single read regression must use read_unchecked")
+    }
+}
+
+impl Seekable for OverreportedReadErrorInput {
+    type Unit = u8;
+
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
+        let SeekFrom::Start(position) = position else {
+            return Err(SeekError::primary(
+                Error::new(ErrorKind::InvalidInput, "absolute seek required"),
+                None,
+                None,
+            ));
+        };
+        self.position = position as usize;
+        Ok(position)
+    }
+}
+
+#[test]
+fn test_read_rejects_overreported_error_progress_and_absolute_seek_recovers() {
+    for (capacity, requested) in [(2, 2), (2, 3)] {
+        let mut input = BufferedInput::with_capacity(
+            OverreportedReadErrorInput { calls: 0, position: 0 },
+            capacity,
+        );
+        let error = input
+            .read(&mut vec![0; requested])
+            .expect_err("single read must reject overreported error progress");
+
+        assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(TransferProgress::AtLeast(0), error.progress());
+        assert!(
+            StdError::source(&error)
+                .and_then(StdError::source)
+                .is_some_and(|source| source.to_string().contains("overreported single read"))
+        );
+        assert_eq!(
+            ErrorKind::InvalidData,
+            input.read(&mut [0]).expect_err("latched position must reject reads").kind()
+        );
+        assert_eq!(1, input.inner().calls);
+
+        input.seek_to(SeekFrom::Start(0)).expect("absolute seek should recover");
+        assert_eq!(0, input.read(&mut [0; 1]).expect("read should resume after recovery"));
+        assert_eq!(2, input.inner().calls);
+    }
+}
+
 struct PartialExactErrorInput {
     calls: usize,
 }
@@ -346,6 +421,48 @@ fn test_direct_partial_exact_error_progress_remains_valid() {
             .read_fully(&mut [0; 2])
             .expect("exact progress does not invalidate position")
     );
+    assert_eq!(2, input.inner().calls);
+}
+
+struct PartialExactReadErrorInput {
+    calls: usize,
+}
+
+impl Input for PartialExactReadErrorInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, _count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            output[index] = b'a';
+            return Err(TransferError::from_io(
+                Error::other("partial exact single read"),
+                TransferProgress::Exact(1),
+            ));
+        }
+        Ok(0)
+    }
+
+    unsafe fn read_fully_unchecked(
+        &mut self,
+        _output: &mut [u8],
+        _index: usize,
+        _count: usize,
+    ) -> TransferResult<usize> {
+        panic!("single read regression must use read_unchecked")
+    }
+}
+
+#[test]
+fn test_read_preserves_legal_partial_exact_error_progress() {
+    let mut input = BufferedInput::with_capacity(PartialExactReadErrorInput { calls: 0 }, 2);
+    let mut output = [0; 2];
+    let error = input.read(&mut output).expect_err("source should return its partial error");
+
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    assert_eq!([b'a', 0], output);
+    assert_eq!(0, input.read(&mut [0; 2]).expect("exact progress keeps position known"));
     assert_eq!(2, input.inner().calls);
 }
 
