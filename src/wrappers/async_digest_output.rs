@@ -20,6 +20,7 @@ use crate::AsyncOutput;
 use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
+use crate::async_io::normalize_async_poll_error;
 use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
@@ -28,10 +29,11 @@ use crate::traits::validate_write_count;
 ///
 /// Available with the `digest` feature.
 ///
-/// Pending writes do not change the hasher. A failed poll contributes any
-/// confirmed prefix; an `AtLeast` result locks later writes until the output
-/// is reconciled. The algorithm is supplied by the caller. The digest covers
-/// transferred bytes in order, independently of transfer chunk boundaries.
+/// Pending writes and failed polls do not change the hasher. A failed poll with
+/// nonzero progress is normalized to uncertain `AtLeast(0)` progress and locks
+/// later writes until the output is reconciled. The algorithm is supplied by
+/// the caller. The digest covers transferred bytes in order, independently of
+/// transfer chunk boundaries.
 ///
 /// # Examples
 ///
@@ -334,9 +336,10 @@ where
     /// Returns an I/O error reported by the wrapped output without changing the
     /// hasher.
     ///
-    /// Confirmed prefixes from failed polls are added to the hasher. An
-    /// overreported count has unknown effects, returns `AtLeast(0)` progress,
-    /// and locks later writes until the stream and hasher are reconciled.
+    /// Nonzero progress reported with a poll error is uncertain, returns
+    /// `AtLeast(0)` progress, and locks later writes until the stream and
+    /// hasher are reconciled. An overreported successful count has the same
+    /// recovery requirement.
     ///
     /// # Safety
     ///
@@ -378,7 +381,7 @@ where
                 Poll::Ready(Ok(written))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_transfer_error(error).with_accumulated_progress(0, requested);
+                let error = normalize_async_poll_error(error).with_accumulated_progress(0, requested);
                 let progress = error.progress();
                 let confirmed = match progress {
                     TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,

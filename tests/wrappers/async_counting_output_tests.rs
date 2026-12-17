@@ -142,7 +142,8 @@ fn test_async_counting_output_rejects_nonzero_poll_error_progress() {
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(TransferProgress::AtLeast(0), error.progress());
-    assert_eq!(3, output.items_written());
+    assert!(error.to_string().contains("async partial count output"));
+    assert_eq!(0, output.items_written());
     assert_eq!(1, output.inner().calls);
 }
 

@@ -28,6 +28,7 @@ use super::digest_support_tests::NonCloneDigest;
 use super::digest_support_tests::PinnedStream;
 use super::digest_support_tests::Step;
 use super::digest_support_tests::ready;
+use super::support_tests::NonzeroProgressErrorOutput;
 use super::support_tests::SafeOverreportOutput;
 
 fn poll_error<T>(result: Poll<TransferResult<T>>) -> TransferError {
@@ -85,6 +86,25 @@ fn test_async_digest_output_pending_short_writes_errors_and_pinning() {
     // An impossible count leaves delivery indeterminate, so the wrapper must
     // not accept later writes or advance the underlying output.
     assert_eq!(b"ab", output.inner().state.borrow().bytes.as_slice());
+}
+
+#[test]
+fn test_async_digest_output_does_not_hash_nonzero_poll_error_progress() {
+    let inner = NonzeroProgressErrorOutput { calls: 0 };
+    let mut output = AsyncDigestOutput::new(inner, Sha256::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = poll_error(Pin::new(&mut output).poll_write(&mut cx, b"data"));
+
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert!(error.to_string().contains("malformed single-poll write error"));
+    assert_eq!(Sha256::digest(b""), output.digest());
+    assert_eq!(1, output.inner().calls);
+
+    let retry = poll_error(Pin::new(&mut output).poll_write(&mut cx, b"retry"));
+    assert!(retry.recovery_cause().is_some());
+    assert_eq!(Sha256::digest(b""), output.digest());
+    assert_eq!(1, output.inner().calls);
 }
 
 #[test]

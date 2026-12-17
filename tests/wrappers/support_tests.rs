@@ -11,6 +11,9 @@ use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::SeekFrom;
+use std::pin::Pin;
+use std::task::Context;
+use std::task::Poll;
 
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
@@ -21,6 +24,64 @@ use qubit_io::Seekable;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::TransferResult;
+
+/// Returns a malformed single-poll read error with uncertain progress.
+pub(crate) struct NonzeroProgressErrorInput {
+    pub(crate) calls: usize,
+}
+
+impl AsyncInput for NonzeroProgressErrorInput {
+    type Item = u8;
+
+    fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut [u8]) -> Poll<TransferResult<usize>> {
+        self.calls += 1;
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(ErrorKind::BrokenPipe, "malformed single-poll read error"),
+            TransferProgress::AtLeast(3),
+        )))
+    }
+
+    unsafe fn poll_read_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<TransferResult<usize>> {
+        panic!("safe read override must be called")
+    }
+}
+
+/// Returns a malformed single-poll write error with uncertain progress.
+pub(crate) struct NonzeroProgressErrorOutput {
+    pub(crate) calls: usize,
+}
+
+impl AsyncOutput for NonzeroProgressErrorOutput {
+    type Item = u8;
+
+    fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<TransferResult<usize>> {
+        self.calls += 1;
+        Poll::Ready(Err(TransferError::from_io(
+            Error::new(ErrorKind::BrokenPipe, "malformed single-poll write error"),
+            TransferProgress::AtLeast(3),
+        )))
+    }
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<TransferResult<usize>> {
+        panic!("safe write override must be called")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 /// Branch that fails a nonempty write with a generated error.
 pub(super) struct ErrorBranch {

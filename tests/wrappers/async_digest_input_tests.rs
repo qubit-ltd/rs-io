@@ -35,6 +35,7 @@ use super::digest_support_tests::PinnedStream;
 use super::digest_support_tests::Step;
 use super::digest_support_tests::error_kind;
 use super::digest_support_tests::ready;
+use super::support_tests::NonzeroProgressErrorInput;
 use super::support_tests::SafeOverreportInput;
 
 fn poll_error<T>(result: Poll<TransferResult<T>>) -> TransferError {
@@ -193,6 +194,26 @@ fn test_async_digest_input_pending_partial_reads_errors_and_pinning() {
     // The overreported count made further reads indeterminate; no scripted
     // success after it may advance the underlying stream.
     assert_eq!(2, input.inner().state.borrow().position);
+}
+
+#[test]
+fn test_async_digest_input_does_not_hash_nonzero_poll_error_progress() {
+    let inner = NonzeroProgressErrorInput { calls: 0 };
+    let mut input = AsyncDigestInput::new(inner, Sha256::new());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut bytes = [0_u8; 4];
+    let error = poll_error(Pin::new(&mut input).poll_read(&mut cx, &mut bytes));
+
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert!(error.to_string().contains("malformed single-poll read error"));
+    assert_eq!(Sha256::digest(b""), input.digest());
+    assert_eq!(1, input.inner().calls);
+
+    let retry = poll_error(Pin::new(&mut input).poll_read(&mut cx, &mut bytes));
+    assert!(retry.recovery_cause().is_some());
+    assert_eq!(Sha256::digest(b""), input.digest());
+    assert_eq!(1, input.inner().calls);
 }
 
 #[test]

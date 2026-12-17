@@ -52,7 +52,7 @@ impl AsyncInput for ConfirmedPrefixErrorInput {
     fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         output[..2].copy_from_slice(b"xy");
         Poll::Ready(Err(TransferError::from_io(
-            io::Error::from(io::ErrorKind::BrokenPipe),
+            io::Error::new(io::ErrorKind::BrokenPipe, "malformed checksum input poll error"),
             TransferProgress::AtLeast(2),
         )))
     }
@@ -138,17 +138,20 @@ fn test_async_checksum_input_preserves_chunks_and_skips_empty_reads() {
 }
 
 #[test]
-fn test_async_checksum_input_hashes_confirmed_prefix_from_poll_error() {
+fn test_async_checksum_input_does_not_hash_nonzero_poll_error_progress() {
     let mut input = AsyncChecksumInput::new(ConfirmedPrefixErrorInput, RecordingHasher::default());
     let mut cx = Context::from_waker(Waker::noop());
     let mut bytes = [0_u8; 3];
 
-    assert!(matches!(
-        Pin::new(&mut input).poll_read(&mut cx, &mut bytes),
-        Poll::Ready(Err(_))
-    ));
-    assert_eq!(b"xy", &bytes[..2]);
-    assert_eq!(vec![b"xy".to_vec()], input.hasher().calls);
+    let error = match Pin::new(&mut input).poll_read(&mut cx, &mut bytes) {
+        Poll::Ready(Err(error)) => error,
+        result => panic!("expected a ready error, got {result:?}"),
+    };
+
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert!(error.to_string().contains("malformed checksum input poll error"));
+    assert!(input.hasher().calls.is_empty());
 }
 #[test]
 fn test_async_checksum_input_unchecked_contract() {

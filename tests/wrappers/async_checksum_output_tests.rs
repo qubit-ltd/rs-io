@@ -135,7 +135,7 @@ fn test_async_checksum_output_preserves_chunks_and_skips_empty_writes() {
 }
 
 #[test]
-fn test_async_checksum_output_hashes_confirmed_prefix_from_poll_error() {
+fn test_async_checksum_output_does_not_hash_nonzero_poll_error_progress() {
     let mut output = AsyncChecksumOutput::new(ProgressErrorOutput { calls: 0 }, RecordingHasher::default());
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
@@ -147,7 +147,8 @@ fn test_async_checksum_output_hashes_confirmed_prefix_from_poll_error() {
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(TransferProgress::AtLeast(0), error.progress());
-    assert_eq!(vec![b"012".to_vec()], output.hasher().calls);
+    assert!(error.to_string().contains("async partial checksum output"));
+    assert!(output.hasher().calls.is_empty());
     assert_eq!(1, output.inner().calls);
 
     let retry = Pin::new(&mut output).poll_write(&mut cx, b"retry");

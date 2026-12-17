@@ -16,12 +16,14 @@ use crate::AsyncOutput;
 use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
+use crate::async_io::normalize_async_poll_error;
 use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
 /// Asynchronous output that accepts at most a fixed number of items.
-/// Confirmed prefixes reduce the remaining limit. Unknown stream positions are
-/// latched until recovery installs a known limit and output position.
+/// Successful prefixes reduce the remaining limit. Nonzero error progress is
+/// uncertain and leaves the limit unchanged while latching the output position
+/// until recovery installs a known limit and output position.
 ///
 /// # Examples
 ///
@@ -244,7 +246,8 @@ where
     /// # Errors
     ///
     /// Returns an I/O error reported by the wrapped output without consuming
-    /// the remaining limit.
+    /// the remaining limit. Nonzero poll-error progress is normalized to
+    /// uncertain `AtLeast(0)` progress and latches the wrapper for recovery.
     ///
     /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
     /// `AtLeast(0)` progress, retains the cause and rejects later writes until
@@ -286,7 +289,7 @@ where
                 Poll::Ready(Ok(written))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_transfer_error(error).with_accumulated_progress(0, requested);
+                let error = normalize_async_poll_error(error).with_accumulated_progress(0, requested);
                 let progress = error.progress();
                 let confirmed = match progress {
                     TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,

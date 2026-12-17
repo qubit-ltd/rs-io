@@ -17,6 +17,7 @@ use crate::AsyncOutput;
 use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
+use crate::async_io::normalize_async_poll_error;
 use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
@@ -232,7 +233,8 @@ where
     /// # Errors
     ///
     /// Returns an I/O error reported by the wrapped output without changing the
-    /// count.
+    /// count. Nonzero poll-error progress is normalized to uncertain
+    /// `AtLeast(0)` progress and latches the wrapper for recovery.
     ///
     /// An overreported count returns [`std::io::ErrorKind::InvalidData`] with
     /// `AtLeast(0)` progress and locks later writes until external recovery.
@@ -275,7 +277,7 @@ where
                 Poll::Ready(Ok(written))
             }
             Poll::Ready(Err(error)) => {
-                let error = normalize_async_transfer_error(error).with_accumulated_progress(0, requested);
+                let error = normalize_async_poll_error(error).with_accumulated_progress(0, requested);
                 let progress = error.progress();
                 let confirmed = match progress {
                     TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => count,

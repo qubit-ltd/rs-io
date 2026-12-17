@@ -429,7 +429,7 @@ fn test_async_stateful_overreport_latches_limit_checksum_and_digest() {
 
 #[test]
 #[cfg(feature = "digest")]
-fn test_async_digest_applies_confirmed_prefix_from_failed_poll() {
+fn test_async_digest_does_not_apply_nonzero_poll_error_progress() {
     let mut cx = Context::from_waker(Waker::noop());
     let mut input = AsyncDigestInput::<_, Sha256>::new(ConfirmedAsyncInput, Sha256::new());
     let mut bytes = [0_u8; 3];
@@ -437,14 +437,14 @@ fn test_async_digest_applies_confirmed_prefix_from_failed_poll() {
         AsyncInput::poll_read(Pin::new(&mut input), &mut cx, &mut bytes),
         Poll::Ready(Err(_))
     ));
-    assert_eq!(Sha256::digest(b"xy"), input.digest());
+    assert_eq!(Sha256::digest(b""), input.digest());
 
     let mut output = AsyncDigestOutput::<_, Sha256>::new(ConfirmedAsyncOutput, Sha256::new());
     assert!(matches!(
         AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, b"xyz"),
         Poll::Ready(Err(_))
     ));
-    assert_eq!(Sha256::digest(b"xy"), output.digest());
+    assert_eq!(Sha256::digest(b""), output.digest());
 }
 
 #[test]

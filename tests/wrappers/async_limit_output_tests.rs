@@ -95,7 +95,8 @@ fn test_async_limit_output_rejects_nonzero_poll_error_progress_and_locks_limit()
 
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(TransferProgress::AtLeast(0), error.progress());
-    assert_eq!(7, output.remaining());
+    assert!(error.to_string().contains("async partial output"));
+    assert_eq!(10, output.remaining());
     assert_eq!(1, output.inner().calls);
     assert_eq!(vec![10], output.inner().requested);
 
