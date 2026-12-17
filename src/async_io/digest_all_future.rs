@@ -7,6 +7,8 @@
 // =============================================================================
 
 use std::future::Future;
+use std::io::Error;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -19,6 +21,21 @@ use crate::DEFAULT_COPY_BUFFER_SIZE;
 use crate::async_io::MAX_READY_OPERATIONS_PER_POLL;
 use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_read_count;
+use crate::TransferProgress;
+
+/// Adds newly confirmed digest input bytes without wrapping the progress count.
+fn add_confirmed_bytes(progress: TransferProgress, read: usize) -> TransferProgress {
+    progress
+        .checked_add(TransferProgress::Exact(read))
+        .unwrap_or(TransferProgress::AtLeast(usize::MAX))
+}
+
+/// Converts confirmed digest progress into the lower bound for an uncertain step.
+fn lower_bound(progress: TransferProgress) -> TransferProgress {
+    match progress {
+        TransferProgress::Exact(count) | TransferProgress::AtLeast(count) => TransferProgress::AtLeast(count),
+    }
+}
 
 /// Future that reads the remaining bytes of an input and returns their digest.
 ///
@@ -91,7 +108,7 @@ where
     /// Reused bulk-read storage, independent of input length.
     buffer: [u8; DEFAULT_COPY_BUFFER_SIZE],
     /// Number of bytes confirmed and incorporated into the digest.
-    bytes_read: usize,
+    bytes_read: TransferProgress,
 }
 
 // No field is structurally pinned: the input itself stays behind Pin<&mut I>,
@@ -124,7 +141,7 @@ where
             input,
             hasher: Some(D::new()),
             buffer: [0; DEFAULT_COPY_BUFFER_SIZE],
-            bytes_read: 0,
+            bytes_read: TransferProgress::Exact(0),
         }
     }
 }
@@ -172,24 +189,132 @@ where
                         this.hasher = None;
                         return Poll::Ready(Err(crate::TransferError::from_io(
                             error,
-                            crate::TransferProgress::AtLeast(this.bytes_read),
+                            lower_bound(this.bytes_read),
                         )));
                     }
                     this.hasher
                         .as_mut()
                         .expect("digest state is present until completion")
                         .update(&this.buffer[..read]);
-                    this.bytes_read += read;
+                    this.bytes_read = add_confirmed_bytes(this.bytes_read, read);
                 }
                 Poll::Ready(Err(error)) => {
                     this.hasher = None;
-                    return Poll::Ready(Err(normalize_async_poll_error(error)
-                        .with_accumulated_progress(this.bytes_read, this.buffer.len())));
+                    let error = normalize_async_poll_error(error);
+                    let error = match this.bytes_read {
+                        TransferProgress::Exact(count) => error.with_accumulated_progress(count, this.buffer.len()),
+                        TransferProgress::AtLeast(count) => crate::TransferError::from_io(
+                            Error::new(ErrorKind::InvalidData, error),
+                            TransferProgress::AtLeast(count),
+                        ),
+                    };
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Pending => return Poll::Pending,
             }
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
+
+    use sha2::Sha256;
+
+    use super::DigestAllFuture;
+    use super::add_confirmed_bytes;
+    use crate::AsyncInput;
+    use crate::TransferError;
+    use crate::TransferProgress;
+
+    #[test]
+    fn digest_progress_saturates_and_retains_uncertainty() {
+        assert_eq!(
+            add_confirmed_bytes(TransferProgress::Exact(usize::MAX - 1), 1),
+            TransferProgress::Exact(usize::MAX),
+        );
+        assert_eq!(
+            add_confirmed_bytes(TransferProgress::Exact(usize::MAX - 1), 2),
+            TransferProgress::AtLeast(usize::MAX),
+        );
+        assert_eq!(
+            add_confirmed_bytes(TransferProgress::AtLeast(usize::MAX), 1),
+            TransferProgress::AtLeast(usize::MAX),
+        );
+    }
+
+    struct FailingInput;
+
+    impl AsyncInput for FailingInput {
+        type Item = u8;
+
+        unsafe fn poll_read_unchecked(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _output: &mut [u8],
+            _index: usize,
+            _count: usize,
+        ) -> Poll<crate::TransferResult<usize>> {
+            Poll::Ready(Err(TransferError::from_io(
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "digest source failure"),
+                TransferProgress::Exact(0),
+            )))
+        }
+    }
+
+    #[test]
+    fn digest_future_preserves_saturated_prefix_on_later_error() {
+        let mut input = FailingInput;
+        let mut future = DigestAllFuture::<_, Sha256>::new(Pin::new(&mut input));
+        future.bytes_read = TransferProgress::AtLeast(usize::MAX);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        assert_eq!(error.progress(), TransferProgress::AtLeast(usize::MAX));
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("digest source failure"));
+    }
+
+    struct OverreportInput;
+
+    impl AsyncInput for OverreportInput {
+        type Item = u8;
+
+        unsafe fn poll_read_unchecked(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _output: &mut [u8],
+            _index: usize,
+            _count: usize,
+        ) -> Poll<crate::TransferResult<usize>> {
+            Poll::Ready(Ok(usize::MAX))
+        }
+    }
+
+    #[test]
+    fn digest_future_preserves_saturated_prefix_on_later_overreport() {
+        let mut input = OverreportInput;
+        let mut future = DigestAllFuture::<_, Sha256>::new(Pin::new(&mut input));
+        future.bytes_read = TransferProgress::AtLeast(usize::MAX);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        assert_eq!(error.progress(), TransferProgress::AtLeast(usize::MAX));
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }
