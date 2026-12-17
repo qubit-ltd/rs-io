@@ -16,4 +16,6 @@ pub(super) enum DrainLayerKind {
     Buffer,
     /// The terminal layer using the default zero-progress drain hook.
     TerminalDefault,
+    /// A terminal layer using the original drain hook.
+    TerminalLegacy,
 }

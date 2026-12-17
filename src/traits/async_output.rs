@@ -206,7 +206,21 @@ pub trait AsyncOutput {
     ) -> Poll<TransferResult<()>> {
         let result = self.poll_drain_buffer(cx, &mut state.delivered);
         state.deepest_delivered = state.delivered;
-        state.mark_terminal_default();
+        if let Poll::Ready(Err(error)) = &result {
+            let valid_progress = match error.progress() {
+                crate::TransferProgress::Exact(0) => true,
+                crate::TransferProgress::Exact(count) => count <= state.delivered,
+                crate::TransferProgress::AtLeast(_) => false,
+            } && error.mirrored_progress().is_none_or(|progress| {
+                matches!(progress, crate::TransferProgress::Exact(count) if count <= state.delivered)
+            });
+            state.failure_uncertain = !valid_progress;
+            state.mark_terminal_legacy();
+        } else if state.delivered == 0 {
+            state.mark_terminal_default();
+        } else {
+            state.mark_terminal_legacy();
+        }
         result
     }
 

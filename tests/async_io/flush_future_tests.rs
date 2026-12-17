@@ -290,6 +290,36 @@ fn test_nested_flush_final_zero_progress_retains_completed_inner_buffer() {
 }
 
 #[test]
+fn test_nested_flush_final_at_least_zero_retains_completed_inner_buffer() {
+    let bottom = AcceptThenUnknownOutput {
+        calls: 0,
+        written: Vec::new(),
+        flush_error: Some(TransferError::flush(
+            Error::other("terminal flush effect uncertain"),
+            TransferProgress::AtLeast(0),
+        )),
+        unknown_write: false,
+    };
+    let inner = AsyncBufferedOutput::with_capacity(bottom, 8);
+    let mut output = AsyncBufferedOutput::with_capacity(inner, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(output.inner_mut()).poll_write(&mut cx, b"ab"),
+        Poll::Ready(Ok(2))
+    ));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("terminal flush should fail after drain: {other:?}"),
+    };
+
+    assert_eq!(TransferProgress::AtLeast(2), error.progress());
+    assert_eq!(b"ab", output.inner().inner().written.as_slice());
+    assert!(output.inner().pending().is_empty());
+}
+
+#[test]
 fn test_flush_future_type_is_public() {
     assert!(type_name::<FlushFuture<'static, TestOutput>>().contains("FlushFuture"));
 }
@@ -388,6 +418,22 @@ fn test_named_flush_preserves_at_least_delegated_progress_without_double_countin
 }
 
 #[test]
+fn test_named_flush_legacy_drain_failure_preserves_uncertainty_and_cause() {
+    let mut output = UncertainLegacyDrain;
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("legacy drain should fail with uncertain effects: {other:?}"),
+    };
+
+    assert!(matches!(error, TransferError::Drain { .. }));
+    assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert!(error.to_string().contains("legacy drain effect unknown"));
+}
+
+#[test]
 fn test_manual_flush_composition_uses_delegate_progress_and_preserves_cause() {
     let bottom = PublicFlushBuffer {
         pending: Vec::new(),
@@ -444,6 +490,38 @@ fn test_manual_flush_composition_overflow_preserves_lower_bound() {
 
 struct HookThenReportedProgressFlush {
     stage_progress: TransferProgress,
+}
+
+struct UncertainLegacyDrain;
+
+impl AsyncOutput for UncertainLegacyDrain {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the fixture only exercises its legacy drain hook")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_drain_buffer(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        delivered: &mut usize,
+    ) -> Poll<TransferResult<()>> {
+        *delivered += 1;
+        Poll::Ready(Err(TransferError::from_io(
+            Error::other("legacy drain effect unknown"),
+            TransferProgress::AtLeast(1),
+        )))
+    }
 }
 
 impl AsyncOutput for HookThenReportedProgressFlush {

@@ -177,13 +177,23 @@ where
         let result = this.output.as_mut().poll_flush(cx).map(|result| {
             result.map_err(|error| {
                 let error = normalize_async_transfer_error(error);
-                let progress = if this.drain_state.has_default_terminal()
-                    && error.progress() == crate::TransferProgress::Exact(0)
+                let terminal_hook = this.drain_state.has_default_terminal()
+                    || this.drain_state.has_legacy_terminal();
+                let progress = if terminal_hook
+                    && matches!(error.progress(), crate::TransferProgress::Exact(0) | crate::TransferProgress::AtLeast(0))
                     && !error.flush_overlaps_delivered()
                 {
                     this.drain_state
                         .deepest_buffer_delivery()
-                        .map(crate::TransferProgress::Exact)
+                        .map(|delivered| {
+                            if error.progress() == crate::TransferProgress::AtLeast(0)
+                                || this.drain_state.deepest_failure_uncertain()
+                            {
+                                crate::TransferProgress::AtLeast(delivered)
+                            } else {
+                                crate::TransferProgress::Exact(delivered)
+                            }
+                        })
                         .unwrap_or_else(|| error.flush_progress_after_drain(this.drain_state.delivered))
                 } else {
                     error.flush_progress_after_drain(this.drain_state.delivered)

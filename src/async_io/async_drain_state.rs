@@ -58,12 +58,19 @@ impl AsyncDrainState {
         self.layer_kind = DrainLayerKind::TerminalDefault;
     }
 
+    /// Marks this node as a terminal layer using the original drain hook.
+    pub(crate) fn mark_terminal_legacy(&mut self) {
+        self.layer_kind = DrainLayerKind::TerminalLegacy;
+    }
+
     /// Returns the deepest confirmed count from a real buffering layer.
     pub(crate) fn deepest_buffer_delivery(&self) -> Option<usize> {
         let inner = self.inner.as_deref().and_then(Self::deepest_buffer_delivery);
         if inner.is_some() {
             inner
-        } else if self.layer_kind == DrainLayerKind::Buffer {
+        } else if self.layer_kind == DrainLayerKind::Buffer
+            || (self.layer_kind == DrainLayerKind::TerminalLegacy && self.delivered != 0)
+        {
             Some(self.delivered)
         } else {
             None
@@ -74,6 +81,12 @@ impl AsyncDrainState {
     pub(crate) fn has_default_terminal(&self) -> bool {
         self.layer_kind == DrainLayerKind::TerminalDefault
             || self.inner.as_deref().is_some_and(Self::has_default_terminal)
+    }
+
+    /// Returns whether any delegated terminal layer used the original hook.
+    pub(crate) fn has_legacy_terminal(&self) -> bool {
+        self.layer_kind == DrainLayerKind::TerminalLegacy
+            || self.inner.as_deref().is_some_and(Self::has_legacy_terminal)
     }
 
     /// Returns uncertainty recorded by the deepest failed drain layer.
