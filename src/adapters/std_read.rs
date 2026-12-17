@@ -291,7 +291,12 @@ fn report_or_defer(error: TransferError, requested: usize, pending_error: &mut O
 ///
 /// - `error`: Transfer failure to preserve as the cause.
 fn transfer_error_to_io(error: TransferError) -> Error {
-    Error::new(error.kind(), error)
+    let kind = if error.kind() == ErrorKind::Interrupted && !error.is_retryable_interrupted() {
+        ErrorKind::Other
+    } else {
+        error.kind()
+    };
+    Error::new(kind, error)
 }
 
 /// Wraps a structured seek failure as a standard I/O error.
