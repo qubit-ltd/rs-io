@@ -301,7 +301,12 @@ impl TransferError {
         match self {
             Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
                 .get_ref()
-                .is_some_and(|source| source.downcast_ref::<PreCloseDiagnostic>().is_some()),
+                .is_some_and(|source| {
+                    source.downcast_ref::<PreCloseDiagnostic>().is_some()
+                        || source
+                            .downcast_ref::<TransferErrorCause>()
+                            .is_some_and(|source| source.leaf().is_pre_close_failure())
+                }),
             Self::Drain { cause, .. } => cause.is_pre_close_failure(),
             Self::RecoveryRequired { cause, .. } => cause.is_pre_close_failure(),
             Self::Mirror { primary, branch, .. } => primary
@@ -789,6 +794,30 @@ mod tests {
                 .close_details()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_shared_pre_close_failure_stays_pre_close_when_wrapped_again() {
+        let before_close = TransferError::pre_close_failure(TransferError::drain(
+            TransferError::from_io(Error::other("drain failed"), TransferProgress::Exact(0)),
+            TransferProgress::Exact(1),
+        ));
+        let (shared, _root) = TransferError::into_shared_cause(before_close);
+
+        let wrapped = TransferError::close_failure(TransferProgress::Exact(1), shared);
+
+        assert!(wrapped.close_details().is_none());
+        assert!(matches!(wrapped, TransferError::Io { .. }));
+        let mut source = StdError::source(&wrapped);
+        let mut drain_progress = None;
+        while let Some(error) = source {
+            if let Some(TransferError::Drain { progress, .. }) = error.downcast_ref::<TransferError>() {
+                drain_progress = Some(*progress);
+                break;
+            }
+            source = StdError::source(error);
+        }
+        assert_eq!(Some(TransferProgress::Exact(1)), drain_progress);
     }
 
     #[test]
