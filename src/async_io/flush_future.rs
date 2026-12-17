@@ -179,9 +179,9 @@ where
             result.map_err(|error| {
                 let error = normalize_async_transfer_error(error);
                 let terminal_hook = this.drain_state.has_default_terminal() || this.drain_state.has_legacy_terminal();
-                let independent_legacy_delivery = (this.drain_state.delivered == 0)
-                    .then(|| this.drain_state.legacy_terminal_delivery())
-                    .flatten()
+                let independent_legacy_delivery = this
+                    .drain_state
+                    .legacy_terminal_delivery()
                     .filter(|_| !error.flush_has_actual_overlap());
                 let progress = if let (true, Some(delivered)) = (terminal_hook, independent_legacy_delivery) {
                     let combined = TransferProgress::Exact(delivered)

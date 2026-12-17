@@ -128,6 +128,8 @@ struct PublicFlushBuffer {
 }
 
 struct LegacyHookThenTerminalFlush {
+    legacy_pending: Vec<u8>,
+    flush_pending: Vec<u8>,
     written: Vec<u8>,
     stage_progress: TransferProgress,
 }
@@ -138,16 +140,19 @@ impl AsyncOutput for LegacyHookThenTerminalFlush {
     unsafe fn poll_write_unchecked(
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
-        _input: &[u8],
-        _index: usize,
-        _count: usize,
+        input: &[u8],
+        index: usize,
+        count: usize,
     ) -> Poll<TransferResult<usize>> {
-        unreachable!("the fixture only exercises flush")
+        let this = self.get_mut();
+        this.legacy_pending.extend_from_slice(&input[index..index + count]);
+        Poll::Ready(Ok(count))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         let this = self.get_mut();
-        this.written.extend_from_slice(b"bcd");
+        this.written.extend_from_slice(&this.flush_pending);
+        this.flush_pending.clear();
         Poll::Ready(Err(TransferError::flush(
             Error::other("terminal flush diagnostic"),
             this.stage_progress,
@@ -159,8 +164,11 @@ impl AsyncOutput for LegacyHookThenTerminalFlush {
         _cx: &mut Context<'_>,
         delivered: &mut usize,
     ) -> Poll<TransferResult<()>> {
-        *delivered += 1;
-        self.get_mut().written.push(b'a');
+        let this = self.get_mut();
+        let count = this.legacy_pending.len();
+        *delivered += count;
+        this.written.extend_from_slice(&this.legacy_pending);
+        this.legacy_pending.clear();
         Poll::Ready(Ok(()))
     }
 }
@@ -652,6 +660,8 @@ fn test_named_flush_retains_legacy_hook_delivery_on_zero_progress_terminal_failu
 fn test_named_flush_retains_independent_terminal_stages_through_empty_buffer() {
     for progress in [TransferProgress::Exact(3), TransferProgress::AtLeast(3)] {
         let terminal = LegacyHookThenTerminalFlush {
+            legacy_pending: b"a".to_vec(),
+            flush_pending: b"bcd".to_vec(),
             written: Vec::new(),
             stage_progress: progress,
         };
@@ -671,6 +681,8 @@ fn test_named_flush_retains_independent_terminal_stages_through_empty_buffer() {
         assert!(error.to_string().contains("terminal flush diagnostic"));
 
         let terminal = LegacyHookThenTerminalFlush {
+            legacy_pending: b"a".to_vec(),
+            flush_pending: b"bcd".to_vec(),
             written: Vec::new(),
             stage_progress: progress,
         };
@@ -682,6 +694,43 @@ fn test_named_flush_retains_independent_terminal_stages_through_empty_buffer() {
         };
         assert_eq!(expected, error.progress());
         assert_eq!(b"abcd", buffered.inner().written.as_slice());
+        assert!(error.to_string().contains("terminal flush diagnostic"));
+    }
+}
+
+#[test]
+fn test_named_flush_combines_independent_terminal_stages_after_outer_handoff() {
+    for progress in [TransferProgress::Exact(3), TransferProgress::AtLeast(3)] {
+        let terminal = LegacyHookThenTerminalFlush {
+            legacy_pending: Vec::new(),
+            flush_pending: b"bcd".to_vec(),
+            written: Vec::new(),
+            stage_progress: progress,
+        };
+        let mut buffered = AsyncBufferedOutput::with_capacity(terminal, 4);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut buffered).poll_write(&mut cx, b"a"),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(b"a", buffered.pending());
+        assert!(buffered.inner().legacy_pending.is_empty());
+        assert_eq!(b"bcd", buffered.inner().flush_pending.as_slice());
+
+        let mut future = FlushFuture::new(Pin::new(&mut buffered));
+        let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("terminal flush should fail after outer handoff: {other:?}"),
+        };
+        let expected = match progress {
+            TransferProgress::Exact(_) => TransferProgress::Exact(4),
+            TransferProgress::AtLeast(_) => TransferProgress::AtLeast(4),
+        };
+        assert_eq!(expected, error.progress());
+        assert_eq!(b"abcd", buffered.inner().written.as_slice());
+        assert!(buffered.pending().is_empty());
+        assert!(buffered.inner().legacy_pending.is_empty());
+        assert!(buffered.inner().flush_pending.is_empty());
         assert!(error.to_string().contains("terminal flush diagnostic"));
     }
 }
