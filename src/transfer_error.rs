@@ -590,6 +590,53 @@ impl TransferError {
         }
     }
 
+    /// Composes this flush failure with progress reported by a separate drain
+    /// hook for the same operation.
+    ///
+    /// Only progress from independent stages using the same item unit may be
+    /// added. When this error marks its progress as overlapping the drain,
+    /// the wrapped delegate's progress is used instead. Manual pollers can use
+    /// this method after `poll_drain_buffer` and `poll_flush` to account for
+    /// both results consistently with [`crate::FlushFuture`].
+    ///
+    /// # Parameters
+    ///
+    /// - `delivered`: Items confirmed by the separate drain hook.
+    ///
+    /// # Returns
+    ///
+    /// The combined progress. Overflow preserves the confirmed lower bound as
+    /// `AtLeast(usize::MAX)`.
+    #[must_use]
+    pub fn flush_progress_after_drain(&self, delivered: usize) -> TransferProgress {
+        if let Some(progress) = self.flush_delegate_progress() {
+            progress
+        } else {
+            TransferProgress::Exact(delivered)
+                .checked_add(self.progress())
+                .unwrap_or(TransferProgress::AtLeast(usize::MAX))
+        }
+    }
+
+    fn flush_delegate_progress(&self) -> Option<TransferProgress> {
+        let diagnostic = match self {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<FlushDiagnostic>()),
+            Self::Drain { cause, .. } => return cause.flush_delegate_progress(),
+            Self::RecoveryRequired { cause, .. } => return cause.flush_delegate_progress(),
+            Self::Mirror { primary, branch, .. } => {
+                return primary
+                    .as_deref()
+                    .and_then(Self::flush_delegate_progress)
+                    .or_else(|| branch.as_deref().and_then(Self::flush_delegate_progress));
+            }
+        }?;
+        diagnostic
+            .overlaps_delivered
+            .then(|| diagnostic.cause.progress())
+    }
+
     /// Adds confirmed progress from earlier successful steps in a batch
     /// operation while retaining this failure's structured cause.
     ///
