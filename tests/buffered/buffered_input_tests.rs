@@ -7,6 +7,7 @@
 // =============================================================================
 
 use std::collections::VecDeque;
+use std::error::Error as StdError;
 use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
@@ -88,7 +89,10 @@ impl Input for UncertainRefillInput {
             return Ok(1.min(count));
         }
         output[index] = b'b';
-        Err(TransferError::from_io(Error::other("uncertain refill"), TransferProgress::AtLeast(1)))
+        Err(TransferError::from_io(
+            Error::other("uncertain refill"),
+            TransferProgress::AtLeast(1),
+        ))
     }
 }
 
@@ -100,7 +104,13 @@ fn test_fill_until_accumulates_new_items_before_uncertain_error() {
     assert_eq!(TransferProgress::AtLeast(2), error.progress());
     assert_eq!(b"ab", input.unread());
     assert_eq!(2, input.inner().calls);
-    assert_eq!(ErrorKind::InvalidData, input.fill_more().expect_err("uncertain source must stay blocked").kind());
+    assert_eq!(
+        ErrorKind::InvalidData,
+        input
+            .fill_more()
+            .expect_err("uncertain source must stay blocked")
+            .kind()
+    );
     assert_eq!(2, input.inner().calls);
 }
 
@@ -114,7 +124,10 @@ impl Input for DirectUncertainInput {
     unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
         self.calls += 1;
         output[index] = b'a';
-        Err(TransferError::from_io(Error::other("uncertain direct read"), TransferProgress::AtLeast(1.min(count))))
+        Err(TransferError::from_io(
+            Error::other("uncertain direct read"),
+            TransferProgress::AtLeast(1.min(count)),
+        ))
     }
 }
 
@@ -123,8 +136,18 @@ fn test_direct_uncertain_read_blocks_later_source_access() {
     let mut input = BufferedInput::with_capacity(DirectUncertainInput { calls: 0 }, 2);
     let error = input.read(&mut [0; 2]).expect_err("direct read should be uncertain");
     assert_eq!(TransferProgress::AtLeast(1), error.progress());
+    assert_eq!(
+        "I/O failed after at least 1 items: I/O failed after at least 1 items: uncertain direct read",
+        error.to_string()
+    );
+    let shared_cause = StdError::source(&error)
+        .and_then(StdError::source)
+        .expect("shared transfer failure should be exposed in the source chain");
+    assert!(shared_cause.to_string().contains("uncertain direct read"));
 
-    let error = input.read(&mut [0; 2]).expect_err("source position must remain guarded");
+    let error = input
+        .read(&mut [0; 2])
+        .expect_err("source position must remain guarded");
     assert_eq!(ErrorKind::InvalidData, error.kind());
     assert_eq!(1, input.inner().calls);
 }
@@ -144,7 +167,10 @@ impl Input for UncertainPositionInput {
         if self.fail_first_read {
             self.fail_first_read = false;
             self.position = self.position.saturating_add(1);
-            return Err(TransferError::from_io(Error::other("unknown read position"), TransferProgress::AtLeast(0)));
+            return Err(TransferError::from_io(
+                Error::other("unknown read position"),
+                TransferProgress::AtLeast(0),
+            ));
         }
         let read = count.min(self.data.len().saturating_sub(self.position));
         output[index..index + read].copy_from_slice(&self.data[self.position..self.position + read]);
@@ -179,10 +205,19 @@ fn test_absolute_seek_recovers_after_uncertain_direct_read() {
     };
     let mut input = BufferedInput::with_capacity(inner, 2);
     assert!(input.read(&mut [0; 2]).is_err());
-    assert_eq!(ErrorKind::InvalidData, input.read(&mut [0; 2]).expect_err("unknown position blocks reads").kind());
+    assert_eq!(
+        ErrorKind::InvalidData,
+        input
+            .read(&mut [0; 2])
+            .expect_err("unknown position blocks reads")
+            .kind()
+    );
     assert_eq!(1, input.inner().calls);
 
-    assert_eq!(1, input.seek_to(SeekFrom::Start(1)).expect("absolute seek should recover"));
+    assert_eq!(
+        1,
+        input.seek_to(SeekFrom::Start(1)).expect("absolute seek should recover")
+    );
     let mut output = [0];
     assert_eq!(1, input.read(&mut output).expect("read should resume after recovery"));
     assert_eq!([b'b'], output);

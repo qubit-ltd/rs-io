@@ -773,8 +773,17 @@ fn add_copy_progress(error: TransferError, copied: u64, requested: usize) -> Tra
 
 /// Keeps source-read progress in the cause chain while reporting only the
 /// prefix already accepted by the destination at the top level.
+///
+/// # Parameters
+///
+/// - `error`: Source-read failure to retain as the cause.
+/// - `delivered`: Number of items already accepted by the destination.
+///
+/// # Returns
+///
+/// A transfer error that reports destination progress and preserves the source
+/// failure in its cause chain.
 fn copy_source_error(error: TransferError, delivered: u64) -> TransferError {
-    let progress = usize::try_from(delivered)
-        .map_or(TransferProgress::AtLeast(usize::MAX), TransferProgress::Exact);
+    let progress = usize::try_from(delivered).map_or(TransferProgress::AtLeast(usize::MAX), TransferProgress::Exact);
     TransferError::from_shared_cause(Arc::new(error), progress)
 }

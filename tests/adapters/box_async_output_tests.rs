@@ -185,6 +185,10 @@ fn test_box_async_output_forwards_safe_override_and_short_circuits_zero_count() 
     let mut output = BoxAsyncOutput::new(Box::new(SafeOverrideOutput));
     let mut cx = context();
     assert!(matches!(
+        AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[]),
+        Poll::Ready(Ok(0))
+    ));
+    assert!(matches!(
         AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[1]),
         Poll::Ready(Ok(1))
     ));
@@ -288,6 +292,44 @@ fn test_box_async_output_unchecked_validates_counts_and_zero_count() {
         unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[], 0, 0) },
         Poll::Ready(Ok(0))
     ));
+}
+
+struct UncheckedErrorOutput;
+
+impl AsyncOutput for UncheckedErrorOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<TransferResult<usize>> {
+        Poll::Ready(Err(TransferError::from_io(
+            std::io::Error::other("unchecked write failed"),
+            TransferProgress::Exact(0),
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_box_async_output_unchecked_preserves_inner_error() {
+    let mut output = BoxAsyncOutput::new(Box::new(UncheckedErrorOutput));
+    let mut cx = context();
+    // SAFETY: The one-item range is valid.
+    let result = unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) };
+    let Poll::Ready(Err(error)) = result else {
+        panic!("unchecked write error should be forwarded");
+    };
+
+    assert_eq!(std::io::ErrorKind::Other, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!("unchecked write failed", error.raw_io_error().unwrap().to_string());
 }
 
 struct OverreportSafeOutput;

@@ -59,6 +59,26 @@ fn test_transfer_error_keeps_flush_progress_separate() {
 }
 
 #[test]
+fn test_transfer_error_optional_accessors_return_none_for_other_variants() {
+    let direct = TransferError::from_io(
+        IoError::new(ErrorKind::BrokenPipe, "direct failure"),
+        TransferProgress::Exact(0),
+    );
+    assert!(direct.primary_error().is_none());
+    assert!(direct.branch_error().is_none());
+    assert!(direct.recovery_cause().is_none());
+    assert_eq!(
+        "direct failure",
+        direct.raw_io_error().expect("direct I/O cause").to_string()
+    );
+
+    let recovery = TransferError::recovery_required(Arc::new(direct));
+    assert!(recovery.primary_error().is_none());
+    assert!(recovery.branch_error().is_none());
+    assert!(recovery.recovery_cause().is_some());
+}
+
+#[test]
 fn test_transfer_error_mirror_retains_both_causes_and_counts() {
     let primary = TransferError::from_io(
         IoError::new(ErrorKind::BrokenPipe, "primary failed"),
@@ -88,6 +108,10 @@ fn test_transfer_error_mirror_retains_both_causes_and_counts() {
     );
     assert_eq!(failure.kind(), ErrorKind::BrokenPipe);
     assert_eq!(
+        "mirrored transfer failed (primary exactly 2 items, branch exactly 1 items; primary cause: I/O failed after exactly 2 items: primary failed; branch cause: I/O failed after exactly 1 items: branch failed)",
+        failure.to_string()
+    );
+    assert_eq!(
         Error::source(&failure).unwrap().to_string(),
         "I/O failed after exactly 2 items: primary failed"
     );
@@ -108,6 +132,14 @@ fn test_transfer_error_mirror_can_expose_branch_as_source() {
     .unwrap();
 
     assert_eq!(failure.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(
+        "mirrored transfer failed (primary exactly 0 items, branch exactly 0 items; primary cause: none; branch cause: I/O failed after exactly 0 items: branch failed)",
+        failure.to_string()
+    );
+    assert_eq!(
+        "branch failed",
+        failure.raw_io_error().expect("branch I/O cause").to_string()
+    );
     assert_eq!(
         Error::source(&failure).unwrap().to_string(),
         "I/O failed after exactly 0 items: branch failed"

@@ -637,7 +637,8 @@ where
             self.ensure_position_valid()?;
         }
         // SAFETY: Forwarded from the caller.
-        let result = unsafe { read_fully_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) };
+        let result =
+            unsafe { read_fully_unchecked_impl(&mut self.inner, &mut self.buffer, output, output_index, count) };
         result.map_err(|error| self.latch_position_unknown(error))
     }
 
@@ -843,7 +844,12 @@ where
         if self.position_invalid {
             let error = self.position_error.as_ref().map_or_else(
                 || self.position_invalid_error(),
-                |cause| Error::new(ErrorKind::InvalidData, TransferError::recovery_required(Arc::clone(cause))),
+                |cause| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        TransferError::recovery_required(Arc::clone(cause)),
+                    )
+                },
             );
             Err(TransferError::from_io(error, TransferProgress::Exact(0)))
         } else {
@@ -852,6 +858,16 @@ where
     }
 
     /// Latches an unknown wrapped-input position after an uncertain read.
+    ///
+    /// # Parameters
+    ///
+    /// - `error`: Transfer failure whose uncertain progress makes the source
+    ///   position unknown.
+    ///
+    /// # Returns
+    ///
+    /// The original failure, retaining its cause for later recovery errors
+    /// when its progress is uncertain.
     fn latch_position_unknown(&mut self, error: TransferError) -> TransferError {
         if matches!(error.progress(), TransferProgress::AtLeast(_)) {
             self.position_invalid = true;

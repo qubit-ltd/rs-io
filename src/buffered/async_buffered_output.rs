@@ -729,6 +729,17 @@ where
     }
 
     /// Drains pending buffered items into an operation-owned progress count.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Pinned buffered output whose pending items are delivered.
+    /// - `cx`: Task context used to register a wake-up.
+    /// - `delivered`: Counter updated with the confirmed delivered prefix.
+    ///
+    /// # Returns
+    ///
+    /// [`Poll::Pending`] while delivery needs another poll, or a ready result
+    /// after the pending buffer is drained or an error occurs.
     fn poll_drain_buffer(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -879,9 +890,7 @@ where
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: `inner` remains pinned in place for this call.
         match unsafe { Pin::new_unchecked(&mut this.inner) }.poll_flush(cx) {
-            Poll::Ready(Ok(())) => {
-                Poll::Ready(Ok(()))
-            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(error)) => {
                 let error = normalize_async_transfer_error(error);
                 Poll::Ready(Err(TransferError::flush(
@@ -931,9 +940,7 @@ where
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: `inner` remains pinned in place for this call.
         match unsafe { Pin::new_unchecked(&mut this.inner) }.poll_close(cx) {
-            Poll::Ready(Ok(())) => {
-                Poll::Ready(Ok(()))
-            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(error)) => {
                 let error = normalize_async_transfer_error(error);
                 Poll::Ready(Err(TransferError::from_io(

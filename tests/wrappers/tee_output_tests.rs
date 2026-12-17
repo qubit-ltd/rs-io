@@ -294,6 +294,11 @@ fn test_tee_output_composes_with_counting_and_buffering() {
     assert_eq!(b"abc", buffered.inner_mut().inner().as_slice());
     let recovery = buffered.flush().unwrap_err();
     assert_eq!(TransferProgress::Exact(0), recovery.progress());
+    assert!(recovery.to_string().contains("transfer recovery is required"));
+    let shared_cause = Error::source(&recovery)
+        .and_then(Error::source)
+        .expect("shared tee failure should remain in the error source chain");
+    assert!(shared_cause.to_string().contains("mirrored transfer failed"));
     let tee_recovery = recovery
         .raw_io_error()
         .and_then(|error| error.get_ref())

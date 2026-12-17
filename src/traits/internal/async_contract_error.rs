@@ -68,3 +68,24 @@ impl StdError for AsyncContractError {
         Some(&self.source)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+
+    use super::AsyncContractError;
+
+    #[test]
+    fn test_async_contract_error_formats_message_and_exposes_source() {
+        let original = Error::other("original async error");
+        let contract = AsyncContractError::new("async contract failed", original);
+
+        assert_eq!("async contract failed: original async error", contract.to_string());
+        assert_eq!(
+            "original async error",
+            std::error::Error::source(&contract)
+                .expect("contract error should retain its original I/O cause")
+                .to_string()
+        );
+    }
+}

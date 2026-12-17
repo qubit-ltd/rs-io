@@ -132,17 +132,25 @@ impl AsyncInput for UncertainAsyncInput {
 fn test_async_buffered_input_latches_uncertain_refill_and_keeps_prefix() {
     let calls = Rc::new(Cell::new(0));
     let mut input = Box::pin(AsyncBufferedInput::with_capacity(
-        UncertainAsyncInput { calls: Rc::clone(&calls) },
+        UncertainAsyncInput {
+            calls: Rc::clone(&calls),
+        },
         4,
     ));
-    assert!(matches!(input.as_mut().poll_fill_more(&mut context()), Poll::Ready(Ok(true))));
+    assert!(matches!(
+        input.as_mut().poll_fill_more(&mut context()),
+        Poll::Ready(Ok(true))
+    ));
     match input.as_mut().poll_fill_more(&mut context()) {
         Poll::Ready(Err(error)) => assert_eq!(TransferProgress::AtLeast(0), error.progress()),
         _ => panic!("uncertain refill should fail"),
     }
     assert_eq!(b"x", input.as_ref().get_ref().unread());
     let mut output = [0];
-    assert!(matches!(unsafe { input.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) }, Poll::Ready(Ok(1))));
+    assert!(matches!(
+        unsafe { input.as_mut().poll_read_unchecked(&mut context(), &mut output, 0, 1) },
+        Poll::Ready(Ok(1))
+    ));
     assert_eq!([b'x'], output);
     match input.as_mut().poll_fill_more(&mut context()) {
         Poll::Ready(Err(error)) => {
@@ -171,11 +179,7 @@ impl AsyncInput for RefillAcrossPendingInput {
         panic!("the safe poll_read override should be used")
     }
 
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        output: &mut [u8],
-    ) -> Poll<TransferResult<usize>> {
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, output: &mut [u8]) -> Poll<TransferResult<usize>> {
         let this = self.get_mut();
         let call = this.calls.get() + 1;
         this.calls.set(call);
@@ -196,7 +200,12 @@ impl AsyncInput for RefillAcrossPendingInput {
 #[test]
 fn test_async_ensure_accumulates_refill_progress_across_pending() {
     let calls = Rc::new(Cell::new(0));
-    let mut input = AsyncBufferedInput::with_capacity(RefillAcrossPendingInput { calls: Rc::clone(&calls) }, 4);
+    let mut input = AsyncBufferedInput::with_capacity(
+        RefillAcrossPendingInput {
+            calls: Rc::clone(&calls),
+        },
+        4,
+    );
     {
         let future = input.ensure_available_async(3);
         let mut future = std::pin::pin!(future);

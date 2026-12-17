@@ -210,7 +210,7 @@ impl Input for CustomFailureInput {
 
     unsafe fn read_unchecked(&mut self, _output: &mut [u16], _index: usize, _count: usize) -> TransferResult<usize> {
         Err(qubit_io::TransferError::from_io(
-            Error::new(ErrorKind::Other, CustomReadPayload),
+            Error::other(CustomReadPayload),
             qubit_io::TransferProgress::Exact(0),
         ))
     }
@@ -218,7 +218,10 @@ impl Input for CustomFailureInput {
 
 impl ProgressFailureInput {
     fn new(chunks: Vec<Vec<u16>>) -> Self {
-        Self { chunks: VecDeque::from(chunks), failed: false }
+        Self {
+            chunks: VecDeque::from(chunks),
+            failed: false,
+        }
     }
 }
 

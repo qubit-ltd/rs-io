@@ -293,7 +293,10 @@ struct NestedInterruptedInput {
 impl NestedInterruptedInput {
     fn failure() -> TransferError {
         TransferError::drain(
-            TransferError::from_io(Error::new(ErrorKind::Interrupted, "nested read interrupt"), TransferProgress::Exact(0)),
+            TransferError::from_io(
+                Error::new(ErrorKind::Interrupted, "nested read interrupt"),
+                TransferProgress::Exact(0),
+            ),
             TransferProgress::Exact(0),
         )
     }
@@ -366,7 +369,9 @@ fn assert_non_retryable_interruption(error: &Error, message: &str) {
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<TransferError>())
         .expect("standard I/O error must retain its structured transfer error");
-    let raw_error = transfer_error.raw_io_error().expect("original I/O error must remain in the chain");
+    let raw_error = transfer_error
+        .raw_io_error()
+        .expect("original I/O error must remain in the chain");
     assert_eq!(message, raw_error.to_string());
     assert_eq!(ErrorKind::Interrupted, raw_error.kind());
 }

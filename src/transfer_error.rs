@@ -14,6 +14,10 @@ use std::sync::Arc;
 
 use crate::TransferProgress;
 
+mod transfer_error_cause;
+
+use self::transfer_error_cause::TransferErrorCause;
+
 /// An I/O failure together with confirmed transfer and recovery information.
 ///
 /// Errors preserve the current operation's confirmed prefix. Nested drain
@@ -114,11 +118,21 @@ pub type TransferResult<T> = Result<T, TransferError>;
 impl TransferError {
     /// Reports a shared structured transfer cause through the I/O source
     /// chain while assigning progress to the new operation.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Shared earlier transfer failure to expose through the source
+    ///   chain.
+    /// - `progress`: Confirmed prefix for the new operation.
+    ///
+    /// # Returns
+    ///
+    /// An I/O transfer error retaining the shared failure as its cause.
     #[must_use]
     #[inline]
     pub(crate) fn from_shared_cause(cause: Arc<Self>, progress: TransferProgress) -> Self {
         let kind = cause.kind();
-        Self::from_io(io::Error::new(kind, TransferErrorCause(cause)), progress)
+        Self::from_io(io::Error::new(kind, TransferErrorCause { cause }), progress)
     }
 
     /// Wraps an I/O error with the confirmed progress of the failed operation.
@@ -378,7 +392,7 @@ impl TransferError {
             Self::Io { cause, .. } => cause
                 .get_ref()
                 .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                .and_then(|source| source.0.raw_io_error())
+                .and_then(|source| source.cause.raw_io_error())
                 .or(Some(cause)),
             Self::Flush { cause, .. } => Some(cause),
             Self::Drain { cause, .. } => cause.raw_io_error(),
@@ -452,22 +466,6 @@ impl TransferError {
     }
 }
 
-/// Exposes a shared transfer failure as a typed source of an I/O error.
-#[derive(Debug)]
-struct TransferErrorCause(Arc<TransferError>);
-
-impl Display for TransferErrorCause {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(self.0.as_ref(), formatter)
-    }
-}
-
-impl Error for TransferErrorCause {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
-
 impl Display for TransferError {
     /// Formats the failure stage, confirmed prefix, and underlying cause.
     ///
@@ -528,5 +526,61 @@ impl Error for TransferError {
                 .map(|error| error as &(dyn Error + 'static)),
             Self::RecoveryRequired { cause, .. } => Some(cause.as_ref()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+
+    use super::TransferError;
+    use crate::TransferProgress;
+
+    #[test]
+    fn test_accumulated_progress_overflow_preserves_confirmed_prefix() {
+        let failure = TransferError::from_io(Error::other("write failed"), TransferProgress::Exact(1));
+        let normalized = failure.with_accumulated_progress(usize::MAX, usize::MAX);
+
+        assert_eq!(std::io::ErrorKind::InvalidData, normalized.kind());
+        assert_eq!(TransferProgress::AtLeast(usize::MAX), normalized.progress());
+        assert_eq!(
+            "I/O failed after exactly 1 items: write failed",
+            normalized.raw_io_error().expect("original cause").to_string()
+        );
+    }
+
+    #[test]
+    fn test_accumulated_progress_preserves_flush_failure() {
+        let failure = TransferError::flush(Error::other("flush failed"), TransferProgress::Exact(1));
+        let normalized = failure.with_accumulated_progress(2, 4);
+
+        assert_eq!(TransferProgress::Exact(3), normalized.progress());
+        assert_eq!(
+            "flush failed",
+            normalized.raw_io_error().expect("flush cause").to_string()
+        );
+    }
+
+    #[test]
+    fn test_accumulated_mirror_progress_saturates_at_usize_max() {
+        let primary = TransferError::from_io(Error::other("primary"), TransferProgress::Exact(0));
+        let branch = TransferError::from_io(Error::other("branch"), TransferProgress::Exact(1));
+        let failure = TransferError::mirror(
+            Some(primary),
+            Some(branch),
+            TransferProgress::Exact(0),
+            TransferProgress::Exact(1),
+        )
+        .expect("mirror has both stream causes");
+        let normalized = failure.with_accumulated_progress(usize::MAX, usize::MAX);
+
+        assert_eq!(TransferProgress::Exact(usize::MAX), normalized.progress());
+        assert_eq!(
+            Some(TransferProgress::AtLeast(usize::MAX)),
+            normalized.mirrored_progress()
+        );
+        assert_eq!(std::io::ErrorKind::Other, normalized.kind());
+        assert!(normalized.primary_error().is_some());
+        assert!(normalized.branch_error().is_some());
     }
 }

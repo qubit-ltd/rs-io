@@ -621,7 +621,10 @@ impl Output for PrefixThenErrorOutput {
         self.calls += 1;
         if self.calls == 1 {
             self.output.extend_from_slice(&input[index..index + 2]);
-            return Err(TransferError::from_io(Error::other("partial acceptance"), TransferProgress::Exact(2)));
+            return Err(TransferError::from_io(
+                Error::other("partial acceptance"),
+                TransferProgress::Exact(2),
+            ));
         }
         self.output.extend_from_slice(&input[index..index + count]);
         Ok(count)
@@ -634,10 +637,20 @@ impl Output for PrefixThenErrorOutput {
 
 #[test]
 fn test_flush_retry_on_same_buffered_output_sends_only_remaining_suffix() {
-    let mut output = BufferedOutput::with_capacity(PrefixThenErrorOutput { output: Vec::new(), calls: 0 }, 8);
-    output.write_fully(b"abc").expect("initial write should buffer all bytes");
+    let mut output = BufferedOutput::with_capacity(
+        PrefixThenErrorOutput {
+            output: Vec::new(),
+            calls: 0,
+        },
+        8,
+    );
+    output
+        .write_fully(b"abc")
+        .expect("initial write should buffer all bytes");
 
-    let error = output.flush().expect_err("first flush should report its accepted prefix");
+    let error = output
+        .flush()
+        .expect_err("first flush should report its accepted prefix");
     assert_eq!(TransferProgress::Exact(2), error.progress());
     assert_eq!(7, output.spare_capacity());
 

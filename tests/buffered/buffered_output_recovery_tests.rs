@@ -247,14 +247,25 @@ fn test_at_least_failed_progress_is_indeterminate_and_drop_does_not_replay() {
     ));
     assert_eq!(
         "scripted lower-bound write failure",
-        rejected.raw_io_error().expect("rejection retains the first diagnostic").to_string()
+        rejected
+            .raw_io_error()
+            .expect("rejection retains the first diagnostic")
+            .to_string()
     );
-    let rejected_again = output.flush().expect_err("repeated recovery rejection must retain its cause");
+    let rejected_again = output
+        .flush()
+        .expect_err("repeated recovery rejection must retain its cause");
     assert_eq!(
         "scripted lower-bound write failure",
-        rejected_again.raw_io_error().expect("second rejection retains the first diagnostic").to_string()
+        rejected_again
+            .raw_io_error()
+            .expect("second rejection retains the first diagnostic")
+            .to_string()
     );
-    assert_eq!(calls_after_failure, state.lock().expect("sink state should be available").calls);
+    assert_eq!(
+        calls_after_failure,
+        state.lock().expect("sink state should be available").calls
+    );
     let calls_after_error = state.lock().expect("sink state should be available").calls;
     drop(output);
     assert_eq!(

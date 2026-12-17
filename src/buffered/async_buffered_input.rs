@@ -104,6 +104,16 @@ where
     I::Item: Clone + Default,
 {
     /// Retains an uncertain source failure and returns its first error result.
+    ///
+    /// # Parameters
+    ///
+    /// - `error`: Transfer failure whose uncertain progress may invalidate the
+    ///   wrapped input position.
+    ///
+    /// # Returns
+    ///
+    /// The original failure, with shared recovery state retained when its
+    /// progress is uncertain.
     fn latch_position_unknown(&mut self, error: TransferError) -> TransferError {
         if matches!(error.progress(), TransferProgress::AtLeast(_)) {
             self.source_position_invalid = true;
@@ -119,8 +129,18 @@ where
     /// Repeats the latched diagnostic without calling the wrapped input.
     fn position_invalid_error(&self) -> TransferError {
         let error = self.source_position_error.as_ref().map_or_else(
-            || Error::new(ErrorKind::InvalidData, "buffered input position is invalid; reconcile the wrapped input before reading"),
-            |cause| Error::new(ErrorKind::InvalidData, TransferError::recovery_required(Arc::clone(cause))),
+            || {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    "buffered input position is invalid; reconcile the wrapped input before reading",
+                )
+            },
+            |cause| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    TransferError::recovery_required(Arc::clone(cause)),
+                )
+            },
         );
         TransferError::from_io(error, TransferProgress::Exact(0))
     }
@@ -664,7 +684,7 @@ where
                     Poll::Pending
                 }
                 Poll::Ready(Err(error)) if added_before_pending != 0 => Poll::Ready(Err(
-                    error.with_accumulated_progress(added_before_pending, self.buffer.capacity()),
+                    error.with_accumulated_progress(added_before_pending, self.buffer.capacity())
                 )),
                 other => other,
             }
@@ -701,7 +721,7 @@ where
                     Poll::Pending
                 }
                 Poll::Ready(Err(error)) if added_before_pending != 0 => Poll::Ready(Err(
-                    error.with_accumulated_progress(added_before_pending, self.buffer.capacity()),
+                    error.with_accumulated_progress(added_before_pending, self.buffer.capacity())
                 )),
                 other => other,
             }

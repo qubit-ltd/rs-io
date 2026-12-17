@@ -140,7 +140,10 @@ impl AsyncOutput for DrainAccountingOutput {
         let mut state = self.get_mut().0.borrow_mut();
         state.flush_calls += 1;
         if state.fail_flush {
-            Poll::Ready(Err(TransferError::from_io(io::Error::other("scripted inner flush error"), TransferProgress::Exact(0))))
+            Poll::Ready(Err(TransferError::from_io(
+                io::Error::other("scripted inner flush error"),
+                TransferProgress::Exact(0),
+            )))
         } else {
             Poll::Ready(Ok(()))
         }
@@ -152,7 +155,10 @@ impl AsyncClose for DrainAccountingOutput {
         let mut state = self.get_mut().0.borrow_mut();
         state.close_calls += 1;
         if state.fail_close {
-            Poll::Ready(Err(TransferError::from_io(io::Error::other("scripted inner close error"), TransferProgress::Exact(0))))
+            Poll::Ready(Err(TransferError::from_io(
+                io::Error::other("scripted inner close error"),
+                TransferProgress::Exact(0),
+            )))
         } else {
             Poll::Ready(Ok(()))
         }
@@ -163,14 +169,23 @@ fn drain_accounting_output(
     steps: Vec<DrainStep>,
     fail_flush: bool,
     fail_close: bool,
-) -> (Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>, Rc<RefCell<DrainState>>) {
+) -> (
+    Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>,
+    Rc<RefCell<DrainState>>,
+) {
     let state = Rc::new(RefCell::new(DrainState {
         steps: VecDeque::from(steps),
         fail_flush,
         fail_close,
         ..DrainState::default()
     }));
-    (Box::pin(AsyncBufferedOutput::with_capacity(DrainAccountingOutput(Rc::clone(&state)), 8)), state)
+    (
+        Box::pin(AsyncBufferedOutput::with_capacity(
+            DrainAccountingOutput(Rc::clone(&state)),
+            8,
+        )),
+        state,
+    )
 }
 
 fn buffer_abc(output: &mut Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>) {
@@ -297,10 +312,16 @@ impl AsyncOutput for ExactPartialThenSuccessOutput {
 
 #[test]
 fn test_async_flush_retry_on_same_buffered_output_sends_only_remaining_suffix() {
-    let inner = ExactPartialThenSuccessOutput { calls: 0, written: Vec::new() };
+    let inner = ExactPartialThenSuccessOutput {
+        calls: 0,
+        written: Vec::new(),
+    };
     let mut output = Box::pin(AsyncBufferedOutput::with_capacity(inner, 8));
     let mut cx = context();
-    assert!(matches!(unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"abc", 0, 3) }, Poll::Ready(Ok(3))));
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut cx, b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
 
     match output.as_mut().poll_flush(&mut cx) {
         Poll::Ready(Err(error)) => assert_eq!(TransferProgress::Exact(2), error.progress()),
