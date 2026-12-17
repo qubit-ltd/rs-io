@@ -398,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 
-A successful output `write_fully` can mean acceptance into a buffer. On normal completion, explicitly `flush` and check the result. `into_parts()` does not flush: it returns the inner output and a `BufferedOutputRecovery` state. `Pending` contains items not reported as written by a normally returning inner call; `Indeterminate` means an inner write returned a non-`Interrupted` error or impossible count, or an inner write, flush, position query, or seek unwound. Such a call may have taken effect externally, so blind replay is unsafe. This program splits an unflushed output to show how the caller handles the normal `Pending` case:
+A successful output `write_fully` can mean acceptance into a buffer. On normal completion, explicitly `flush` and check the result. `into_parts()` does not flush: it returns the inner output and a `BufferedOutputRecovery` state. After a normally returned inner write error with valid `Exact` progress, `Pending` contains exactly the unsent suffix: for example, direct `WriteZero/Exact(0)` leaves the whole window pending, while `Exact(2)` removes the confirmed first two items and leaves the suffix pending. `Indeterminate` means the report was `AtLeast`, the inner count was impossible, or an inner write, flush, position query, or seek unwound; reconcile external effects before replay. A normally returned flush, position-query, or seek error does not by itself make recovery indeterminate. If seeking first drains pending output, a drain failure follows the write progress rules above. This program splits an unflushed output to show how the caller handles the normal `Pending` case:
 
 ```rust
 use std::io::{self, Cursor};
