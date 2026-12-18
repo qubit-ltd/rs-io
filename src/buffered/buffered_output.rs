@@ -1334,8 +1334,9 @@ where
     /// Returns [`ErrorKind::WriteZero`] if a nonempty pending window cannot
     /// make progress, [`ErrorKind::InvalidData`] if the wrapped output reports
     /// an invalid count, or a write error from the wrapped output. The
-    /// wrapper-generated `WriteZero` records exact zero progress and preserves
-    /// the determinate window. A directly returned error preserves the window
+    /// wrapper-generated `WriteZero` records `Exact(drained)` for the prefix
+    /// already drained in this call and preserves the determinate suffix. A
+    /// directly returned error preserves the window
     /// only when its progress and complete structured `Drain`/`Mirror` cause
     /// tree are determinate; `Io` and `Flush` cause nodes use their own
     /// progress, and arbitrary I/O payload source chains are opaque to this
