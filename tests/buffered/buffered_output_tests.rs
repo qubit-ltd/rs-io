@@ -868,6 +868,33 @@ fn test_write_fully_delegated_large_write_returns_writer_error() {
 }
 
 #[test]
+fn test_write_fully_reports_old_buffer_drain_progress_separately() {
+    let writer = ScriptedWriter::new(vec![WriteStep::Accept(1), WriteStep::Zero]);
+    let mut output = BufferedOutput::with_capacity(writer, 4);
+    output.write_fully(b"abc").expect("small write should be buffered");
+
+    let error = output
+        .write_fully(b"xy")
+        .expect_err("draining the old buffer should fail");
+
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    match &error {
+        TransferError::Drain { cause, progress } => {
+            assert_eq!(TransferProgress::Exact(0), *progress);
+            assert_eq!(ErrorKind::WriteZero, cause.kind());
+            assert_eq!(TransferProgress::Exact(1), cause.progress());
+        }
+        _ => panic!("bulk write should retain the structured old-buffer drain error"),
+    }
+
+    // Replacing the bulk slow-path wrapper with `self.flush_buffer()?` would
+    // lose Drain/Exact(0) and fail the structured error assertions above.
+    let (writer, recovery) = output.into_parts();
+    assert_eq!(b"a", writer.output.as_slice());
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.readable() == b"bc"));
+}
+
+#[test]
 fn test_indexed_write_fully_flushes_then_buffers_smaller_input() {
     let cursor = Cursor::new(Vec::new());
     let mut output = BufferedOutput::with_capacity(cursor, 4);
