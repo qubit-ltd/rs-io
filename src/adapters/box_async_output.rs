@@ -345,6 +345,6 @@ where
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.get_pin_mut()
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_transfer_error))
+            .map(|result| result.map_err(normalize_async_poll_error))
     }
 }

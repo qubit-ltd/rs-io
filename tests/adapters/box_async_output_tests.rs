@@ -561,3 +561,103 @@ fn test_box_async_output_normalizes_illegal_progress_and_preserves_legal_poll_re
     assert_eq!(1, safe_calls.get());
     assert_eq!(0, unchecked_calls.get());
 }
+
+struct PollCloseOutput {
+    results: Rc<RefCell<Vec<Poll<TransferResult<()>>>>>,
+    calls: Rc<Cell<usize>>,
+}
+
+impl AsyncOutput for PollCloseOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the test exercises only close")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        unreachable!("the test exercises only close")
+    }
+}
+
+impl AsyncClose for PollCloseOutput {
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        self.calls.set(self.calls.get() + 1);
+        self.results.borrow_mut().remove(0)
+    }
+}
+
+#[test]
+fn test_box_async_output_close_progress_contract() {
+    let broken_pipe_exact_one = marked_output_error(std::io::ErrorKind::BrokenPipe, TransferProgress::Exact(1));
+    let broken_pipe_at_least_zero = marked_output_error(std::io::ErrorKind::BrokenPipe, TransferProgress::AtLeast(0));
+    let mirror_primary = marked_output_error(std::io::ErrorKind::Other, TransferProgress::Exact(0));
+    let mirror_branch = marked_output_error(std::io::ErrorKind::BrokenPipe, TransferProgress::AtLeast(0));
+    let illegal_mirror = TransferError::mirror(
+        Some(mirror_primary),
+        Some(mirror_branch),
+        TransferProgress::Exact(0),
+        TransferProgress::AtLeast(0),
+    )
+    .unwrap();
+
+    for original in [broken_pipe_exact_one, broken_pipe_at_least_zero, illegal_mirror] {
+        let results = Rc::new(RefCell::new(vec![Poll::Ready(Err(original))]));
+        let calls = Rc::new(Cell::new(0));
+        let mut output = BoxAsyncOutput::new(Box::new(PollCloseOutput {
+            results,
+            calls: Rc::clone(&calls),
+        }));
+        let error = match AsyncClose::poll_close(Pin::new(&mut output), &mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("illegal close progress should fail: {other:?}"),
+        };
+        assert_eq!(std::io::ErrorKind::InvalidData, error.kind());
+        assert_eq!(TransferProgress::AtLeast(0), error.progress());
+        assert_eq!("marked output failure", error.raw_io_error().unwrap().to_string());
+        let mut source = std::error::Error::source(&error);
+        let mut retained = false;
+        while let Some(cause) = source {
+            if let Some(transfer) = cause.downcast_ref::<TransferError>() {
+                if transfer.raw_io_error().is_some() {
+                    retained = true;
+                    break;
+                }
+            }
+            source = cause.source();
+        }
+        assert!(retained, "the original structured transfer error remains queryable");
+        assert_eq!(1, calls.get());
+    }
+
+    let legal = marked_output_error(std::io::ErrorKind::BrokenPipe, TransferProgress::Exact(0));
+    let results = Rc::new(RefCell::new(vec![Poll::Ready(Err(legal))]));
+    let calls = Rc::new(Cell::new(0));
+    let mut output = BoxAsyncOutput::new(Box::new(PollCloseOutput {
+        results,
+        calls: Rc::clone(&calls),
+    }));
+    let error = match AsyncClose::poll_close(Pin::new(&mut output), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("legal zero-progress close error should be preserved: {other:?}"),
+    };
+    assert_eq!(std::io::ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(1, calls.get());
+
+    let results = Rc::new(RefCell::new(vec![Poll::Pending, Poll::Ready(Ok(()))]));
+    let calls = Rc::new(Cell::new(0));
+    let mut output = BoxAsyncOutput::new(Box::new(PollCloseOutput {
+        results,
+        calls: Rc::clone(&calls),
+    }));
+    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut output), &mut context()), Poll::Pending));
+    assert_eq!(1, calls.get());
+    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut output), &mut context()), Poll::Ready(Ok(()))));
+    assert_eq!(2, calls.get());
+}

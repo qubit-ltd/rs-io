@@ -26,6 +26,7 @@ use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncCountingOutput;
 use qubit_io::AsyncOutput;
+use qubit_io::BoxAsyncOutput;
 use qubit_io::BufferedOutputRecovery;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
@@ -542,6 +543,31 @@ fn drain_accounting_output(
         )),
         state,
     )
+}
+
+fn boxed_drain_accounting_output(
+    steps: Vec<DrainStep>,
+    fail_close: bool,
+) -> (
+    Pin<Box<AsyncBufferedOutput<BoxAsyncOutput<DrainAccountingOutput>>>>,
+    Rc<RefCell<DrainState>>,
+) {
+    let state = Rc::new(RefCell::new(DrainState {
+        steps: VecDeque::from(steps),
+        fail_close,
+        ..DrainState::default()
+    }));
+    let terminal = BoxAsyncOutput::new(Box::new(DrainAccountingOutput(Rc::clone(&state))));
+    (Box::pin(AsyncBufferedOutput::with_capacity(terminal, 8)), state)
+}
+
+fn buffer_boxed_abc(
+    output: &mut Pin<Box<AsyncBufferedOutput<BoxAsyncOutput<DrainAccountingOutput>>>>,
+) {
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
 }
 
 fn buffer_abc(output: &mut Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>) {
@@ -2400,4 +2426,57 @@ fn test_bare_close_keeps_uncertain_drain_progress_nested() {
         BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(b"bc", buffer.readable()),
         BufferedOutputRecovery::Pending(_) => panic!("uncertain drain must be indeterminate"),
     }
+}
+
+#[test]
+fn test_boxed_buffered_close_drain_failure_skips_terminal_close() {
+    let (mut output, state) = boxed_drain_accounting_output(
+        vec![
+            DrainStep::Accept(1),
+            DrainStep::Error(io::Error::new(io::ErrorKind::BrokenPipe, "boxed drain failed")),
+        ],
+        true,
+    );
+    buffer_boxed_abc(&mut output);
+
+    let error = match output.as_mut().poll_close(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("boxed close should stop at the drain failure: {other:?}"),
+    };
+    assert_eq!(io::ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert!(error.close_details().is_none());
+    assert!(error_chain_contains(&error, "boxed drain failed"));
+    let mut cause = std::error::Error::source(&error);
+    let mut drain_progress = None;
+    while let Some(source) = cause {
+        if let Some(TransferError::Drain { progress, .. }) = source.downcast_ref::<TransferError>() {
+            drain_progress = Some(*progress);
+            break;
+        }
+        cause = std::error::Error::source(source);
+    }
+    assert_eq!(Some(TransferProgress::Exact(1)), drain_progress);
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().pending());
+    assert_eq!(0, state.borrow().close_calls);
+}
+
+#[test]
+fn test_boxed_buffered_named_close_retains_typed_terminal_diagnostic() {
+    let (mut output, state) = boxed_drain_accounting_output(vec![DrainStep::Accept(3)], true);
+    buffer_boxed_abc(&mut output);
+    let future = output.as_mut().get_mut().close_async();
+    let mut future = std::pin::pin!(future);
+
+    let error = match Future::poll(future.as_mut(), &mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("boxed named close should report the terminal failure: {other:?}"),
+    };
+    let (delivered, terminal) = error.close_details().expect("typed close details");
+    assert_eq!(TransferProgress::Exact(3), delivered);
+    assert_eq!(TransferProgress::Exact(0), terminal.progress());
+    assert_eq!(io::ErrorKind::Other, terminal.kind());
+    assert_eq!(3, state.borrow().written.len());
+    assert_eq!(1, state.borrow().close_calls);
 }
