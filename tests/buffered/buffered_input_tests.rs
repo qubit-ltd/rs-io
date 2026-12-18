@@ -15,6 +15,8 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use qubit_io::BufferedInput;
 use qubit_io::EnsuredBufferedInput;
@@ -110,6 +112,177 @@ fn test_refill_nested_recovery_interrupted_error_is_not_retried() {
     assert_eq!(ErrorKind::Other, original.kind());
     assert_eq!(TransferProgress::Exact(0), original.progress());
     assert_eq!("original failure", original.raw_io_error().unwrap().to_string());
+}
+
+struct CyclicErrorSource {
+    source_calls: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Display for CyclicErrorSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("cyclic interrupted source")
+    }
+}
+
+impl std::fmt::Debug for CyclicErrorSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl StdError for CyclicErrorSource {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        let calls = self.source_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(calls <= 80, "source scan exceeded its fail-safe count");
+        Some(self)
+    }
+}
+
+struct PrefixThenCyclicInterruptedInput {
+    calls: usize,
+    source_calls: Arc<AtomicUsize>,
+}
+
+impl Input for PrefixThenCyclicInterruptedInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            let read = count.min(2);
+            output[index..index + read].copy_from_slice(b"ab".get(..read).expect("prefix fits"));
+            return Ok(read);
+        }
+        Err(TransferError::from_io(
+            Error::new(
+                ErrorKind::Interrupted,
+                CyclicErrorSource {
+                    source_calls: Arc::clone(&self.source_calls),
+                },
+            ),
+            TransferProgress::Exact(0),
+        ))
+    }
+}
+
+#[test]
+fn test_read_fully_returns_interrupted_error_with_cyclic_source_after_prefix() {
+    let source_calls = Arc::new(AtomicUsize::new(0));
+    let inner = PrefixThenCyclicInterruptedInput {
+        calls: 0,
+        source_calls: Arc::clone(&source_calls),
+    };
+    let mut input = BufferedInput::with_capacity(inner, 4);
+    let mut output = [0; 4];
+
+    let error = input
+        .read_fully(&mut output)
+        .expect_err("cyclic interrupted source must stop aggregate retry");
+
+    assert_eq!(ErrorKind::Interrupted, error.kind());
+    assert_eq!(TransferProgress::Exact(2), error.progress());
+    assert_eq!(b"ab\0\0", &output);
+    assert_eq!(2, input.inner().calls);
+    assert_eq!(64, source_calls.load(Ordering::SeqCst));
+    let original_source = error
+        .raw_io_error()
+        .and_then(Error::get_ref)
+        .and_then(|cause| cause.downcast_ref::<CyclicErrorSource>())
+        .expect("original interrupted I/O error payload must be preserved");
+    assert!(Arc::ptr_eq(&source_calls, &original_source.source_calls));
+}
+
+struct FiniteErrorSource {
+    next: Box<dyn StdError + Send + Sync>,
+    source_calls: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Display for FiniteErrorSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("finite interrupted source")
+    }
+}
+
+impl std::fmt::Debug for FiniteErrorSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl StdError for FiniteErrorSource {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.source_calls.fetch_add(1, Ordering::SeqCst);
+        Some(self.next.as_ref())
+    }
+}
+
+struct FiniteRecoveryInterruptedInput {
+    calls: usize,
+    error: Error,
+}
+
+impl Input for FiniteRecoveryInterruptedInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        Err(TransferError::from_io(
+            std::mem::replace(&mut self.error, Error::other("input retried after interruption")),
+            TransferProgress::Exact(0),
+        ))
+    }
+}
+
+fn finite_recovery_error(recovery_position: usize, source_calls: Arc<AtomicUsize>) -> Error {
+    let recovery = TransferError::recovery_required(Arc::new(TransferError::from_io(
+        Error::other("original recovery failure"),
+        TransferProgress::Exact(0),
+    )));
+    let mut next: Box<dyn StdError + Send + Sync> = Box::new(recovery);
+    for _ in 0..recovery_position.saturating_sub(2) {
+        next = Box::new(FiniteErrorSource {
+            next,
+            source_calls: Arc::clone(&source_calls),
+        });
+    }
+    Error::new(
+        ErrorKind::Interrupted,
+        FiniteErrorSource { next, source_calls },
+    )
+}
+
+fn assert_finite_recovery_chain_is_not_retried(recovery_position: usize, expected_source_calls: usize) {
+    let source_calls = Arc::new(AtomicUsize::new(0));
+    let error = finite_recovery_error(recovery_position, Arc::clone(&source_calls));
+    let mut input = BufferedInput::with_capacity(
+        FiniteRecoveryInterruptedInput { calls: 0, error },
+        4,
+    );
+
+    let error = input
+        .read_fully(&mut [0; 1])
+        .expect_err("recovery-required interrupted error must be returned");
+
+    assert_eq!(ErrorKind::Interrupted, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(1, input.inner().calls);
+    assert_eq!(expected_source_calls, source_calls.load(Ordering::SeqCst));
+    let original_source = error
+        .raw_io_error()
+        .and_then(Error::get_ref)
+        .and_then(|cause| cause.downcast_ref::<FiniteErrorSource>())
+        .expect("original interrupted I/O payload must remain available");
+    assert!(Arc::ptr_eq(&source_calls, &original_source.source_calls));
+}
+
+#[test]
+fn test_interrupted_source_scan_checks_last_budget_node() {
+    assert_finite_recovery_chain_is_not_retried(64, 63);
+}
+
+#[test]
+fn test_interrupted_source_scan_refuses_unexamined_node_beyond_budget() {
+    assert_finite_recovery_chain_is_not_retried(65, 64);
 }
 
 #[test]
