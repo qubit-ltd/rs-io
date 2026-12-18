@@ -508,13 +508,17 @@ fn test_nested_direct_write_and_recovery_share_original_io_cause() {
     let first = outer.write(b"abcde").expect_err("nested direct write should fail");
     let first_io = first.raw_io_error().expect("first error should retain an I/O cause");
     assert_eq!(TransferProgress::AtLeast(2), first.progress());
-    let first_shared_cause = transfer_error_in_source_chain(&first)
-        .expect("first error source should retain the selected structured cause");
+    let first_shared_cause =
+        transfer_error_in_source_chain(&first).expect("first error source should retain the selected structured cause");
     let original_io = first_shared_cause
         .raw_io_error()
         .expect("structured cause should locate the original I/O leaf");
-    let second = outer.write(b"abcde").expect_err("latched output should reject another write");
-    let second_io = second.raw_io_error().expect("recovery error should retain an I/O cause");
+    let second = outer
+        .write(b"abcde")
+        .expect_err("latched output should reject another write");
+    let second_io = second
+        .raw_io_error()
+        .expect("recovery error should retain an I/O cause");
     assert!(matches!(
         &second,
         TransferError::RecoveryRequired {
@@ -522,7 +526,8 @@ fn test_nested_direct_write_and_recovery_share_original_io_cause() {
             ..
         }
     ));
-    let recovery_cause = transfer_error_in_source_chain(&second).expect("recovery source should retain the shared cause");
+    let recovery_cause =
+        transfer_error_in_source_chain(&second).expect("recovery source should retain the shared cause");
     let recovery_io = recovery_cause
         .raw_io_error()
         .expect("recovery structured cause should locate the original I/O leaf");
@@ -531,7 +536,9 @@ fn test_nested_direct_write_and_recovery_share_original_io_cause() {
     assert!(std::ptr::eq(original_io, recovery_io));
     assert!(std::ptr::eq(
         recovery_cause,
-        second.recovery_cause().expect("recovery error should expose its original cause"),
+        second
+            .recovery_cause()
+            .expect("recovery error should expose its original cause"),
     ));
     assert_eq!(1, *calls.lock().expect("sink call counter should be available"));
     assert_eq!(
