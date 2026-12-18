@@ -634,6 +634,153 @@ fn transfer_error_in_source_chain<'a>(error: &'a (dyn std::error::Error + 'stati
     }
 }
 
+fn mirror_diagnostic(error: &TransferError) -> Option<&TransferError> {
+    if error.branch_error().is_some() {
+        return Some(error);
+    }
+    let payload = error.raw_io_error()?.get_ref()?;
+    let diagnostic = payload.downcast_ref::<TransferError>()?;
+    diagnostic.branch_error().map(|_| diagnostic)
+}
+
+#[derive(Clone, Copy)]
+enum MirrorWriteResult {
+    Error {
+        primary: TransferProgress,
+        mirrored: TransferProgress,
+    },
+    Success(usize),
+}
+
+struct MirrorWriteStep {
+    request: &'static [u8],
+    result: MirrorWriteResult,
+}
+
+struct MirrorOverreportSink {
+    steps: Vec<MirrorWriteStep>,
+    writes: usize,
+    flushes: usize,
+}
+
+impl Output for MirrorOverreportSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> TransferResult<usize> {
+        let step = self.steps.get(self.writes).expect("unexpected underlying write");
+        assert_eq!(step.request, &input[index..index + count]);
+        self.writes += 1;
+        match step.result {
+            MirrorWriteResult::Error { primary, mirrored } => {
+                let cause = TransferError::from_io(Error::other("scripted mirrored write error"), mirrored);
+                Err(TransferError::mirror(None, Some(cause), primary, mirrored)
+                    .expect("mirror failure has a branch cause"))
+            }
+            MirrorWriteResult::Success(written) => Ok(written),
+        }
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        self.flushes += 1;
+        panic!("unexpected final flush")
+    }
+}
+
+#[test]
+fn test_sync_drain_mirror_overreport_preserves_window() {
+    let scenarios = [
+        (
+            vec![MirrorWriteStep {
+                request: b"abc",
+                result: MirrorWriteResult::Error {
+                    primary: TransferProgress::Exact(1),
+                    mirrored: TransferProgress::Exact(4),
+                },
+            }],
+            TransferProgress::AtLeast(0),
+            TransferProgress::Exact(4),
+            b"abc".as_slice(),
+            1,
+        ),
+        (
+            vec![
+                MirrorWriteStep {
+                    request: b"abc",
+                    result: MirrorWriteResult::Success(1),
+                },
+                MirrorWriteStep {
+                    request: b"bc",
+                    result: MirrorWriteResult::Error {
+                        primary: TransferProgress::Exact(1),
+                        mirrored: TransferProgress::Exact(3),
+                    },
+                },
+            ],
+            TransferProgress::AtLeast(1),
+            TransferProgress::Exact(3),
+            b"bc".as_slice(),
+            2,
+        ),
+    ];
+
+    for (steps, expected_progress, expected_mirrored, expected_window, expected_writes) in scenarios {
+        let mut output = BufferedOutput::with_capacity(
+            MirrorOverreportSink {
+                steps,
+                writes: 0,
+                flushes: 0,
+            },
+            4,
+        );
+        output.write_fully(b"abc").expect("input should buffer");
+
+        let error = output.flush().expect_err("over-reported mirror progress must fail");
+        assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(expected_progress, error.progress());
+        let diagnostic = mirror_diagnostic(&error).expect("mirror diagnostic is retained");
+        assert_eq!(TransferProgress::Exact(1), diagnostic.progress());
+        assert!(diagnostic.primary_error().is_none());
+        assert_eq!(Some(expected_mirrored), diagnostic.branch_error().map(TransferError::progress));
+
+        let retry = output.flush().expect_err("indeterminate output must reject retry");
+        assert!(matches!(retry, TransferError::RecoveryRequired { progress: TransferProgress::Exact(0), .. }));
+        let (sink, recovery) = output.into_parts();
+        match recovery {
+            BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(expected_window, buffer.readable()),
+            BufferedOutputRecovery::Pending(_) => panic!("over-reported mirror progress is indeterminate"),
+        }
+        assert_eq!(expected_writes, sink.writes);
+        assert_eq!(0, sink.flushes);
+    }
+
+    let mut output = BufferedOutput::with_capacity(
+        MirrorOverreportSink {
+            steps: vec![MirrorWriteStep {
+                request: b"abc",
+                result: MirrorWriteResult::Error {
+                    primary: TransferProgress::Exact(1),
+                    mirrored: TransferProgress::Exact(2),
+                },
+            }],
+            writes: 0,
+            flushes: 0,
+        },
+        4,
+    );
+    output.write_fully(b"abc").expect("input should buffer");
+
+    let error = output.flush().expect_err("primary write failure must be returned");
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    let diagnostic = mirror_diagnostic(&error).expect("mirror diagnostic is retained");
+    assert_eq!(TransferProgress::Exact(1), diagnostic.progress());
+    assert!(diagnostic.primary_error().is_none());
+    assert_eq!(Some(TransferProgress::Exact(2)), diagnostic.branch_error().map(TransferError::progress));
+    let (sink, recovery) = output.into_parts();
+    assert_eq!(1, sink.writes);
+    assert_eq!(0, sink.flushes);
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.readable() == b"bc"));
+}
+
 fn custom_payload_source_in_source_chain<'a>(
     mut error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a CustomPayloadSource> {
