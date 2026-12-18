@@ -6,6 +6,7 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
@@ -45,6 +46,10 @@ use sha2::Digest;
 
 fn transfer_error(error: Error) -> TransferError {
     TransferError::from_io(error, TransferProgress::Exact(0))
+}
+
+fn marked_close_error(kind: ErrorKind, progress: TransferProgress) -> TransferError {
+    TransferError::from_io(Error::new(kind, "marked close failure"), progress)
 }
 
 enum ReadStep {
@@ -115,6 +120,12 @@ enum FlushStep {
     Pending,
 }
 
+enum CloseStep {
+    Success,
+    Error(TransferError),
+    Pending,
+}
+
 struct ScriptedOutput {
     bytes: Vec<u8>,
     written_observer: Rc<RefCell<Vec<u8>>>,
@@ -124,7 +135,8 @@ struct ScriptedOutput {
     marker: usize,
     closed: bool,
     close_calls: usize,
-    close_error: Option<ErrorKind>,
+    close_observer: Rc<Cell<usize>>,
+    close_steps: VecDeque<CloseStep>,
 }
 
 impl ScriptedOutput {
@@ -142,12 +154,18 @@ impl ScriptedOutput {
             marker: 0,
             closed: false,
             close_calls: 0,
-            close_error: None,
+            close_observer: Rc::new(Cell::new(0)),
+            close_steps: VecDeque::new(),
         }
     }
 
     fn with_close_error(mut self, kind: ErrorKind) -> Self {
-        self.close_error = Some(kind);
+        self.close_steps.push_back(CloseStep::Error(transfer_error(Error::new(kind, "scripted close failure"))));
+        self
+    }
+
+    fn with_close_steps(mut self, steps: impl IntoIterator<Item = CloseStep>) -> Self {
+        self.close_steps.extend(steps);
         self
     }
 }
@@ -155,8 +173,11 @@ impl ScriptedOutput {
 impl AsyncClose for ScriptedOutput {
     fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         self.close_calls += 1;
-        if let Some(kind) = self.close_error.take() {
-            return Poll::Ready(Err(transfer_error(Error::new(kind, "scripted close failure"))));
+        self.close_observer.set(self.close_observer.get() + 1);
+        match self.close_steps.pop_front().unwrap_or(CloseStep::Success) {
+            CloseStep::Error(error) => return Poll::Ready(Err(error)),
+            CloseStep::Pending => return Poll::Pending,
+            CloseStep::Success => {}
         }
         self.closed = true;
         Poll::Ready(Ok(()))
@@ -273,6 +294,118 @@ fn test_async_output_wrappers_reject_forbidden_close_error_kinds() {
             assert_eq!(ErrorKind::InvalidData, error.kind());
         }
     }
+}
+
+fn assert_direct_close_progress_contract<W>(make_wrapper: impl Fn(ScriptedOutput) -> W)
+where
+    W: AsyncClose + Unpin,
+{
+    let primary_zero = marked_close_error(ErrorKind::Other, TransferProgress::Exact(0));
+    let mirror_branch = marked_close_error(ErrorKind::BrokenPipe, TransferProgress::AtLeast(0));
+    let cases = [
+        marked_close_error(ErrorKind::BrokenPipe, TransferProgress::Exact(1)),
+        marked_close_error(ErrorKind::BrokenPipe, TransferProgress::AtLeast(0)),
+        TransferError::mirror(
+            Some(primary_zero),
+            Some(mirror_branch),
+            TransferProgress::Exact(0),
+            TransferProgress::AtLeast(0),
+        )
+        .expect("scripted mirrored error should be valid"),
+    ];
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for original in cases {
+        let terminal = ScriptedOutput::new([], [], false)
+            .with_close_steps([CloseStep::Error(original)]);
+        let calls = Rc::clone(&terminal.close_observer);
+        let mut wrapper = make_wrapper(terminal);
+        let error = match AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("illegal close progress should be rejected: {other:?}"),
+        };
+        assert_eq!(ErrorKind::InvalidData, error.kind());
+        assert_eq!(TransferProgress::AtLeast(0), error.progress());
+        assert_eq!("marked close failure", error.raw_io_error().unwrap().to_string());
+        assert_eq!(1, calls.get(), "one wrapper poll must make one terminal poll");
+    }
+
+    let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Error(
+        marked_close_error(ErrorKind::BrokenPipe, TransferProgress::Exact(0)),
+    )]);
+    let calls = Rc::clone(&terminal.close_observer);
+    let mut wrapper = make_wrapper(terminal);
+    let error = match AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("legal zero-progress close error should be preserved: {other:?}"),
+    };
+    assert_eq!(ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(1, calls.get());
+
+    let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Error(
+        marked_close_error(ErrorKind::WouldBlock, TransferProgress::Exact(0)),
+    )]);
+    let calls = Rc::clone(&terminal.close_observer);
+    let mut wrapper = make_wrapper(terminal);
+    let error = match AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("forbidden close error should be normalized: {other:?}"),
+    };
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert_eq!(1, calls.get());
+
+    let terminal = ScriptedOutput::new([], [], false)
+        .with_close_steps([CloseStep::Pending, CloseStep::Success]);
+    let calls = Rc::clone(&terminal.close_observer);
+    let mut wrapper = make_wrapper(terminal);
+    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx), Poll::Pending));
+    assert_eq!(1, calls.get());
+    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(2, calls.get());
+}
+
+#[test]
+fn test_async_output_wrappers_validate_direct_close_progress() {
+    assert_direct_close_progress_contract(AsyncCountingOutput::new);
+    assert_direct_close_progress_contract(|inner| AsyncLimitOutput::new(inner, 10));
+    assert_direct_close_progress_contract(|inner| AsyncChecksumOutput::new(inner, DefaultHasher::new()));
+    #[cfg(feature = "digest")]
+    assert_direct_close_progress_contract(|inner| AsyncDigestOutput::new(inner, sha2::Sha256::new()));
+}
+
+fn assert_direct_buffered_close_failure<W>(make_wrapper: impl Fn(AsyncBufferedOutput<ScriptedOutput>) -> W)
+where
+    W: AsyncOutput<Item = u8> + AsyncClose + Unpin,
+{
+    let terminal = ScriptedOutput::new([WriteStep::Error(ErrorKind::BrokenPipe)], [], false);
+    let close_calls = Rc::clone(&terminal.close_observer);
+    let buffered = AsyncBufferedOutput::with_capacity(terminal, 8);
+    let mut wrapper = make_wrapper(buffered);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut wrapper).poll_write(&mut cx, b"pending"),
+        Poll::Ready(Ok(7))
+    ));
+
+    let error = match AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("buffered close should report its drain failure: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert!(error_has_drain_progress(&error, TransferProgress::Exact(0)));
+    assert!(error_chain_contains(&error, "scripted write failure"));
+    assert_eq!(0, close_calls.get(), "drain failure must prevent terminal close");
+}
+
+#[test]
+fn test_async_output_wrappers_preserve_direct_buffered_close_diagnostics() {
+    assert_direct_buffered_close_failure(AsyncCountingOutput::new);
+    assert_direct_buffered_close_failure(|inner| AsyncLimitOutput::new(inner, 10));
+    assert_direct_buffered_close_failure(|inner| AsyncChecksumOutput::new(inner, DefaultHasher::new()));
+    #[cfg(feature = "digest")]
+    assert_direct_buffered_close_failure(|inner| AsyncDigestOutput::new(inner, sha2::Sha256::new()));
 }
 
 #[test]
