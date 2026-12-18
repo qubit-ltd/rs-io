@@ -111,7 +111,10 @@ fn is_fully_determinate(error: &TransferError) -> bool {
 /// `Pending`.
 /// A new write request that first drains older buffered items reports a drain
 /// failure as `Drain/Exact(0)` for the new request; its nested cause retains
-/// progress made while draining the older window.
+/// progress made while draining the older window. For example, with old
+/// window `ab` and new input `c`, if the sink writes `a` and then returns
+/// `Ok(0)`, the error is outer `Drain/Exact(0)` with nested
+/// `WriteZero/Exact(1)`, and `b` remains pending.
 ///
 /// Dropping a `BufferedOutput` with determinate recovery makes a best-effort
 /// attempt to write pending buffered items, but drop-time errors are ignored.
@@ -550,16 +553,21 @@ where
     /// input directly. Draining converts an underlying `Ok(0)` into
     /// [`ErrorKind::WriteZero`] and an impossible count into
     /// [`ErrorKind::InvalidData`]; these known outcomes keep the unwritten
-    /// suffix pending. Direct writes return the wrapped writer's `Ok(0)` or
-    /// error unchanged. A returned error with valid, fully determinate
-    /// progress leaves recovery determinate, including `WriteZero/Exact(0)`;
+    /// suffix pending. A direct `Ok(0)` is returned unchanged because this
+    /// single write operation may make no progress. A directly returned error
+    /// is returned unchanged when its progress fits the request. A returned
+    /// error with valid, fully determinate progress leaves recovery
+    /// determinate, including `WriteZero/Exact(0)`;
     /// valid partial `Exact` progress consumes only its confirmed prefix. An
     /// `AtLeast` report or uncertain structured `Drain`/`Mirror` cause makes
     /// recovery indeterminate, even when this layer reports `Exact`. `Io` and
     /// `Flush` nodes are classified by their own progress; arbitrary I/O
     /// payload source chains are opaque to this check. An impossible
     /// count is rejected as [`ErrorKind::InvalidData`] without consuming the
-    /// reported count. Later operations return `RecoveryRequired`, inherit
+    /// reported count. A successful over-report or failed write with progress
+    /// beyond the request becomes `InvalidData/AtLeast(0)` for this single
+    /// request: only the known lower bound is retained and recovery is latched
+    /// indeterminate. Later operations return `RecoveryRequired`, inherit
     /// the latched cause's error kind, and preserve the cause structurally. If
     /// an inner call unwinds before returning an error, recovery is
     /// indeterminate with a synthetic `Other/AtLeast(0)` cause.
@@ -610,9 +618,15 @@ where
     /// Returns errors produced while draining pending items or writing a large
     /// input directly. Draining converts an underlying `Ok(0)` into
     /// [`ErrorKind::WriteZero`] and an impossible count into
-    /// [`ErrorKind::InvalidData`]. Direct writes return an underlying error
-    /// unchanged, and a direct `Ok(0)` is valid zero progress for this single
-    /// write operation. A direct over-report becomes `InvalidData/AtLeast(0)`.
+    /// [`ErrorKind::InvalidData`]. A direct `Ok(0)` is valid zero progress for
+    /// this single write operation and is returned unchanged. A directly
+    /// returned error whose progress fits the request is preserved, including
+    /// its ordinary I/O payload as a leaf; uncertain structured causes are
+    /// returned through a shared view so the original diagnostic remains
+    /// available. A successful count over-report or a failed error whose
+    /// progress exceeds the request becomes `InvalidData/AtLeast(0)` for this
+    /// single request, keeps only the known lower bound, and latches
+    /// indeterminate recovery.
     /// A direct large write is not stored in the recovery buffer; the caller
     /// retains its source slice and uses returned progress to select
     /// any suffix. Valid fully determinate progress leaves the buffered
@@ -667,13 +681,14 @@ where
     /// large input directly to the wrapped writer. Drain failures include
     /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
     /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
-    /// it reports more items than the requested range contained. A normal
-    /// returned final flush error is wrapped as `Flush/Exact(n)`, where `n`
-    /// is the number drained by this layer before delegation; that flush-stage
-    /// progress does not replace progress nested in the structured cause. For
-    /// a large request bypassing the buffer, `Ok(0)` becomes `WriteZero` when
-    /// more progress is required, and the caller retains the request. Returns
-    /// `RecoveryRequired` with the latched cause's error kind if an inner I/O
+    /// it reports more items than the requested range contained. A large
+    /// request bypassing the buffer converts `Ok(0)` to `WriteZero` when more
+    /// progress is required and leaves the request with the caller. A
+    /// successful count over-report or failed progress report beyond the
+    /// request is normalized to `InvalidData/AtLeast(n)`, where `n` is the
+    /// prefix already confirmed by this operation, and latches indeterminate
+    /// recovery. This method does not call [`Self::flush`]; final flush errors
+    /// are returned by that method. Returns `RecoveryRequired` with the latched cause's error kind if an inner I/O
     /// operation has indeterminate recovery. If this request first drains
     /// older buffered items and that drain fails, the outer error is
     /// `Drain/Exact(0)` for this request; the nested cause retains progress
@@ -770,8 +785,9 @@ where
     /// other uncertain causes make recovery indeterminate, even with outer
     /// `Exact` progress. Also returns
     /// [`ErrorKind::InvalidData`] if the writer reports an impossible item
-    /// count, or any error returned by [`Output::flush`] after the buffer has
-    /// drained. A normally returned inner flush error is wrapped in
+    /// count. This method does not perform a final flush; call
+    /// [`Self::flush`] to flush the wrapped output and receive any final flush
+    /// error. A normally returned inner flush error is wrapped in
     /// [`TransferError::Flush`] with `Exact` progress equal to the number of
     /// items this layer drained; it does not make recovery indeterminate.
     /// Normally returned position-query and seek errors likewise do not latch
@@ -809,9 +825,10 @@ where
     /// make recovery indeterminate. Returns [`ErrorKind::InvalidData`] if
     /// adding the pending item count overflows `u64`, or `RecoveryRequired`
     /// with the latched cause's error kind if recovery is already
-    /// indeterminate on entry, represented as [`SeekError::Drain`]. Overflow
-    /// is [`SeekError::Primary`]; errors returned by the inner position
-    /// query retain their original [`SeekError`] shape.
+    /// indeterminate on entry. That refusal is `SeekError::Drain` with the
+    /// `RecoveryRequired` cause and both position fields `None`. Overflow is
+    /// [`SeekError::Primary`]; errors returned by the inner position query
+    /// retain their original [`SeekError`] shape.
     ///
     /// # Panics
     ///
@@ -873,8 +890,10 @@ where
     /// make recovery indeterminate. A `Current(0)` position query has the
     /// same rule and does not drain the buffer. Returns `RecoveryRequired`
     /// with the latched cause's error kind if recovery is already
-    /// indeterminate on entry, represented as [`SeekError::Drain`]. Drain
-    /// failures also use `SeekError::Drain`; after a successful drain,
+    /// indeterminate on entry, represented as `SeekError::Drain` with the
+    /// `RecoveryRequired` cause and both position fields `None`. Drain
+    /// failures before delegation also use `SeekError::Drain`; after a
+    /// successful drain,
     /// delegated seek errors retain their inner shape, including
     /// [`SeekError::Branch`] from a tee output.
     ///
@@ -1308,8 +1327,12 @@ where
     /// wrapper-generated `WriteZero` records exact zero progress and preserves
     /// the determinate window. A directly returned error preserves the window
     /// only when its progress and complete structured `Drain`/`Mirror` cause
-    /// tree are determinate; I/O payload source chains are opaque to this
-    /// check. If the request first drains older buffered items and that drain
+    /// tree are determinate; `Io` and `Flush` cause nodes use their own
+    /// progress, and arbitrary I/O payload source chains are opaque to this
+    /// check. A success count over-report or failed progress over-report is
+    /// rejected as `InvalidData/AtLeast(0)` for a direct write, preserving
+    /// only the known lower bound and latching recovery as indeterminate. If
+    /// the request first drains older buffered items and that drain
     /// fails, the outer error is `Drain/Exact(0)` for this request while its
     /// nested cause retains progress from draining the old window. An
     /// indeterminate failure latches its cause; later operations
@@ -1474,9 +1497,10 @@ where
     ///
     /// Returns an error reported while draining pending items or seeking the
     /// wrapped output, or `RecoveryRequired` with the latched cause's error
-    /// kind if an inner I/O operation has indeterminate recovery. Drain
-    /// failures are represented by `SeekError::Drain` and retain their cause;
-    /// the primary and branch position fields are `None` before delegation.
+    /// kind if an inner I/O operation has indeterminate recovery. Entry-time
+    /// recovery rejection is wrapped in `SeekError::Drain` with the
+    /// `RecoveryRequired` cause and both position fields `None`. Drain
+    /// failures before delegation use the same `SeekError::Drain` shape.
     /// Errors returned after delegation preserve the wrapped seek error shape.
     #[inline(always)]
     fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {

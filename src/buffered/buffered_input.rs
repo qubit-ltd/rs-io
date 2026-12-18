@@ -453,10 +453,14 @@ where
     /// zero can mean temporary unavailability as well as EOF.
     ///
     /// A request larger than the buffer capacity returns an error without
-    /// changing the unread window. EOF before `count` items leaves the partial
-    /// window readable. Errors from the wrapped input, including
+    /// changing the unread window. A nonempty refill that returns zero before
+    /// `count` items are available leaves the partial window readable; zero
+    /// can mean temporary unavailability and does not establish permanent EOF.
+    /// Errors from the wrapped input, including
     /// [`ErrorKind::UnexpectedEof`], also leave already readable items in the
-    /// window. A zero request is already satisfied and performs no refill;
+    /// window. If an earlier refill succeeded before a later refill fails, the
+    /// returned error includes that successful progress and any valid prefix
+    /// reported by the failing read. A zero request is already satisfied and performs no refill;
     /// the same is true when the unread window already contains `count` items.
     ///
     /// # Errors
@@ -469,7 +473,8 @@ where
     /// with `Exact(0)` progress are retried only when their bounded
     /// source-chain scan completes without finding a structured recovery
     /// refusal; an incomplete scan or refusal may return the original
-    /// `Interrupted` error unchanged. Also returns [`ErrorKind::InvalidData`]
+    /// `Interrupted` error unchanged. Partial or uncertain progress is not
+    /// retried. Also returns [`ErrorKind::InvalidData`]
     /// if a previous seek failure left the wrapped input position unknown.
     #[inline(always)]
     pub fn fill_until(&mut self, count: usize) -> Result<bool> {
@@ -485,16 +490,20 @@ where
 
     /// Ensures that at least `count` unread items are available.
     ///
-    /// Unlike [`Self::fill_until`], this method treats a zero read before the
-    /// requested item count as [`ErrorKind::UnexpectedEof`]. A zero read can
-    /// mean temporary unavailability as well as EOF. Any partial items buffered
+    /// Unlike [`Self::fill_until`], this method treats a nonempty zero read
+    /// before the requested item count is available as
+    /// [`ErrorKind::UnexpectedEof`]. A zero read can mean temporary
+    /// unavailability as well as EOF, so this error reports that this call
+    /// failed to meet the request, not that the source has permanently ended.
+    /// Any partial items buffered
     /// before that zero read are consumed so callers observe the same
     /// logical position as a failed exact read. A zero request or a request
     /// already satisfied by the unread window performs no refill. A request
     /// larger than capacity leaves the unread window unchanged. Errors returned
     /// directly by the wrapped input, including
     /// [`ErrorKind::UnexpectedEof`], preserve readable items and the original
-    /// diagnostic.
+    /// diagnostic and any successful refill progress accumulated earlier in
+    /// this call.
     ///
     /// # Parameters
     ///
@@ -506,8 +515,13 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::UnexpectedEof`] if EOF is reached before `count`
-    /// items are available. Returns [`ErrorKind::InvalidInput`] when `count`
+    /// Returns [`ErrorKind::UnexpectedEof`] if a nonempty refill returns zero
+    /// before `count` items are available. This zero read may be temporary.
+    /// The error consumes the insufficient unread window; its progress counts
+    /// items successfully refilled during this call. A directly returned
+    /// wrapped-input error preserves its kind and I/O leaf, includes earlier
+    /// successful refill progress, and leaves the readable window available.
+    /// Returns [`ErrorKind::InvalidInput`] when `count`
     /// exceeds the internal buffer capacity. Returns [`ErrorKind::InvalidData`]
     /// if the wrapped reader reports more items than the spare buffer range
     /// could hold. Returns other errors produced by the wrapped reader while
@@ -515,6 +529,7 @@ where
     /// progress are retried only when their bounded
     /// source-chain scan completes without a structured recovery refusal; an
     /// incomplete scan or refusal may return the original error unchanged.
+    /// Partial or uncertain progress is not retried.
     /// Returns [`ErrorKind::InvalidData`] if a previous seek failure left the
     /// wrapped input position unknown.
     #[inline(always)]
