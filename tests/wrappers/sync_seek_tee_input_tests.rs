@@ -209,6 +209,7 @@ fn test_sync_seek_tee_input_seeks_source_then_aligns_branch() {
         .seek_to(SeekFrom::Start(7))
         .expect_err("source seek error should be returned");
     assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(qubit_io::SeekErrorStage::Primary, error.stage());
     assert_eq!(5, input.branch().position);
 
     input.inner_mut().seek_error = None;
@@ -217,8 +218,31 @@ fn test_sync_seek_tee_input_seeks_source_then_aligns_branch() {
         .seek_to(SeekFrom::Start(9))
         .expect_err("branch seek error should be returned");
     assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(qubit_io::SeekErrorStage::Branch, error.stage());
     assert_eq!(9, input.inner().position);
     assert_eq!(5, input.branch().position);
+}
+
+#[test]
+fn test_sync_seek_tee_input_primary_seek_failure_does_not_probe_branch() {
+    let mut primary = ScriptedInput::<u8>::items(vec![]);
+    primary.seek_error = Some("source seek failed");
+    let mut input = SyncSeekTeeInput::new(primary, ErrorBranch::os_error());
+
+    let error = input
+        .seek_to(SeekFrom::Start(7))
+        .expect_err("source seek error should be returned");
+    assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(qubit_io::SeekErrorStage::Primary, error.stage());
+    assert_eq!(None, error.primary_position());
+    assert_eq!(None, error.branch_position());
+    assert_eq!(0, input.branch().seek_calls);
+    assert_eq!(0, input.branch().write_calls);
+
+    input.inner_mut().seek_error = None;
+    assert_eq!(7, input.seek_to(SeekFrom::Start(7)).expect("absolute recovery aligns both routes"));
+    assert_eq!(7, input.inner().position);
+    assert_eq!(7, input.branch().position);
 }
 
 #[test]

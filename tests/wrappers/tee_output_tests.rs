@@ -410,7 +410,7 @@ fn test_tee_output_seeks_primary_then_aligns_branch() {
         .expect_err("primary seek error should be returned");
     assert_eq!(ErrorKind::Other, error.kind());
     assert_eq!(None, error.primary_position());
-    assert_eq!(Some(7), error.branch_position());
+    assert_eq!(None, error.branch_position());
     assert_eq!(7, output.branch().position);
 
     output.inner_mut().seek_error = None;
@@ -419,10 +419,60 @@ fn test_tee_output_seeks_primary_then_aligns_branch() {
         .seek_to(SeekFrom::Start(11))
         .expect_err("branch seek error should be returned");
     assert_eq!(ErrorKind::Other, error.kind());
+    assert_eq!(SeekErrorStage::Branch, error.stage());
     assert_eq!(Some(11), error.primary_position());
     assert_eq!(None, error.branch_position());
     assert_eq!(11, output.inner().position);
     assert_eq!(7, output.branch().position);
+}
+
+#[test]
+fn test_tee_output_primary_seek_failure_does_not_probe_branch() {
+    let mut primary = ScriptedOutput::<u8>::accepting();
+    primary.seek_error = Some("primary seek failed");
+    let mut output = TeeOutput::new(primary, ErrorBranch::os_error());
+
+    let error = output
+        .seek_to(SeekFrom::Start(9))
+        .expect_err("primary seek error should be returned");
+    assert_eq!(SeekErrorStage::Primary, error.stage());
+    assert_eq!(None, error.primary_position());
+    assert_eq!(None, error.branch_position());
+    assert_eq!(0, output.branch().seek_calls);
+    assert_eq!(0, output.branch().write_calls);
+
+    output.inner_mut().seek_error = None;
+    assert_eq!(9, output.seek_to(SeekFrom::Start(9)).expect("absolute recovery aligns both routes"));
+    assert_eq!(9, output.inner().position);
+    assert_eq!(9, output.branch().position);
+}
+
+#[test]
+fn test_tee_output_primary_seek_failure_preserves_nested_buffered_branch() {
+    let mut pending_branch = BufferedOutput::with_capacity(ErrorBranch::os_error(), 8);
+    pending_branch.write_fully(b"pending").expect("buffer accepts pending bytes");
+    let nested = TeeOutput::new(ScriptedOutput::<u8>::accepting(), pending_branch);
+    let mut primary = ScriptedOutput::<u8>::accepting();
+    primary.seek_error = Some("primary seek failed");
+    let mut output = TeeOutput::new(primary, nested);
+
+    let error = output
+        .seek_to(SeekFrom::Start(9))
+        .expect_err("primary seek error should be returned");
+    assert_eq!(SeekErrorStage::Primary, error.stage());
+    assert_eq!(None, error.branch_position());
+    assert_eq!(0, output.branch_mut().branch_mut().inner_mut().write_calls);
+    assert_eq!(0, output.branch_mut().branch_mut().inner_mut().seek_calls);
+
+    let (_, nested, _) = output.into_parts();
+    let (_, pending_branch, _) = nested.into_parts();
+    let (inner, recovery) = pending_branch.into_parts();
+    assert_eq!(0, inner.write_calls);
+    assert_eq!(0, inner.seek_calls);
+    match recovery {
+        qubit_io::BufferedOutputRecovery::Pending(buffer) => assert_eq!(b"pending", buffer.readable()),
+        qubit_io::BufferedOutputRecovery::Indeterminate(_) => panic!("pending bytes were not written"),
+    }
 }
 
 #[test]
