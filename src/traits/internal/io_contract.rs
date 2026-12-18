@@ -10,7 +10,6 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Result;
 
-#[cfg(any(feature = "futures-io", feature = "tokio"))]
 /// Normalizes error kinds forbidden by the asynchronous I/O contract.
 ///
 /// # Parameters

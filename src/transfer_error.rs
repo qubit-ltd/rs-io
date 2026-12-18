@@ -44,6 +44,15 @@ pub(crate) fn normalized_async_io_error(error: io::Error) -> io::Error {
 }
 
 /// Wraps an asynchronous adapter error while retaining its context and source.
+///
+/// # Parameters
+///
+/// - `error`: Original asynchronous I/O error to retain.
+/// - `message`: Context describing the violated asynchronous I/O contract.
+///
+/// # Returns
+///
+/// An `InvalidData` error whose source preserves the original error.
 #[cfg(any(feature = "futures-io", feature = "tokio"))]
 pub(crate) fn normalized_async_contract_io_error(error: io::Error, message: &'static str) -> io::Error {
     normalized_io_error::wrap(error, Some(message))
