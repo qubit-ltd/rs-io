@@ -291,6 +291,7 @@ struct DrainState {
     fail_flush: bool,
     fail_close: bool,
     unknown_close_report: bool,
+    terminal_close_error: Option<TransferError>,
 }
 
 struct DrainAccountingOutput(Rc<RefCell<DrainState>>);
@@ -349,6 +350,8 @@ impl AsyncClose for DrainAccountingOutput {
                 io::Error::other("scripted invalid close report"),
                 TransferProgress::AtLeast(0),
             )))
+        } else if let Some(error) = state.terminal_close_error.take() {
+            Poll::Ready(Err(error))
         } else if state.fail_close {
             Poll::Ready(Err(TransferError::from_io(
                 io::Error::other("scripted inner close error"),
@@ -429,6 +432,114 @@ fn buffer_abc(output: &mut Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>)
         unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
         Poll::Ready(Ok(3))
     ));
+}
+
+fn assert_close_leaf_identity(error: &TransferError, expected_code: i32) {
+    let mut deepest = error;
+    while let Some((_, cause)) = deepest.close_details() {
+        deepest = cause;
+    }
+    let raw = error.raw_io_error().expect("top-level original I/O leaf");
+    let deepest_raw = deepest.raw_io_error().expect("deepest close I/O leaf");
+    assert_eq!(Some(expected_code), raw.raw_os_error());
+    assert!(std::ptr::eq(raw, deepest_raw));
+}
+
+fn terminal_close_output(
+    steps: Vec<DrainStep>,
+) -> (
+    Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>,
+    Rc<RefCell<DrainState>>,
+) {
+    let (mut output, state) = drain_accounting_output(steps, false, false);
+    state.borrow_mut().terminal_close_error = Some(TransferError::from_io(
+        io::Error::from_raw_os_error(13),
+        TransferProgress::Exact(0),
+    ));
+    buffer_abc(&mut output);
+    (output, state)
+}
+
+fn nested_terminal_close_output() -> (
+    AsyncBufferedOutput<AsyncBufferedOutput<DrainAccountingOutput>>,
+    Rc<RefCell<DrainState>>,
+) {
+    let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(3)], false, false);
+    state.borrow_mut().terminal_close_error = Some(TransferError::from_io(
+        io::Error::from_raw_os_error(13),
+        TransferProgress::Exact(0),
+    ));
+    let mut output = AsyncBufferedOutput::with_capacity(*Pin::into_inner(inner), 8);
+    assert!(matches!(
+        unsafe { Pin::new(&mut output).poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+    (output, state)
+}
+
+#[test]
+fn test_direct_bare_close_traverses_terminal_close_diagnostic() {
+    let (mut output, state) = terminal_close_output(vec![DrainStep::Accept(3)]);
+    let error = match output.as_mut().poll_close(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("bare close should retain terminal failure: {other:?}"),
+    };
+    assert_close_leaf_identity(&error, 13);
+    assert_eq!(TransferProgress::Exact(3), error.close_details().unwrap().0);
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().write_calls);
+    assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_direct_named_close_traverses_terminal_close_diagnostic() {
+    let (output, state) = terminal_close_output(vec![DrainStep::Accept(3)]);
+    let mut output = std::pin::pin!(AsyncCountingOutput::new(*Pin::into_inner(output)));
+    let future = output.as_mut().get_mut().close_async();
+    let error = {
+        let mut future = std::pin::pin!(future);
+        match Future::poll(future.as_mut(), &mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("named close should retain terminal failure: {other:?}"),
+        }
+    };
+    assert_close_leaf_identity(&error, 13);
+    assert_eq!(TransferProgress::Exact(3), error.close_details().unwrap().0);
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().write_calls);
+    assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_nested_bare_close_traverses_terminal_close_diagnostic() {
+    let (output, state) = nested_terminal_close_output();
+    let mut output = std::pin::pin!(output);
+    let error = match output.as_mut().poll_close(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("nested bare close should retain terminal failure: {other:?}"),
+    };
+    assert_close_leaf_identity(&error, 13);
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().write_calls);
+    assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_nested_named_close_traverses_terminal_close_diagnostic() {
+    let (output, state) = nested_terminal_close_output();
+    let mut output = std::pin::pin!(output);
+    let future = output.as_mut().get_mut().close_async();
+    let error = {
+        let mut future = std::pin::pin!(future);
+        match Future::poll(future.as_mut(), &mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("nested named close should retain terminal failure: {other:?}"),
+        }
+    };
+    assert_close_leaf_identity(&error, 13);
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert_eq!(1, state.borrow().write_calls);
+    assert_eq!(1, state.borrow().close_calls);
 }
 
 #[test]

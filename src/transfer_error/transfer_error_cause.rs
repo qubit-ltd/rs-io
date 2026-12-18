@@ -75,11 +75,11 @@ impl TransferErrorCause {
         fn find(error: &TransferError) -> Option<&std::io::Error> {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
-                    if let Some(diagnostic) = cause
-                        .get_ref()
-                        .and_then(|source| source.downcast_ref::<super::PreCloseDiagnostic>())
-                    {
+                    let source = cause.get_ref();
+                    if let Some(diagnostic) = source.and_then(|s| s.downcast_ref::<super::PreCloseDiagnostic>()) {
                         diagnostic.cause.raw_io_error()
+                    } else if let Some(diagnostic) = source.and_then(|s| s.downcast_ref::<super::CloseDiagnostic>()) {
+                        diagnostic.cause.raw_io_error().or(Some(cause))
                     } else {
                         Some(cause)
                     }

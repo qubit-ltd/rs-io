@@ -1020,6 +1020,9 @@ fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
     if let Some(diagnostic) = source.downcast_ref::<PreCloseDiagnostic>() {
         return diagnostic.cause.raw_io_error();
     }
+    if let Some(diagnostic) = source.downcast_ref::<CloseDiagnostic>() {
+        return diagnostic.cause.raw_io_error().or(Some(cause));
+    }
     source
         .downcast_ref::<TransferErrorCause>()
         .and_then(TransferErrorCause::io_error)
@@ -1404,6 +1407,35 @@ mod tests {
             TransferProgress::Exact(0),
             shared.branch_error().expect("shared branch cause").progress()
         );
+    }
+
+    #[test]
+    fn test_shared_close_diagnostic_io_leaf_matches_owned_tree() {
+        let original = Error::from_raw_os_error(13);
+        let code = original.raw_os_error();
+        let close = TransferError::close_failure(
+            TransferProgress::Exact(3),
+            TransferError::from_io(original, TransferProgress::Exact(0)),
+        );
+        let (view, stored) = TransferError::into_shared_cause(close);
+        let owned_leaf = stored
+            .close_details()
+            .expect("owned close diagnostic")
+            .1
+            .raw_io_error()
+            .expect("owned original I/O leaf");
+        let view_leaf = view.raw_io_error().expect("shared close diagnostic I/O leaf");
+        assert_eq!(code, view_leaf.raw_os_error());
+        assert!(std::ptr::eq(owned_leaf, view_leaf));
+
+        let shared_source = StdError::source(&view)
+            .and_then(|source| source.downcast_ref::<Error>())
+            .and_then(Error::get_ref)
+            .and_then(|source| source.downcast_ref::<super::transfer_error_cause::TransferErrorCause>())
+            .expect("shared I/O source selects a TransferErrorCause");
+        let selected_leaf = shared_source.io_error().expect("selected shared I/O leaf");
+        assert_eq!(code, selected_leaf.raw_os_error());
+        assert!(std::ptr::eq(owned_leaf, selected_leaf));
     }
 
     #[test]
