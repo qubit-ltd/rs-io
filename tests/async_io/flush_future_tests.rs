@@ -1173,7 +1173,7 @@ fn test_flush_future_rejects_forbidden_error_kinds() {
         assert_eq!(ErrorKind::InvalidData, error.kind());
         assert_eq!(qubit_io::TransferProgress::Exact(0), error.progress());
         let normalized = error.raw_io_error().unwrap();
-        assert_eq!(ErrorKind::InvalidData, normalized.kind());
+        assert_eq!(kind, normalized.kind());
         assert!(normalized.to_string().contains("forbidden flush error"));
         assert!(
             normalized

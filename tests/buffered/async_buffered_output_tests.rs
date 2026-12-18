@@ -545,13 +545,13 @@ fn drain_accounting_output(
     )
 }
 
+type BoxedDrainAccountingOutput = Pin<Box<AsyncBufferedOutput<BoxAsyncOutput<DrainAccountingOutput>>>>;
+type DrainStateHandle = Rc<RefCell<DrainState>>;
+
 fn boxed_drain_accounting_output(
     steps: Vec<DrainStep>,
     fail_close: bool,
-) -> (
-    Pin<Box<AsyncBufferedOutput<BoxAsyncOutput<DrainAccountingOutput>>>>,
-    Rc<RefCell<DrainState>>,
-) {
+) -> (BoxedDrainAccountingOutput, DrainStateHandle) {
     let state = Rc::new(RefCell::new(DrainState {
         steps: VecDeque::from(steps),
         fail_close,
@@ -561,9 +561,7 @@ fn boxed_drain_accounting_output(
     (Box::pin(AsyncBufferedOutput::with_capacity(terminal, 8)), state)
 }
 
-fn buffer_boxed_abc(
-    output: &mut Pin<Box<AsyncBufferedOutput<BoxAsyncOutput<DrainAccountingOutput>>>>,
-) {
+fn buffer_boxed_abc(output: &mut Pin<Box<AsyncBufferedOutput<BoxAsyncOutput<DrainAccountingOutput>>>>) {
     assert!(matches!(
         unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
         Poll::Ready(Ok(3))

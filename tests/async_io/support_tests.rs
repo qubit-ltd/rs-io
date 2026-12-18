@@ -312,7 +312,7 @@ pub(super) fn assert_normalized_error(
     let normalized = error
         .raw_io_error()
         .expect("normalized error should retain its I/O cause");
-    assert_eq!(ErrorKind::InvalidData, normalized.kind());
+    assert_eq!(original_kind, normalized.kind());
     assert!(
         normalized
             .get_ref()

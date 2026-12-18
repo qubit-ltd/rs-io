@@ -20,10 +20,10 @@ use qubit_io::AsyncBufferedInput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncInput;
 use qubit_io::AsyncOutput;
+use qubit_io::FlushFuture;
 use qubit_io::ReadExactFuture;
 use qubit_io::ReadFullyFuture;
 use qubit_io::ReadFuture;
-use qubit_io::FlushFuture;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::WriteFullyFuture;
@@ -74,10 +74,7 @@ impl AsyncInput for ScriptInput {
                     progress,
                 )))
             }
-            Step::RawError(error) => Poll::Ready(Err(TransferError::from_io(
-                error,
-                TransferProgress::Exact(0),
-            ))),
+            Step::RawError(error) => Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0)))),
             Step::TransferError(error) => Poll::Ready(Err(error)),
         }
     }
@@ -106,10 +103,7 @@ impl AsyncOutput for ScriptOutput {
                 Error::new(kind, "scripted write failure"),
                 progress,
             ))),
-            Step::RawError(error) => Poll::Ready(Err(TransferError::from_io(
-                error,
-                TransferProgress::Exact(0),
-            ))),
+            Step::RawError(error) => Poll::Ready(Err(TransferError::from_io(error, TransferProgress::Exact(0)))),
             Step::TransferError(error) => Poll::Ready(Err(error)),
         }
     }
@@ -512,7 +506,10 @@ fn test_async_recovery_read_normalizes_forbidden_cause_kinds_at_safe_and_future_
             other => panic!("unexpected result: {other:?}"),
         };
         assert_recovery_error(&error, ErrorKind::InvalidData);
-        assert_eq!(error.raw_io_error().expect("shared cause exposes raw leaf").kind(), kind);
+        assert_eq!(
+            error.raw_io_error().expect("shared cause exposes raw leaf").kind(),
+            kind
+        );
 
         let mut input = RecoveryInput(kind);
         let mut bytes = [0; 1];

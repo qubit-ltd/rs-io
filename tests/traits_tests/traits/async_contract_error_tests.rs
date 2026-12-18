@@ -54,15 +54,10 @@ fn test_async_contract_error_retains_original_error_context() {
             "I/O failed after exactly 0 items: forbidden async error",
             error.to_string(),
         );
+        assert_eq!(ErrorKind::InvalidData, error.kind());
         assert_eq!(TransferProgress::Exact(0), error.progress());
-        let normalized = error.raw_io_error().expect("contract error should retain its source");
-        assert_eq!(ErrorKind::InvalidData, normalized.kind());
-        let source = normalized
-            .get_ref()
-            .expect("normalized I/O error should retain the forbidden source")
-            .downcast_ref::<Error>()
-            .expect("normalized source should be an I/O error");
-        assert_eq!(kind, source.kind());
-        assert_eq!("forbidden async error", source.to_string());
+        let raw = error.raw_io_error().expect("contract error should retain its raw leaf");
+        assert_eq!(kind, raw.kind());
+        assert_eq!("forbidden async error", raw.to_string());
     }
 }

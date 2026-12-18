@@ -18,6 +18,7 @@ const INTERRUPTED_ERROR_SOURCE_SCAN_BUDGET: usize = 64;
 
 mod close_diagnostic;
 mod flush_diagnostic;
+mod normalized_io_error;
 mod pre_close_diagnostic;
 mod transfer_error_cause;
 mod transfer_error_path;
@@ -28,34 +29,31 @@ use self::pre_close_diagnostic::PreCloseDiagnostic;
 use self::transfer_error_cause::TransferErrorCause;
 use self::transfer_error_path::TransferErrorPath;
 
-/// Marks an I/O error normalized at an asynchronous boundary while retaining
-/// the original error as a source.
-#[derive(Debug)]
-struct NormalizedIoError(io::Error);
-
-impl Display for NormalizedIoError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.0, formatter)
-    }
-}
-
-impl Error for NormalizedIoError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-/// Wraps a forbidden asynchronous error with a library-private transparent marker.
+/// Wraps a forbidden asynchronous error with a library-private transparent
+/// marker.
+///
+/// # Parameters
+///
+/// - `error`: Original asynchronous I/O error to retain.
+///
+/// # Returns
+///
+/// An `InvalidData` error whose source preserves the original error.
 pub(crate) fn normalized_async_io_error(error: io::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, NormalizedIoError(error))
+    normalized_io_error::wrap(error)
 }
 
 /// Returns an original I/O error held by the asynchronous normalization marker.
+///
+/// # Parameters
+///
+/// - `error`: Error whose immediate payload may be the private marker.
+///
+/// # Returns
+///
+/// The original I/O error when `error` carries the marker, or `None` otherwise.
 pub(super) fn normalized_io_error_from(error: &io::Error) -> Option<&io::Error> {
-    error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<NormalizedIoError>())
-        .map(|source| &source.0)
+    normalized_io_error::original(error)
 }
 
 /// An I/O failure together with confirmed transfer and recovery information.
@@ -392,8 +390,8 @@ impl TransferError {
         fn restore(error: &mut TransferError, deliveries: &[usize], index: &mut usize) {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
-                    if let Some(diagnostic) = diagnostic_io_source_mut(cause)
-                        .and_then(|source| source.downcast_mut::<CloseDiagnostic>())
+                    if let Some(diagnostic) =
+                        diagnostic_io_source_mut(cause).and_then(|source| source.downcast_mut::<CloseDiagnostic>())
                     {
                         if let Some(delivered) = deliveries.get(*index) {
                             let restored = match diagnostic.delivered {
@@ -759,8 +757,9 @@ impl TransferError {
     /// diagnostic; otherwise returns `None`.
     fn flush_delegate_progress(&self) -> Option<TransferProgress> {
         let diagnostic = match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => diagnostic_io_source(cause)
-                .and_then(|source| source.downcast_ref::<FlushDiagnostic>()),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => {
+                diagnostic_io_source(cause).and_then(|source| source.downcast_ref::<FlushDiagnostic>())
+            }
             Self::Drain { cause, .. } => return cause.flush_delegate_progress(),
             Self::RecoveryRequired { cause, .. } => return cause.flush_delegate_progress(),
             Self::Mirror { primary, .. } => {
@@ -994,8 +993,9 @@ impl TransferError {
         match self {
             Self::RecoveryRequired { cause, .. } => {
                 let diagnostic = match cause.as_ref() {
-                    Self::Io { cause, .. } | Self::Flush { cause, .. } => diagnostic_io_source(cause)
-                        .and_then(|source| source.downcast_ref::<PreCloseDiagnostic>()),
+                    Self::Io { cause, .. } | Self::Flush { cause, .. } => {
+                        diagnostic_io_source(cause).and_then(|source| source.downcast_ref::<PreCloseDiagnostic>())
+                    }
                     _ => None,
                 };
                 diagnostic
@@ -1066,7 +1066,9 @@ fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
         .downcast_ref::<TransferErrorCause>()
         .and_then(TransferErrorCause::io_error)
         .or_else(|| {
-            source.downcast_ref::<FlushDiagnostic>().and_then(FlushDiagnostic::raw_io_error)
+            source
+                .downcast_ref::<FlushDiagnostic>()
+                .and_then(FlushDiagnostic::raw_io_error)
         })
         .or(Some(original.unwrap_or(cause)))
 }
@@ -1107,8 +1109,9 @@ fn pre_close_recovery_cause(error: &TransferError) -> Option<&TransferError> {
 /// The directly wrapped pre-close diagnostic, if present.
 fn direct_pre_close_diagnostic(error: &TransferError) -> Option<&PreCloseDiagnostic> {
     match error {
-        TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => diagnostic_io_source(cause)
-            .and_then(|source| source.downcast_ref::<PreCloseDiagnostic>()),
+        TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
+            diagnostic_io_source(cause).and_then(|source| source.downcast_ref::<PreCloseDiagnostic>())
+        }
         _ => None,
     }
 }
@@ -1117,6 +1120,14 @@ fn direct_pre_close_diagnostic(error: &TransferError) -> Option<&PreCloseDiagnos
 ///
 /// A normalized marker is unwrapped by one level only; callers must downcast
 /// the result to a library-private diagnostic and must not traverse sources.
+///
+/// # Parameters
+///
+/// - `error`: I/O error whose immediate payload is inspected.
+///
+/// # Returns
+///
+/// The immediate payload, if the error stores one.
 fn diagnostic_io_source(error: &io::Error) -> Option<&(dyn Error + Send + Sync + 'static)> {
     normalized_io_error_from(error)
         .and_then(io::Error::get_ref)
@@ -1124,13 +1135,17 @@ fn diagnostic_io_source(error: &io::Error) -> Option<&(dyn Error + Send + Sync +
 }
 
 /// Returns the mutable immediate payload used for known private diagnostics.
+///
+/// # Parameters
+///
+/// - `error`: I/O error whose immediate payload is inspected and mutably
+///   borrowed.
+///
+/// # Returns
+///
+/// The immediate payload, if the error stores one.
 fn diagnostic_io_source_mut(error: &mut io::Error) -> Option<&mut (dyn Error + Send + Sync + 'static)> {
-    let source = error.get_mut()?;
-    if source.is::<NormalizedIoError>() {
-        source.downcast_mut::<NormalizedIoError>()?.0.get_mut()
-    } else {
-        Some(source)
-    }
+    normalized_io_error::diagnostic_payload_mut(error)
 }
 
 impl Display for TransferError {
@@ -1256,7 +1271,10 @@ mod tests {
     fn test_normalized_close_diagnostic_remains_queryable_and_restorable() {
         let close = TransferError::close_failure(
             TransferProgress::Exact(3),
-            TransferError::from_io(Error::new(std::io::ErrorKind::WouldBlock, "close"), TransferProgress::Exact(0)),
+            TransferError::from_io(
+                Error::new(std::io::ErrorKind::WouldBlock, "close"),
+                TransferProgress::Exact(0),
+            ),
         );
         let mut normalized = crate::async_io::normalize_async_transfer_error(close);
         normalized.restore_close_buffer_deliveries(&[7]);
@@ -1291,7 +1309,10 @@ mod tests {
     #[test]
     fn test_normalized_flush_diagnostic_keeps_stage_progress_queries() {
         let flush = TransferError::flush_with_diagnostic(
-            TransferError::from_io(Error::new(std::io::ErrorKind::WouldBlock, "flush"), TransferProgress::Exact(2)),
+            TransferError::from_io(
+                Error::new(std::io::ErrorKind::WouldBlock, "flush"),
+                TransferProgress::Exact(2),
+            ),
             TransferProgress::Exact(2),
             true,
             true,
@@ -1302,7 +1323,10 @@ mod tests {
         assert!(normalized.flush_has_actual_overlap());
         assert!(error_chain_contains(&normalized, "flush"));
         assert_eq!(TransferProgress::Exact(2), normalized.flush_progress_after_drain(99));
-        assert_eq!(std::io::ErrorKind::WouldBlock, normalized.raw_io_error().unwrap().kind());
+        assert_eq!(
+            std::io::ErrorKind::WouldBlock,
+            normalized.raw_io_error().unwrap().kind()
+        );
     }
 
     #[test]
@@ -1348,12 +1372,12 @@ mod tests {
             std::io::ErrorKind::WouldBlock,
             NestedIoPayload(Error::new(std::io::ErrorKind::BrokenPipe, "nested caller leaf")),
         );
-        let normalized = crate::async_io::normalize_async_transfer_error(TransferError::from_io(
-            error,
-            TransferProgress::Exact(0),
-        ));
+        let normalized =
+            crate::async_io::normalize_async_transfer_error(TransferError::from_io(error, TransferProgress::Exact(0)));
 
-        let raw = normalized.raw_io_error().expect("caller error remains the raw I/O object");
+        let raw = normalized
+            .raw_io_error()
+            .expect("caller error remains the raw I/O object");
         assert_eq!(std::io::ErrorKind::WouldBlock, raw.kind());
         let payload = raw
             .get_ref()

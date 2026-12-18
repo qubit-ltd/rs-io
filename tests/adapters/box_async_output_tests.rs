@@ -623,11 +623,11 @@ fn test_box_async_output_close_progress_contract() {
         let mut source = std::error::Error::source(&error);
         let mut retained = false;
         while let Some(cause) = source {
-            if let Some(transfer) = cause.downcast_ref::<TransferError>() {
-                if transfer.raw_io_error().is_some() {
-                    retained = true;
-                    break;
-                }
+            if let Some(transfer) = cause.downcast_ref::<TransferError>()
+                && transfer.raw_io_error().is_some()
+            {
+                retained = true;
+                break;
             }
             source = cause.source();
         }
@@ -656,8 +656,14 @@ fn test_box_async_output_close_progress_contract() {
         results,
         calls: Rc::clone(&calls),
     }));
-    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut output), &mut context()), Poll::Pending));
+    assert!(matches!(
+        AsyncClose::poll_close(Pin::new(&mut output), &mut context()),
+        Poll::Pending
+    ));
     assert_eq!(1, calls.get());
-    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut output), &mut context()), Poll::Ready(Ok(()))));
+    assert!(matches!(
+        AsyncClose::poll_close(Pin::new(&mut output), &mut context()),
+        Poll::Ready(Ok(()))
+    ));
     assert_eq!(2, calls.get());
 }
