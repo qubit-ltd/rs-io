@@ -834,14 +834,18 @@ fn test_write_fully_delegated_large_write_retries_interrupted_writer() {
 
 #[test]
 fn test_write_fully_delegated_large_write_returns_write_zero() {
-    let writer = ScriptedWriter::new(vec![WriteStep::Zero]);
-    let mut output = BufferedOutput::with_capacity(writer, 4);
+    let writer = ScriptedWriter::new(vec![WriteStep::Accept(1), WriteStep::Zero]);
+    let mut output = BufferedOutput::with_capacity(writer, 2);
 
     let error = output
-        .write_fully(b"abcd")
-        .expect_err("zero-length delegated write should fail");
+        .write_fully(b"abc")
+        .expect_err("zero progress after a direct prefix should fail");
 
     assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
+    let (writer, recovery) = output.into_parts();
+    assert_eq!(b"a", writer.output.as_slice());
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.is_empty()));
 }
 
 #[test]
