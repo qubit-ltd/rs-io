@@ -112,6 +112,66 @@ fn test_panic_marks_recovery_indeterminate_and_blocks_io() {
 }
 
 #[derive(Default)]
+struct RawErrorFlushSink {
+    writes: usize,
+    flushes: usize,
+}
+
+impl Output for RawErrorFlushSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, count: usize) -> TransferResult<usize> {
+        self.writes += 1;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        self.flushes += 1;
+        Err(TransferError::from_io(
+            Error::from_raw_os_error(13),
+            TransferProgress::Exact(0),
+        ))
+    }
+}
+
+#[test]
+fn test_flush_preserves_raw_io_leaf_for_empty_and_drained_buffers() {
+    for (buffered, expected_progress, expected_writes) in [(false, 0, 0), (true, 3, 1)] {
+        let mut output = BufferedOutput::with_capacity(RawErrorFlushSink::default(), 8);
+        if buffered {
+            output.write_fully(b"abc").expect("input should be buffered");
+        }
+
+        let error = output.flush().expect_err("terminal flush should fail");
+        assert!(matches!(
+            error,
+            TransferError::Flush {
+                progress: TransferProgress::Exact(progress),
+                ..
+            } if progress == expected_progress
+        ));
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        let mut leaf = None;
+        while let Some(cause) = current {
+            if let Some(transfer) = cause.downcast_ref::<TransferError>() {
+                if let TransferError::Io { cause, progress } = transfer {
+                    assert_eq!(TransferProgress::Exact(0), *progress);
+                    leaf = Some(cause);
+                }
+            }
+            current = cause.source();
+        }
+        let leaf = leaf.expect("source chain should retain the typed terminal I/O leaf");
+        let raw = error.raw_io_error().expect("outer error should expose terminal I/O leaf");
+        assert_eq!(Some(13), raw.raw_os_error());
+        assert!(std::ptr::eq(raw, leaf));
+        let sink = output.inner();
+        assert_eq!(expected_writes, sink.writes);
+        assert_eq!(1, sink.flushes);
+    }
+}
+
+#[derive(Default)]
 struct ErrorAfterPrefixSink {
     calls: usize,
     bytes: Vec<u8>,

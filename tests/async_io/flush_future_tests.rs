@@ -111,6 +111,37 @@ struct ShortThenZeroFlushOutput {
     written: Vec<u8>,
 }
 
+#[derive(Default)]
+struct RawErrorFlushOutput {
+    writes: usize,
+    flushes: usize,
+}
+
+impl AsyncOutput for RawErrorFlushOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        let this = self.get_mut();
+        this.writes += 1;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        let this = self.get_mut();
+        this.flushes += 1;
+        Poll::Ready(Err(TransferError::from_io(
+            Error::from_raw_os_error(13),
+            TransferProgress::Exact(0),
+        )))
+    }
+}
+
 struct AcceptThenUnknownOutput {
     calls: usize,
     flush_calls: usize,
@@ -549,6 +580,50 @@ fn test_named_flush_preserves_progress_from_buffer_drain_failure() {
     assert_eq!(TransferProgress::Exact(1), error.progress());
     assert_eq!(b"bc", output.inner().pending());
     assert_eq!(2, calls.get());
+}
+
+#[test]
+fn test_named_flush_preserves_raw_io_leaf_for_empty_and_drained_buffers() {
+    for (buffered, expected_progress, expected_writes) in [(false, 0, 0), (true, 3, 1)] {
+        let mut output = AsyncBufferedOutput::with_capacity(RawErrorFlushOutput::default(), 8);
+        let mut cx = Context::from_waker(Waker::noop());
+        if buffered {
+            assert!(matches!(
+                Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+                Poll::Ready(Ok(3))
+            ));
+        }
+        let mut future = FlushFuture::new(Pin::new(&mut output));
+        let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("named flush should return terminal error: {other:?}"),
+        };
+
+        assert!(matches!(
+            error,
+            TransferError::Flush {
+                progress: TransferProgress::Exact(progress),
+                ..
+            } if progress == expected_progress
+        ));
+        let mut current: Option<&(dyn StdError + 'static)> = Some(&error);
+        let mut leaf = None;
+        while let Some(cause) = current {
+            if let Some(transfer) = cause.downcast_ref::<TransferError>() {
+                if let TransferError::Io { cause, progress } = transfer {
+                    assert_eq!(TransferProgress::Exact(0), *progress);
+                    leaf = Some(cause);
+                }
+            }
+            current = cause.source();
+        }
+        let leaf = leaf.expect("source chain should retain the typed terminal I/O leaf");
+        let raw = error.raw_io_error().expect("outer error should expose terminal I/O leaf");
+        assert_eq!(Some(13), raw.raw_os_error());
+        assert!(std::ptr::eq(raw, leaf));
+        assert_eq!(expected_writes, output.inner().writes);
+        assert_eq!(1, output.inner().flushes);
+    }
 }
 
 #[test]

@@ -790,7 +790,9 @@ where
         self.recovery_indeterminate = false;
         self.recovery_cause = None;
         result
-            .map_err(|error| TransferError::flush(Error::new(error.kind(), error), TransferProgress::Exact(delivered)))
+            .map_err(|error| {
+                TransferError::flush_with_diagnostic(error, TransferProgress::Exact(delivered), false, false)
+            })
     }
 
     /// Returns the logical output position without flushing pending items.

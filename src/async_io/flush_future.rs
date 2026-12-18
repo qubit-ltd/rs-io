@@ -7,7 +7,6 @@
 // =============================================================================
 
 use std::future::Future;
-use std::io::Error;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
@@ -217,7 +216,7 @@ where
                 } else {
                     error.flush_progress_after_drain(this.drain_state.delivered)
                 };
-                TransferError::flush(Error::new(error.kind(), error), progress)
+                TransferError::flush_with_diagnostic(error, progress, false, false)
             })
         });
         if result.is_ready() {
