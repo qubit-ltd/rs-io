@@ -740,10 +740,19 @@ fn test_sync_drain_mirror_overreport_preserves_window() {
         let diagnostic = mirror_diagnostic(&error).expect("mirror diagnostic is retained");
         assert_eq!(TransferProgress::Exact(1), diagnostic.progress());
         assert!(diagnostic.primary_error().is_none());
-        assert_eq!(Some(expected_mirrored), diagnostic.branch_error().map(TransferError::progress));
+        assert_eq!(
+            Some(expected_mirrored),
+            diagnostic.branch_error().map(TransferError::progress)
+        );
 
         let retry = output.flush().expect_err("indeterminate output must reject retry");
-        assert!(matches!(retry, TransferError::RecoveryRequired { progress: TransferProgress::Exact(0), .. }));
+        assert!(matches!(
+            retry,
+            TransferError::RecoveryRequired {
+                progress: TransferProgress::Exact(0),
+                ..
+            }
+        ));
         let (sink, recovery) = output.into_parts();
         match recovery {
             BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(expected_window, buffer.readable()),
@@ -774,7 +783,10 @@ fn test_sync_drain_mirror_overreport_preserves_window() {
     let diagnostic = mirror_diagnostic(&error).expect("mirror diagnostic is retained");
     assert_eq!(TransferProgress::Exact(1), diagnostic.progress());
     assert!(diagnostic.primary_error().is_none());
-    assert_eq!(Some(TransferProgress::Exact(2)), diagnostic.branch_error().map(TransferError::progress));
+    assert_eq!(
+        Some(TransferProgress::Exact(2)),
+        diagnostic.branch_error().map(TransferError::progress)
+    );
     let (sink, recovery) = output.into_parts();
     assert_eq!(1, sink.writes);
     assert_eq!(0, sink.flushes);
