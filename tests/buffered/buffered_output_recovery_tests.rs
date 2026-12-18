@@ -207,6 +207,7 @@ struct AtLeastFailureOnceSink {
 
 struct RawOsAtLeastFailureSink {
     cause: Option<Error>,
+    calls: Arc<Mutex<usize>>,
 }
 
 #[derive(Debug)]
@@ -278,6 +279,7 @@ impl Output for RawOsAtLeastFailureSink {
     type Item = u8;
 
     unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        *self.calls.lock().expect("sink call counter should be available") += 1;
         Err(TransferError::from_io(
             self.cause
                 .take()
@@ -458,6 +460,7 @@ fn test_at_least_failure_and_recovery_share_original_io_cause() {
     let mut output = BufferedOutput::with_capacity(
         RawOsAtLeastFailureSink {
             cause: Some(expected_error),
+            calls: Arc::new(Mutex::new(0)),
         },
         8,
     );
@@ -485,6 +488,73 @@ fn test_at_least_failure_and_recovery_share_original_io_cause() {
         transfer_error_in_source_chain(&second).expect("recovery source should retain the shared transfer cause"),
         second.recovery_cause().expect("original recovery cause"),
     ));
+}
+
+#[test]
+fn test_nested_direct_write_and_recovery_share_original_io_cause() {
+    let expected_error = Error::from_raw_os_error(5);
+    let expected_kind = expected_error.kind();
+    let expected_code = expected_error.raw_os_error();
+    let calls = Arc::new(Mutex::new(0));
+    let inner = BufferedOutput::with_capacity(
+        RawOsAtLeastFailureSink {
+            cause: Some(expected_error),
+            calls: Arc::clone(&calls),
+        },
+        4,
+    );
+    let mut outer = BufferedOutput::with_capacity(inner, 4);
+
+    let first = outer.write(b"abcde").expect_err("nested direct write should fail");
+    let first_io = first.raw_io_error().expect("first error should retain an I/O cause");
+    assert_eq!(TransferProgress::AtLeast(2), first.progress());
+    let first_shared_cause = transfer_error_in_source_chain(&first)
+        .expect("first error source should retain the selected structured cause");
+    let original_io = first_shared_cause
+        .raw_io_error()
+        .expect("structured cause should locate the original I/O leaf");
+    let second = outer.write(b"abcde").expect_err("latched output should reject another write");
+    let second_io = second.raw_io_error().expect("recovery error should retain an I/O cause");
+    assert!(matches!(
+        &second,
+        TransferError::RecoveryRequired {
+            progress: TransferProgress::Exact(0),
+            ..
+        }
+    ));
+    let recovery_cause = transfer_error_in_source_chain(&second).expect("recovery source should retain the shared cause");
+    let recovery_io = recovery_cause
+        .raw_io_error()
+        .expect("recovery structured cause should locate the original I/O leaf");
+    assert_eq!(expected_kind, recovery_io.kind());
+    assert_eq!(expected_code, recovery_io.raw_os_error());
+    assert!(std::ptr::eq(original_io, recovery_io));
+    assert!(std::ptr::eq(
+        recovery_cause,
+        second.recovery_cause().expect("recovery error should expose its original cause"),
+    ));
+    assert_eq!(1, *calls.lock().expect("sink call counter should be available"));
+    assert_eq!(
+        (
+            expected_kind,
+            expected_code,
+            true,
+            expected_kind,
+            expected_code,
+            true,
+            true,
+        ),
+        (
+            first.kind(),
+            first_io.raw_os_error(),
+            std::ptr::eq(first_io, original_io),
+            second.kind(),
+            second_io.raw_os_error(),
+            std::ptr::eq(first_io, second_io),
+            std::ptr::eq(second_io, recovery_io),
+        ),
+        "both accessors should expose the same original raw OS error",
+    );
 }
 
 fn transfer_error_in_source_chain<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a TransferError> {
