@@ -1000,6 +1000,7 @@ fn test_flush_buffer_preserves_unwritten_suffix_after_zero_progress() {
         .ensure_spare_capacity(8)
         .expect_err("writer error should be returned");
     assert_eq!(ErrorKind::WriteZero, error.kind());
+    assert_eq!(TransferProgress::Exact(2), error.progress());
     assert_eq!(b"ab", output.inner().output.as_slice());
 
     output.inner_mut().steps.push_back(WriteStep::Accept(2));
