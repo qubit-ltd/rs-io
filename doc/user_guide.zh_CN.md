@@ -361,7 +361,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 预读、待写数据与所有权恢复
 
-输入可能预读。`unread()`、`unread_len()` 查看尚未交给调用方的元素；`fill_more`、`fill_until` 可以补充缓冲，`ensure_available` 在无法取得所需数量时返回错误。`into_parts()` 不执行 I/O，返回底层输入和 `Buffer`，后者的 `readable()` 是必须先处理的未读窗口。请求数量超过缓冲容量时会报错，且不会改变未读窗口。`fill_until(n)` 在正常 EOF 且不足 `n` 项时返回 `false`，并保留未读窗口；`ensure_available(n)` 则在正常 EOF 时返回 `UnexpectedEof` 并消费这个不足窗口。底层输入直接返回的错误（包括底层自身的 `UnexpectedEof`）会保留已有可读元素。同步与异步输入缓冲遵循相同区别。需要保留截断内容时使用 `fill_until`；`ensure_available` 因正常 EOF 失败后，不要假设窗口仍然存在。
+输入可能预读。`unread()`、`unread_len()` 查看尚未交给调用方的元素；`fill_more`、`fill_until` 可以补充缓冲，`ensure_available` 在无法取得所需数量时返回错误。非空回填本次返回零项表示本次没有可读数据，可能只是暂时无数据，并不能证明 EOF；未读窗口已满足请求时不会回填。`into_parts()` 不执行 I/O，返回底层输入和 `Buffer`，后者的 `readable()` 是必须先处理的未读窗口。请求数量超过缓冲容量时会报错，且不会改变未读窗口。`fill_until(n)` 在回填返回零且不足 `n` 项时返回 `false`，并保留未读窗口；`ensure_available(n)` 则返回 `UnexpectedEof` 并消费这个不足窗口。由于零读也可能是暂时无数据，这里的 `UnexpectedEof` 表示本次请求未满足，不证明底层流已永久结束。底层输入直接返回的错误（包括底层自身的 `UnexpectedEof`）会保留已有可读元素。缓冲回填只重试直接 I/O 的 `Interrupted/Exact(0)`，且原因链有界扫描完整结束并未发现结构化 `RecoveryRequired`；扫描未完成或遇到恢复拒绝时可能返回 `Interrupted`。同步与异步输入缓冲遵循相同区别。需要保留截断内容时使用 `fill_until`；`ensure_available` 因正常 EOF 失败后，不要假设窗口仍然存在。
 
 ```rust
 use std::io;
@@ -961,7 +961,7 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 ### 从同步适配器开始
 
-同步聚合操作只重试直接 I/O 返回、进度为 `Exact(0)`，且原因链可在有界扫描中完整检查并且不含结构化 `RecoveryRequired` 的 `Interrupted`；缓冲 refill/drain 与 `digest_all` 也遵循此规则。原因链扫描未完成或遇到恢复拒绝时返回原错误。若中断报告已确认的部分前缀或不确定效果（`AtLeast`），错误会返回调用方；检查进度并先核对再重试。每次被重试的 primitive 调用都不得有已确认传输。若 primitive 已传输合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作之后即使返回错误，也不会撤销此前成功调用的效果。领域错误若已有副作用或副作用不确定，不应为了触发重试而映射成可重试的 `Interrupted`。此同步规则不同于异步 trait；异步实现必须内部处理 `Interrupted`，不能向外返回。
+同步聚合操作只重试直接 I/O 返回、进度为 `Exact(0)`，且原因链可在有界扫描中完整检查并且不含结构化 `RecoveryRequired` 的 `Interrupted`；缓冲 refill/drain 与 `digest_all` 也遵循此规则。原因链扫描未完成或遇到恢复拒绝时可能返回 `Interrupted`。有效前缀按各入口的进度契约处理；直接委托的单次读取沿用底层语义。若中断报告已确认的部分前缀或不确定效果（`AtLeast`），错误会返回调用方；检查进度并先核对再重试。每次被重试的 primitive 调用都不得有已确认传输。若 primitive 已传输合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作之后即使返回错误，也不会撤销此前成功调用的效果。领域错误若已有副作用或副作用不确定，不应为了触发重试而映射成可重试的 `Interrupted`。此同步规则不同于异步 trait；异步实现必须内部处理 `Interrupted`，不能向外返回。
 
 第 2 章给出了完整的 `Records<T>`、`Collected<T>` 实现。它们使用 `T: Clone` 是自身的复制策略，不是核心 trait 的统一要求。实现输入需要 `type Item` 与 `read_unchecked`；实现输出需要 `type Item`、`write_unchecked` 和 `flush`。
 

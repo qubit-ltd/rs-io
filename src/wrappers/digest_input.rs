@@ -184,7 +184,8 @@ where
     }
 
     /// Reads from the input's current position through the first `Ok(0)` and
-    /// computes a fresh digest of the bytes returned by those reads.
+    /// computes a fresh digest of the bytes returned by those reads. The first
+    /// zero-item read ends the operation but does not prove permanent EOF.
     ///
     /// Starts at the current input position with a new algorithm state. Uses a
     /// fixed-size buffer for bulk reads, whether or not the input is buffered.
@@ -205,8 +206,8 @@ where
     /// Retries only a direct I/O [`std::io::ErrorKind::Interrupted`] error with
     /// `TransferProgress::Exact(0)`, and only when its source chain can be
     /// fully checked within the bounded scan without finding a structured
-    /// [`TransferError::RecoveryRequired`]. If the chain cannot be fully
-    /// scan cannot finish, or contains a recovery refusal, the
+    /// [`TransferError::RecoveryRequired`]. If the scan cannot finish or
+    /// contains a recovery refusal, the
     /// original error is returned. Returns any other input error, or
     /// [`std::io::ErrorKind::InvalidData`] if the input reports more bytes than
     /// the buffer can hold. The returned error's progress includes confirmed

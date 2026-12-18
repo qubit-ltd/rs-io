@@ -409,14 +409,19 @@ where
     ///
     /// # Returns
     ///
-    /// Returns `Ok(true)` if at least one item was appended, or `Ok(false)` at
-    /// EOF.
+    /// Returns `Ok(true)` if at least one item was appended, or `Ok(false)` if
+    /// this read returned zero items. A zero read can mean temporary
+    /// unavailability as well as EOF.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidData`] if the wrapped input reports an
     /// invalid read count. Also returns any non-interrupted I/O error
-    /// produced by the wrapped reader.
+    /// produced by the wrapped reader. A direct error leaves readable items
+    /// available. Interrupted errors are retried only when they are direct
+    /// I/O errors with `Exact(0)` progress and their bounded source-chain scan
+    /// completes without finding a structured recovery refusal; an incomplete
+    /// scan or refusal may be returned as `Interrupted`.
     /// Returns [`ErrorKind::InvalidInput`] when the buffer is already full and
     /// no unread items have been consumed; callers must consume buffered items
     /// before refilling in that state. Returns [`ErrorKind::InvalidData`] if a
@@ -432,7 +437,7 @@ where
     ///
     /// This method may discard consumed items or move unread items to the front
     /// of the buffer before reading more data. It stops as soon as the unread
-    /// window reaches `count` items or the wrapped reader reaches EOF.
+    /// window reaches `count` items or a refill returns zero.
     ///
     /// # Parameters
     ///
@@ -441,8 +446,11 @@ where
     /// # Returns
     ///
     /// Returns `Ok(true)` if at least `count` unread items are buffered.
-    /// `Ok(false)` means EOF was reached before the requested item count became
-    /// available.
+    /// `Ok(false)` means a refill returned zero before the requested item count
+    /// became available. A nonempty request already satisfied by the unread
+    /// window performs no refill. If a refill returns zero before the count is met,
+    /// this method returns `false` and keeps the partial unread window; zero
+    /// can mean temporary unavailability as well as EOF.
     ///
     /// A request larger than the buffer capacity returns an error without
     /// changing the unread window. EOF before `count` items leaves the partial
@@ -456,8 +464,9 @@ where
     /// buffer capacity. Returns [`ErrorKind::InvalidData`] if the wrapped
     /// reader reports more items than the spare buffer range could hold.
     /// Returns any non-interrupted I/O error produced by the wrapped reader
-    /// while refilling the buffer. Returns [`ErrorKind::InvalidData`] if a
-    /// previous seek failure left the wrapped input position unknown.
+    /// while refilling the buffer, preserving its readable items. Also returns
+    /// [`ErrorKind::InvalidData`] if a previous seek failure left the wrapped
+    /// input position unknown.
     #[inline(always)]
     pub fn fill_until(&mut self, count: usize) -> Result<bool> {
         if count > self.capacity() {
@@ -472,9 +481,9 @@ where
 
     /// Ensures that at least `count` unread items are available.
     ///
-    /// Unlike [`Self::fill_until`], this method treats EOF before the requested
-    /// item count as [`ErrorKind::UnexpectedEof`]. Any partial items buffered
-    /// before normal EOF are consumed so callers observe the same logical
+    /// Unlike [`Self::fill_until`], this method treats a zero read before the
+    /// requested item count as [`ErrorKind::UnexpectedEof`]. Any partial items
+    /// buffered before a zero read are consumed so callers observe the same logical
     /// position as a failed exact read. A request larger than capacity leaves
     /// the unread window unchanged. Errors returned directly by the wrapped
     /// input, including [`ErrorKind::UnexpectedEof`], preserve readable items.
@@ -534,9 +543,11 @@ where
     /// Returns any I/O error produced by the wrapped reader. Returns
     /// [`ErrorKind::InvalidData`] if the wrapped reader reports more items
     /// than the requested destination range could hold or a previous seek
-    /// failure left the wrapped input position unknown. Interrupted reads are
-    /// retried when the method refills the internal buffer through
-    /// `read_more`; direct delegated reads follow the wrapped input's own
+    /// failure left the wrapped input position unknown. A buffered read retries
+    /// only direct I/O `Interrupted` errors with `Exact(0)` progress when a
+    /// bounded source-chain scan completes without a structured recovery
+    /// refusal. An incomplete scan or refusal may be returned as `Interrupted`.
+    /// Refills use this rule; direct delegated reads follow the wrapped input's
     /// single-read behavior.
     ///
     /// # Panics

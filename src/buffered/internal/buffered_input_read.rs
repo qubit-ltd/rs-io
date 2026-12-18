@@ -20,7 +20,9 @@ use crate::util::SliceRange;
 
 /// Appends one chunk from a type-erased input to a buffer.
 ///
-/// Interrupted reads are retried until another outcome is observed.
+/// Retries direct I/O `Interrupted` errors with `Exact(0)` progress only when
+/// their bounded source-chain scan completes without a structured recovery
+/// refusal. An incomplete scan or refusal may be returned as `Interrupted`.
 ///
 /// # Type Parameters
 ///
@@ -33,8 +35,9 @@ use crate::util::SliceRange;
 ///
 /// # Returns
 ///
-/// Returns `Ok(true)` when at least one item is appended, or `Ok(false)` at
-/// EOF.
+/// Returns `Ok(true)` when at least one item is appended, or `Ok(false)` when
+/// this read returns zero items. A zero read can mean temporary unavailability
+/// as well as EOF.
 ///
 /// # Errors
 ///
@@ -57,7 +60,8 @@ use crate::util::SliceRange;
 ///
 /// # Returns
 ///
-/// `true` when items were appended, or `false` when the source reached EOF.
+/// `true` when items were appended, or `false` when this read returned zero.
+/// A zero read can mean temporary unavailability as well as EOF.
 pub(super) fn read_more_impl<T>(inner: &mut dyn Input<Item = T>, buffer: &mut Buffer<T>) -> Result<bool>
 where
     T: Clone + Default,
@@ -79,7 +83,8 @@ where
 ///
 /// # Returns
 ///
-/// `true` when items were appended, or `false` when the source reached EOF.
+/// `true` when items were appended, or `false` when this read returned zero.
+/// A zero read can mean temporary unavailability as well as EOF.
 fn read_more_limited_impl<T>(inner: &mut dyn Input<Item = T>, buffer: &mut Buffer<T>, count: usize) -> Result<bool>
 where
     T: Clone + Default,
@@ -139,8 +144,9 @@ where
 ///
 /// # Returns
 ///
-/// Returns `Ok(true)` when at least one item is appended, or `Ok(false)` at
-/// EOF.
+/// Returns `Ok(true)` when at least one item is appended, or `Ok(false)` when
+/// this read returns zero. A zero read can mean temporary unavailability as
+/// well as EOF.
 ///
 /// # Errors
 ///
@@ -183,8 +189,9 @@ where
 ///
 /// # Returns
 ///
-/// Returns `Ok(true)` when `count` items are available, or `Ok(false)` when EOF
-/// is reached first.
+/// Returns `Ok(true)` when `count` items are available, or `Ok(false)` when a
+/// refill returns zero first. A zero read can mean temporary unavailability as
+/// well as EOF; any partial unread window is retained.
 ///
 /// # Errors
 ///
@@ -259,7 +266,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`ErrorKind::UnexpectedEof`] when EOF is reached first,
+/// Returns [`ErrorKind::UnexpectedEof`] when a refill returns zero before the
+/// requested count (consuming the partial unread window),
 /// [`ErrorKind::InvalidInput`] when `count` exceeds the buffer capacity, or
 /// [`ErrorKind::InvalidData`] for an invalid count reported by `inner`. Other
 /// non-interrupted input errors are propagated.
@@ -459,7 +467,7 @@ unsafe fn read_direct_fully<T>(
     }
 }
 
-/// Reads a requested suffix through the internal buffer until EOF or full.
+/// Reads a requested suffix through the internal buffer until zero or full.
 ///
 /// Returns the accumulated number of items read. The caller must guarantee
 /// that the indexed output range is valid.
@@ -524,8 +532,8 @@ where
 ///
 /// # Returns
 ///
-/// Returns the number of items read before the range filled or EOF was
-/// reached.
+/// Returns the number of items read before the range filled or a refill
+/// returned zero. A zero read can mean temporary unavailability as well as EOF.
 ///
 /// # Errors
 ///

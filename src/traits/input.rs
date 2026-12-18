@@ -136,7 +136,9 @@ pub trait Input {
     /// Returns the structured transfer error reported by the implementation.
     /// The error carries this call's confirmed progress. Aggregate methods add
     /// their earlier successful prefix before returning a later failure.
-    /// Aggregate methods retry only direct I/O [`Interrupted`](ErrorKind::Interrupted)
+    /// This direct method delegates one read and follows the implementation's
+    /// single-read behavior; aggregate methods retry only direct I/O
+    /// [`Interrupted`](ErrorKind::Interrupted)
     /// errors with `TransferProgress::Exact(0)` whose source chains can be
     /// fully checked within the bounded scan without a structured
     /// [`TransferError::RecoveryRequired`]. An incomplete source-chain scan or
@@ -189,7 +191,9 @@ pub trait Input {
     /// fully checked within the bounded scan without a structured
     /// [`TransferError::RecoveryRequired`]. An incomplete source-chain scan or
     /// recovery refusal returns the original error. It treats the first
-    /// `Ok(0)` as a successful partial result.
+    /// `Ok(0)` as a successful partial result, even if the input may later
+    /// produce more items. A zero-length request is already satisfied and
+    /// performs no read.
     ///
     /// # Parameters
     ///
@@ -246,7 +250,8 @@ pub trait Input {
     }
 
     /// Reads items into the full output slice until it is full or EOF is
-    /// reached.
+    /// reached. It stops at the first `Ok(0)`, which does not prove permanent
+    /// EOF.
     ///
     /// # Parameters
     /// - `output`: Destination storage to fill as far as possible.
@@ -280,8 +285,8 @@ pub trait Input {
     /// # Errors
     ///
     /// Returns [`ErrorKind::UnexpectedEof`] with the exact initialized prefix
-    /// if the input ends before filling `output`. Other failures preserve their
-    /// structured progress and cause.
+    /// if a read returns zero before filling `output`. Other failures preserve
+    /// their structured progress and cause.
     #[inline]
     fn read_exactly(&mut self, output: &mut [Self::Item]) -> TransferResult<()> {
         let read = self.read_fully(output)?;
