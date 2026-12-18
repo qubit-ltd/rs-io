@@ -9,6 +9,9 @@
 
 use std::io::ErrorKind;
 use std::io::SeekFrom;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use qubit_io::CountingOutput;
 use qubit_io::Output;
@@ -17,6 +20,35 @@ use qubit_io::Seekable;
 use super::support_tests::SafeOverreportOutput;
 use super::support_tests::SafeProgressThenOverreportOutput;
 use super::support_tests::ScriptedOutput;
+
+struct PrefixFailureOutput(Arc<AtomicUsize>);
+struct ErrorOverreportOutput;
+
+impl Output for ErrorOverreportOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
+        Err(qubit_io::TransferError::from_io(std::io::Error::other("overreported error"), qubit_io::TransferProgress::AtLeast(3)))
+    }
+
+    fn flush(&mut self) -> qubit_io::TransferResult<()> { Ok(()) }
+}
+
+impl Output for PrefixFailureOutput {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, input: &[u8], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let accepted = count.min(2);
+        assert_eq!(b"ab", &input[index..index + accepted]);
+        Err(qubit_io::TransferError::from_io(
+            std::io::Error::other("prefix accepted"),
+            qubit_io::TransferProgress::AtLeast(accepted),
+        ))
+    }
+
+    fn flush(&mut self) -> qubit_io::TransferResult<()> { Ok(()) }
+}
 
 #[test]
 fn test_counting_output_counts_successful_generic_items() {
@@ -74,6 +106,31 @@ fn test_counting_output_rejects_safe_overreported_count() {
     assert_eq!(0, wrapper.items_written());
     let retry = Output::write(&mut wrapper, b"ab").unwrap_err();
     assert!(matches!(retry, qubit_io::TransferError::RecoveryRequired { .. }));
+}
+
+#[test]
+fn test_counting_output_latches_first_failure_progress_and_cause() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut wrapper = CountingOutput::new(PrefixFailureOutput(Arc::clone(&calls)));
+    let error = Output::write(&mut wrapper, b"abc").unwrap_err();
+    assert_eq!(qubit_io::TransferProgress::AtLeast(2), error.progress());
+    assert_eq!(2, wrapper.items_written());
+    assert!(matches!(&error, qubit_io::TransferError::RecoveryRequired { cause, .. }
+        if cause.progress() == qubit_io::TransferProgress::AtLeast(2)));
+
+    let retry = Output::write(&mut wrapper, b"abc").unwrap_err();
+    assert_eq!(qubit_io::TransferProgress::Exact(0), retry.progress());
+    assert_eq!(2, wrapper.items_written());
+    assert_eq!(1, calls.load(Ordering::SeqCst));
+}
+
+#[test]
+fn test_counting_output_rejects_overreported_error_progress_without_counting() {
+    let mut output = CountingOutput::new(ErrorOverreportOutput);
+    let error = Output::write(&mut output, b"ab").unwrap_err();
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(qubit_io::TransferProgress::AtLeast(0), error.progress());
+    assert_eq!(0, output.items_written());
 }
 
 #[cfg(target_pointer_width = "64")]

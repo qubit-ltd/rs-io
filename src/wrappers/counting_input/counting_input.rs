@@ -211,9 +211,10 @@ where
                 if matches!(error.progress(), TransferProgress::AtLeast(_))
                     || matches!(&error, TransferError::RecoveryRequired { .. })
                 {
+                    let progress = error.progress();
                     let cause = Arc::new(error);
                     self.recovery_error = Some(Arc::clone(&cause));
-                    return Err(TransferError::recovery_required(cause));
+                    return Err(TransferError::RecoveryRequired { cause, progress });
                 }
                 return Err(error);
             }
