@@ -504,13 +504,16 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any non-interrupted error produced while draining buffered
-    /// items. Drain progress is cumulative for that drain call: the error's
-    /// progress includes the prefix already confirmed by earlier writes, and
-    /// its structured diagnostic is retained. A determinate error leaves the
-    /// exact unsent suffix in `Pending`; an indeterminate error latches its
-    /// cause. Returns [`ErrorKind::InvalidInput`] if `count` exceeds the buffer
-    /// capacity, or [`ErrorKind::InvalidData`] if the wrapped writer reports
+    /// Returns errors produced while draining buffered items. The drain retries
+    /// only a direct I/O `Interrupted/Exact(0)` when its complete cause chain is
+    /// checked within the bounded scan and contains no structured
+    /// `RecoveryRequired`. Every other drain error is returned with cumulative
+    /// progress for that drain call and its structured diagnostic retained. In
+    /// particular, `Interrupted/Exact(1)` is returned without retrying; a
+    /// determinate error leaves the exact unsent suffix in `Pending`, while an
+    /// indeterminate error latches its cause. Returns
+    /// [`ErrorKind::InvalidInput`] if `count` exceeds the buffer capacity, or
+    /// [`ErrorKind::InvalidData`] if the wrapped writer reports
     /// more items than the pending buffer range contained. Also returns
     /// `RecoveryRequired` with the latched cause's error kind if an inner I/O
     /// operation has indeterminate recovery.
@@ -682,28 +685,12 @@ where
     ///
     /// # Errors
     ///
-    /// Returns any I/O error produced while flushing pending items or writing a
-    /// large input directly to the wrapped writer. Drain failures include
-    /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
-    /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
-    /// it reports more items than the requested range contained. Drain errors
-    /// report the prefix accumulated across that drain and preserve the
-    /// underlying diagnostic; an indeterminate structured cause latches
-    /// recovery. A large request bypassing the buffer converts `Ok(0)` to
-    /// `WriteZero/Exact(n)` after `n` items of this request have been
-    /// confirmed, and leaves the remaining input with the caller. For example,
-    /// with capacity 2, `write_fully(b"abc")` that writes `a` and then makes
-    /// zero progress returns `WriteZero/Exact(1)`, leaves the recovery window
-    /// empty, and leaves `bc` with the caller. A
-    /// successful count over-report or failed progress report beyond the
-    /// request is normalized to `InvalidData/AtLeast(n)`, where `n` is the
-    /// prefix already confirmed by this operation, and latches indeterminate
-    /// recovery. This method does not call [`Self::flush`]; final flush errors
-    /// are returned by that method. Returns `RecoveryRequired` with the latched
-    /// cause's error kind if an inner I/O operation has indeterminate recovery.
-    /// If this request first drains older buffered items and that drain fails,
-    /// the outer error is `Drain/Exact(0)` for this request; the nested cause
-    /// retains progress made while draining the old window.
+    /// Follows [`BufferedOutput::write_fully`] for progress, recovery, and
+    /// error semantics. A large direct request reports its accumulated
+    /// current-request prefix and leaves the unwritten suffix with the caller;
+    /// a failure draining an older window reports `Drain/Exact(0)` for this
+    /// request, with cumulative old-window progress in the nested cause and
+    /// the unsent old suffix in `Pending`.
     ///
     /// # Panics
     ///
@@ -744,32 +731,22 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::WriteZero`] with `Exact(written)` if the wrapped
-    /// writer returns `Ok(0)` while more progress is required. An error from a
-    /// failed direct write accumulates the confirmed prefix from earlier
-    /// writes in this request and retains its structured diagnostic; the
-    /// unwritten input suffix remains with the caller, not in the recovery
-    /// buffer. Also returns any error produced while draining pending items.
-    /// If an inner I/O
-    /// operation has indeterminate recovery, returns `RecoveryRequired` with
-    /// the latched cause's error kind. A large request
-    /// bypassing the buffer gets wrapper-generated `WriteZero` when the wrapped
-    /// writer returns `Ok(0)` and progress is still required; that request
-    /// remains with the caller rather than the recovery buffer. Returned
-    /// write errors with valid fully determinate progress leave recovery
-    /// determinate only when its structured cause tree is determinate; an
-    /// `Io` or `Flush` leaf uses its own progress, and an arbitrary I/O
-    /// payload's source chain is opaque. Nested uncertain progress does not
-    /// become determinate merely because this layer reports `Exact`. An
-    /// impossible count is rejected without consuming the reported count.
-    /// Later rejection is
-    /// `RecoveryRequired`, which inherits the latched cause's error kind and
-    /// preserves that cause structurally. An unwind without a returned error
-    /// produces a synthetic
-    /// `Other/AtLeast(0)` cause. If this new request first drains older
-    /// buffered items and that drain fails, the outer error is `Drain/Exact(0)`
-    /// for this request; the nested drain cause retains progress made while
-    /// draining the old window.
+    /// A direct large request returns `WriteZero/Exact(written)` when the
+    /// wrapped writer returns `Ok(0)` while progress is still required;
+    /// `written` is the confirmed prefix accumulated for this request, and the
+    /// unwritten suffix remains with the caller rather than the recovery
+    /// buffer. Other direct write errors likewise report this request's
+    /// accumulated confirmed prefix. If this request first drains an older
+    /// window and that drain fails, the outer error is `Drain/Exact(0)` for the
+    /// new request, while the nested cause reports cumulative progress made
+    /// draining the old window. For example, draining old window `ab` by
+    /// writing `a` and then receiving `Ok(0)` produces
+    /// `Drain/Exact(0)` around `WriteZero/Exact(1)`; `b` remains in `Pending`
+    /// and the new input remains with the caller. Indeterminate structured
+    /// causes latch recovery; impossible counts are rejected without consuming
+    /// the reported count. This method does not call [`Self::flush`]; final
+    /// flush errors are returned by that method. Later operations return
+    /// `RecoveryRequired` with the latched cause's error kind.
     ///
     /// # Panics
     ///
