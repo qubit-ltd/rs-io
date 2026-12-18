@@ -17,6 +17,8 @@ use std::io;
 struct NormalizedIoError(
     /// Original error whose kind and payload remain available to callers.
     io::Error,
+    /// Optional context added by an asynchronous adapter boundary.
+    Option<&'static str>,
 );
 
 impl Display for NormalizedIoError {
@@ -26,7 +28,11 @@ impl Display for NormalizedIoError {
     ///
     /// - `formatter`: Destination formatter.
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.0, formatter)
+        if let Some(message) = self.1 {
+            write!(formatter, "{message}: {}", self.0)
+        } else {
+            Display::fmt(&self.0, formatter)
+        }
     }
 }
 
@@ -50,8 +56,8 @@ impl Error for NormalizedIoError {
 /// # Returns
 ///
 /// An `InvalidData` error whose source preserves `error`.
-pub(super) fn wrap(error: io::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, NormalizedIoError(error))
+pub(super) fn wrap(error: io::Error, message: Option<&'static str>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, NormalizedIoError(error, message))
 }
 
 /// Finds the original I/O error held by an immediate normalization marker.

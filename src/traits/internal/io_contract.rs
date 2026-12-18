@@ -11,8 +11,6 @@ use std::io::ErrorKind;
 use std::io::Result;
 
 #[cfg(any(feature = "futures-io", feature = "tokio"))]
-use super::async_contract_error::AsyncContractError;
-
 /// Normalizes error kinds forbidden by the asynchronous I/O contract.
 ///
 /// # Parameters
@@ -28,13 +26,13 @@ use super::async_contract_error::AsyncContractError;
 #[cfg(any(feature = "futures-io", feature = "tokio"))]
 pub(crate) fn normalize_async_error(error: Error) -> Error {
     match error.kind() {
-        ErrorKind::WouldBlock => Error::new(
-            ErrorKind::InvalidData,
-            AsyncContractError::new("asynchronous I/O implementation returned WouldBlock", error),
+        ErrorKind::WouldBlock => crate::transfer_error::normalized_async_contract_io_error(
+            error,
+            "asynchronous I/O implementation returned WouldBlock",
         ),
-        ErrorKind::Interrupted => Error::new(
-            ErrorKind::InvalidData,
-            AsyncContractError::new("asynchronous I/O implementation returned Interrupted", error),
+        ErrorKind::Interrupted => crate::transfer_error::normalized_async_contract_io_error(
+            error,
+            "asynchronous I/O implementation returned Interrupted",
         ),
         _ => error,
     }

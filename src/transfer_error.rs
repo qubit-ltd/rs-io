@@ -40,7 +40,13 @@ use self::transfer_error_path::TransferErrorPath;
 ///
 /// An `InvalidData` error whose source preserves the original error.
 pub(crate) fn normalized_async_io_error(error: io::Error) -> io::Error {
-    normalized_io_error::wrap(error)
+    normalized_io_error::wrap(error, None)
+}
+
+/// Wraps an asynchronous adapter error while retaining its context and source.
+#[cfg(any(feature = "futures-io", feature = "tokio"))]
+pub(crate) fn normalized_async_contract_io_error(error: io::Error, message: &'static str) -> io::Error {
+    normalized_io_error::wrap(error, Some(message))
 }
 
 /// Returns an original I/O error held by the asynchronous normalization marker.

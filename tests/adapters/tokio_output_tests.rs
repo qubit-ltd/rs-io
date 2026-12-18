@@ -11,28 +11,30 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Result;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
 use qubit_io::AsyncOutput;
+use qubit_io::AsyncClose;
 use qubit_io::TokioOutput;
 use qubit_io::TransferProgress;
 use tokio::io::AsyncWrite;
 
-struct ErrorWriter(ErrorKind);
+struct ErrorWriter(ErrorKind, Arc<super::support_tests::IdentityPayload>);
 
 impl AsyncWrite for ErrorWriter {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buffer: &[u8]) -> Poll<Result<usize>> {
-        Poll::Ready(Err(Error::new(self.0, "invalid async write error")))
+        Poll::Ready(Err(Error::new(self.0, Arc::clone(&self.1))))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        Poll::Ready(Err(Error::new(self.0, "invalid async flush error")))
+        Poll::Ready(Err(Error::new(self.0, Arc::clone(&self.1))))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        Poll::Ready(Ok(()))
+        Poll::Ready(Err(Error::new(self.0, Arc::clone(&self.1))))
     }
 }
 
@@ -50,7 +52,8 @@ fn test_tokio_output_type_is_public() {
 #[test]
 fn test_tokio_output_rejects_forbidden_error_kinds() {
     for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
-        let mut output = TokioOutput::new(ErrorWriter(kind));
+        let payload = Arc::new(super::support_tests::IdentityPayload(2));
+        let mut output = TokioOutput::new(ErrorWriter(kind, Arc::clone(&payload)));
         let mut cx = context();
 
         // SAFETY: The requested range covers the one-element source.
@@ -61,10 +64,12 @@ fn test_tokio_output_rejects_forbidden_error_kinds() {
         assert_eq!(ErrorKind::InvalidData, write_error.kind());
         assert_eq!(TransferProgress::Exact(0), write_error.progress());
         assert_eq!(
-            Some(ErrorKind::InvalidData),
+            Some(kind),
             write_error.raw_io_error().map(Error::kind)
         );
         assert!(super::support_tests::error_chain_has_io_kind(&write_error, kind));
+        assert!(write_error.to_string().contains("asynchronous I/O implementation returned"));
+        super::support_tests::assert_raw_payload_identity(write_error, kind, &payload);
 
         let flush_result = AsyncOutput::poll_flush(Pin::new(&mut output), &mut cx);
         let Poll::Ready(Err(flush_error)) = flush_result else {
@@ -73,10 +78,18 @@ fn test_tokio_output_rejects_forbidden_error_kinds() {
         assert_eq!(ErrorKind::InvalidData, flush_error.kind());
         assert_eq!(TransferProgress::Exact(0), flush_error.progress());
         assert_eq!(
-            Some(ErrorKind::InvalidData),
+            Some(kind),
             flush_error.raw_io_error().map(Error::kind)
         );
         assert!(super::support_tests::error_chain_has_io_kind(&flush_error, kind));
+        super::support_tests::assert_raw_payload_identity(flush_error, kind, &payload);
+
+        let Poll::Ready(Err(close_error)) = AsyncClose::poll_close(Pin::new(&mut output), &mut cx) else {
+            panic!("forbidden Tokio shutdown error should be ready");
+        };
+        assert_eq!(ErrorKind::InvalidData, close_error.kind());
+        assert_eq!(TransferProgress::Exact(0), close_error.progress());
+        super::support_tests::assert_raw_payload_identity(close_error, kind, &payload);
     }
 }
 

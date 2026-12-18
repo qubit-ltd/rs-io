@@ -10,6 +10,7 @@ use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -19,11 +20,11 @@ use qubit_io::AsyncInput;
 use qubit_io::FuturesInput;
 use qubit_io::TransferProgress;
 
-struct ErrorReader(ErrorKind);
+struct ErrorReader(ErrorKind, Arc<super::support_tests::IdentityPayload>);
 
 impl AsyncRead for ErrorReader {
     fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buffer: &mut [u8]) -> Poll<std::io::Result<usize>> {
-        Poll::Ready(Err(Error::new(self.0, "invalid async read error")))
+        Poll::Ready(Err(Error::new(self.0, Arc::clone(&self.1))))
     }
 }
 
@@ -41,7 +42,8 @@ fn test_futures_input_type_is_public() {
 #[test]
 fn test_futures_input_rejects_forbidden_error_kinds() {
     for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
-        let mut input = FuturesInput::new(ErrorReader(kind));
+        let payload = Arc::new(super::support_tests::IdentityPayload(3));
+        let mut input = FuturesInput::new(ErrorReader(kind, Arc::clone(&payload)));
         let mut buffer = [0_u8; 1];
         let mut cx = context();
 
@@ -52,8 +54,9 @@ fn test_futures_input_rejects_forbidden_error_kinds() {
         };
         assert_eq!(ErrorKind::InvalidData, error.kind());
         assert_eq!(TransferProgress::Exact(0), error.progress());
-        assert_eq!(Some(ErrorKind::InvalidData), error.raw_io_error().map(Error::kind));
+        assert_eq!(Some(kind), error.raw_io_error().map(Error::kind));
         assert!(super::support_tests::error_chain_has_io_kind(&error, kind));
+        super::support_tests::assert_raw_payload_identity(error, kind, &payload);
     }
 }
 
