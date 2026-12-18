@@ -70,8 +70,7 @@ impl Input for ScriptedRefillInput {
             }
             Some(RefillStep::MirrorOverreport) => {
                 output[index] = b'b';
-                let primary =
-                    TransferError::from_io(Error::other("primary refill failure"), TransferProgress::Exact(1));
+                let primary = TransferError::from_io(Error::from_raw_os_error(13), TransferProgress::Exact(1));
                 let branch =
                     TransferError::from_io(Error::other("mirror branch refill failure"), TransferProgress::Exact(4));
                 Err(TransferError::mirror(
@@ -144,6 +143,12 @@ fn assert_mirror_refill_error(error: &TransferError, progress: TransferProgress)
     let original = original.expect("normalized error should retain the original mirror");
     assert_eq!(TransferProgress::Exact(1), original.progress());
     assert_eq!(Some(TransferProgress::Exact(4)), original.mirrored_progress());
+    let primary_leaf = original.primary_error().unwrap().raw_io_error().unwrap();
+    let raw_leaf = error
+        .raw_io_error()
+        .expect("normalized error should expose the primary I/O leaf");
+    assert_eq!(Some(13), raw_leaf.raw_os_error());
+    assert!(std::ptr::eq(primary_leaf, raw_leaf));
     assert_eq!(
         "mirror branch refill failure",
         original.branch_error().unwrap().raw_io_error().unwrap().to_string()
@@ -160,7 +165,20 @@ fn test_refill_mirror_overreport_after_fill_more_preserves_only_prior_prefix() {
     assert_eq!(b"a", input.unread());
     assert_eq!([4, 3], input.inner().requests.as_slice());
     assert_eq!(2, input.inner().calls);
-    assert_eq!(ErrorKind::InvalidData, input.fill_more().unwrap_err().kind());
+    let latched = input.fill_more().unwrap_err();
+    assert_eq!(ErrorKind::InvalidData, latched.kind());
+    let recovery_cause = StdError::source(&latched)
+        .and_then(|source| source.downcast_ref::<Error>())
+        .and_then(Error::get_ref)
+        .and_then(|source| source.downcast_ref::<TransferError>())
+        .and_then(TransferError::recovery_cause)
+        .expect("latched error should retain its recovery cause");
+    assert!(std::ptr::eq(
+        error.raw_io_error().unwrap(),
+        recovery_cause
+            .raw_io_error()
+            .expect("recovery cause should retain the primary I/O leaf"),
+    ));
     assert_eq!(2, input.inner().calls);
     assert!(input.seek_to(SeekFrom::Start(0)).is_ok());
     assert!(input.fill_more().expect("absolute seek should recover position"));
