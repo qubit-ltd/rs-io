@@ -299,14 +299,19 @@ fn test_tee_output_composes_with_counting_and_buffering() {
         .and_then(Error::source)
         .expect("shared tee failure should remain in the error source chain");
     assert!(shared_cause.to_string().contains("mirrored transfer failed"));
-    let tee_recovery = recovery
-        .raw_io_error()
-        .and_then(|error| error.get_ref())
-        .and_then(|cause| cause.downcast_ref::<TransferError>())
-        .and_then(TransferError::recovery_cause);
+    let mut current: Option<&(dyn Error + 'static)> = Some(&recovery);
+    let mut tee_recovery = None;
+    while let Some(cause) = current {
+        if let Some(transfer) = cause.downcast_ref::<TransferError>()
+            && transfer.mirrored_progress().is_some()
+        {
+            tee_recovery = Some(transfer);
+        }
+        current = cause.source();
+    }
     assert_eq!(
         Some(TransferProgress::Exact(3)),
-        tee_recovery.map(TransferError::progress)
+        tee_recovery.map(|error| error.progress())
     );
     assert!(recovery.recovery_cause().is_none());
     // The buffered wrapper drained the confirmed primary prefix once; the
