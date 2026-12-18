@@ -50,8 +50,10 @@ use sha2::Sha256;
 use super::support_tests::StatefulOverreportInput;
 use super::support_tests::StatefulOverreportOutput;
 
+#[cfg(feature = "digest")]
 struct ConfirmedAsyncInput;
 
+#[cfg(feature = "digest")]
 impl AsyncInput for ConfirmedAsyncInput {
     type Item = u8;
 
@@ -74,8 +76,10 @@ impl AsyncInput for ConfirmedAsyncInput {
     }
 }
 
+#[cfg(feature = "digest")]
 struct ConfirmedAsyncOutput;
 
+#[cfg(feature = "digest")]
 impl AsyncOutput for ConfirmedAsyncOutput {
     type Item = u8;
 
