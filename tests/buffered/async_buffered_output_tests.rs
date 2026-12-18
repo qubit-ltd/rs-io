@@ -1622,6 +1622,51 @@ fn test_bare_close_reports_drain_failure_as_nested_drain_progress() {
 }
 
 #[test]
+fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
+    let (inner_output, state) = drain_accounting_output(
+        vec![DrainStep::UnknownError(io::Error::new(
+            io::ErrorKind::Other,
+            "terminal write failure",
+        ))],
+        false,
+        false,
+    );
+    let (terminal, _) = Pin::into_inner(inner_output).into_parts();
+    let mut inner = AsyncBufferedOutput::with_capacity(terminal, 1);
+    let write_error = match Pin::new(&mut inner).poll_write(&mut context(), b"larger") {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("oversized write should report the terminal failure: {other:?}"),
+    };
+    assert_eq!(io::ErrorKind::InvalidData, write_error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), write_error.progress());
+    assert!(error_chain_contains(&write_error, "terminal write failure"));
+
+    let direct_close = match Pin::new(&mut inner).poll_close(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("bare close should reject the latched write failure: {other:?}"),
+    };
+    assert!(matches!(direct_close, TransferError::RecoveryRequired { .. }));
+    assert_eq!(io::ErrorKind::InvalidData, direct_close.kind());
+    assert_eq!(TransferProgress::Exact(0), direct_close.progress());
+    assert!(direct_close.close_details().is_none());
+    assert!(error_chain_contains(&direct_close, "terminal write failure"));
+
+    let mut outer = Box::pin(AsyncBufferedOutput::with_capacity(inner, 4));
+    assert!(outer.as_ref().get_ref().pending().is_empty());
+    let outer_close = match outer.as_mut().poll_close(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("outer bare close should preserve the pre-close rejection: {other:?}"),
+    };
+    assert!(matches!(outer_close, TransferError::RecoveryRequired { .. }));
+    assert_eq!(io::ErrorKind::InvalidData, outer_close.kind());
+    assert_eq!(TransferProgress::Exact(0), outer_close.progress());
+    assert!(outer_close.close_details().is_none());
+    assert!(error_chain_contains(&outer_close, "terminal write failure"));
+    assert_eq!(1, state.borrow().write_calls);
+    assert_eq!(0, state.borrow().close_calls);
+}
+
+#[test]
 fn test_double_layer_bare_close_skips_close_after_zero_progress_drain() {
     let (inner, state) = drain_accounting_output(vec![DrainStep::Accept(1), DrainStep::Accept(0)], false, false);
     let mut output = std::pin::pin!(AsyncBufferedOutput::with_capacity(

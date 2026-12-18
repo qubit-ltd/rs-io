@@ -988,8 +988,12 @@ where
     /// asynchronous error kinds from the close operation are normalized to
     /// [`io::ErrorKind::InvalidData`].
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
-        if let Some(error) = self.as_ref().get_ref().recovery_error() {
-            return Poll::Ready(Err(error));
+        if let Some(cause) = self.as_ref().get_ref().recovery_cause.as_ref() {
+            let cause = TransferError::pre_close_failure(TransferError::from_shared_cause(
+                Arc::clone(cause),
+                TransferProgress::Exact(0),
+            ));
+            return Poll::Ready(Err(TransferError::recovery_required(Arc::new(cause))));
         }
         let mut delivered = 0;
         match self.as_mut().poll_drain_pending(cx, &mut delivered) {
@@ -1013,7 +1017,9 @@ where
                 let error = normalize_async_poll_error(error);
                 let close_progress = error.progress();
                 let details = TransferError::close_failure(TransferProgress::Exact(delivered), error);
-                let result = if close_progress == TransferProgress::Exact(0) {
+                let result = if details.is_pre_close_failure() {
+                    TransferError::recovery_required(Arc::new(details))
+                } else if close_progress == TransferProgress::Exact(0) {
                     details
                 } else {
                     TransferError::from_shared_cause(Arc::new(details), close_progress)
