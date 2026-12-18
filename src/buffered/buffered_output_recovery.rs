@@ -16,11 +16,13 @@ use crate::Buffer;
 /// returned a determinate result. A valid in-range `Exact` count identifies
 /// the confirmed prefix, but a retained suffix is `Pending` only when the
 /// complete structured transfer error, including nested drain and mirror
-/// causes, is determinate. An exact outer count can contain an indeterminate
-/// nested cause: in a two-layer example the terminal bytes are `ab`, the outer
-/// recovery is `Indeterminate(de)`, and the inner recovery is
-/// `Indeterminate(bc)`. Reconcile external effects before deciding whether to
-/// replay either suffix. By contrast, determinate `WriteZero/Exact(1)` leaves
+/// causes, is determinate. `Indeterminate` can retain a window whose accepted
+/// amount is known at this layer while a nested layer's prior window or effects
+/// remain uncertain. For example, an outer `Drain/Exact(0)` can wrap an inner
+/// failure after the terminal accepted `a` and may have accepted `b`; the outer
+/// `de` window and inner `bc` window are both `Indeterminate`. Replaying `bc`
+/// could duplicate `b`, so reconcile external effects before replaying either
+/// suffix. By contrast, determinate `WriteZero/Exact(1)` leaves
 /// `Pending(bc)` as the known unsent suffix. An underlying `Ok(0)` while
 /// draining buffered items or while `write_fully` still needs progress is
 /// converted by the
@@ -83,10 +85,13 @@ where
     /// A valid in-range exact count identifies the confirmed prefix. The
     /// retained suffix is replayable only if every nested drain or mirror
     /// cause is also determinate; an exact outer count does not resolve an
-    /// indeterminate nested cause. For example, terminal bytes `ab` can
-    /// coexist with outer `Indeterminate(de)` and inner `Indeterminate(bc)`;
-    /// reconcile external effects before deciding whether to replay. A
-    /// determinate `WriteZero/Exact(1)` instead leaves `Pending(bc)` as the
+    /// indeterminate nested cause. For example, an outer `Drain/Exact(0)` can
+    /// wrap an inner failure after the terminal accepted `a` and may have
+    /// accepted `b`; the outer `de` window and inner `bc` window are both
+    /// `Indeterminate`. The outer layer knows its request accepted nothing, but
+    /// this does not resolve the inner layer's earlier window or effects.
+    /// Replaying `bc` could duplicate `b`. By contrast, a determinate
+    /// `WriteZero/Exact(1)` leaves `Pending(bc)` as the
     /// known unsent suffix. The contained buffer remains in logical write
     /// order and may be retried, subject to any direct changes made through
     /// `inner_mut`.
@@ -99,14 +104,16 @@ where
     /// including an exact outer count that contains an indeterminate nested
     /// cause.
     ///
-    /// For example, terminal bytes `ab` can leave outer `Indeterminate(de)`
-    /// and inner `Indeterminate(bc)` even though the outer request reports
-    /// `Exact(0)`. The underlying call may have committed an unknown prefix, so
-    /// replaying either retained suffix could duplicate output. An empty buffer
-    /// does not prove that the call had no effects. Use `into_parts()` and
-    /// reconcile external effects before deciding whether replay is safe.
+    /// For example, an outer `Drain/Exact(0)` can wrap an inner failure after
+    /// the terminal accepted `a` and may have accepted `b`; the outer `de`
+    /// window and inner `bc` window are both `Indeterminate`. The outer layer
+    /// knows its own request accepted nothing, but this does not resolve the
+    /// inner layer's earlier window or effects. Replaying `bc` could duplicate
+    /// `b`. An empty buffer also does not prove that the call had no effects.
+    /// Use `into_parts()` and reconcile external effects before deciding
+    /// whether replay is safe.
     Indeterminate(
-        #[doc = "The retained items whose committed prefix is unknown after an indeterminate write or nested cause, underlying I/O unwind, or impossible write count; replay may duplicate output and requires external-effect reconciliation."]
+        #[doc = "The retained items in logical write order whose delivery or nested-layer effects are unresolved after an indeterminate write or cause, underlying I/O unwind, or impossible write count; replay may duplicate output and requires external-effect reconciliation, even when this layer's accepted amount is known or the buffer is empty."]
          Buffer<T>,
     ),
 }
