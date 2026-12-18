@@ -328,25 +328,32 @@ seeking drains first; `Current(0)` does not. Reconcile external effects before
 replaying retained items, even when the buffer is empty. Async `into_parts()`
 returns `(inner, BufferedOutputRecovery<item>)`; only `Pending` establishes that the window is the exact unsent suffix, and an
 empty `Pending` needs no replay and permits continuing with later writes.
-`Indeterminate` requires reconciliation even when empty. Async buffering does
-not latch panic poisoning: if an inner I/O call panics and the application
-catches it, reconcile external effects regardless of the returned window.
-Async drain errors preserve confirmed prefixes: `Exact` leaves a determinate
-suffix, while `AtLeast` requires reconciling the destination before replay. In
-For a single async read or write primitive request, `Pending` transfers no
-items, a compliant error reports `Exact(0)`, and an invalid positive or
-uncertain error report is normalized to `InvalidData`/`AtLeast(0)`. This rule
-does not reset progress from earlier polls in a drain operation: confirmed
-drain progress is retained across `Pending`. A bare `poll_flush` error reports
-the final flush stage and may count this layer's handoff while keeping a
-delegate's progress in its cause. Overlapping same-unit handoff progress is
-not added twice; independent stages are added. For example, a buffered flush that writes
-`b`, then gets `WriteZero`, reports `Exact(1)` with `cd` still pending. A close
-failure is measured for the actual close call separately from earlier drain
-progress; a named `CloseFuture` retains that drain progress across `Pending`.
-An aggregate async operation's `Exact(n)` can include earlier successful
-polls; an invalid positive error report from a single primitive is normalized
-as described above.
+`Indeterminate` requires reconciliation even when empty. A visible `pending()`
+window is not a recovery classification: use `into_parts()` and inspect the
+complete structured causes before replay. Async buffering does not latch panic
+poisoning: if an inner I/O call panics and the application catches it,
+reconcile external effects regardless of the returned window. Progress counts
+belong to a request, phase, and wrapper layer. `Exact(n)` confirms only that
+coordinate; it does not prove the retained suffix is replayable when a nested
+cause or earlier operation remains uncertain. `AtLeast(n)` records a known
+lower bound and requires reconciliation. For a single async read or write
+primitive request, `Pending` transfers no items, a compliant error reports
+`Exact(0)`, and an invalid positive or uncertain error report is normalized to
+`InvalidData`/`AtLeast(0)`. A later `Exact(0)` drain does not clear uncertainty
+from an earlier operation. A named outer flush can report `AtLeast(0)` while
+its structured drain cause retains an earlier `AtLeast(1)`; overlapping counts
+from different layers are not added. A bare `poll_flush` reports the final
+flush stage and may include this layer's handoff while keeping a delegate's
+progress in its cause. A determinate close drain of `abc` that writes `a` and
+then returns `WriteZero` leaves `Pending(bc)`; resume that exact suffix, finish
+the drain, and call terminal close once. If a bare `poll_close` writes `a` and
+then sees an uncertain drain error, the close request is `Exact(0)`, the nested
+drain is `AtLeast(1)`, and `into_parts()` classifies the visible `bc` window as
+`Indeterminate`; the terminal close call count remains zero. A named
+`CloseFuture` retains confirmed drain progress across `Pending`; cancellation
+discards its operation count but cannot undo delivered output. An aggregate
+async operation may include earlier successful poll progress, while each
+primitive error retains its own coordinate.
 Sync trackers likewise account for confirmed error prefixes; an `AtLeast` suffix
 remains unknown. Counting wrappers' `into_inner()` returns only the stream.
 Checksum and digest `into_parts()` returns `(inner, hasher)` without a latched
