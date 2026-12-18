@@ -689,8 +689,11 @@ where
     /// error semantics. A large direct request reports its accumulated
     /// current-request prefix and leaves the unwritten suffix with the caller;
     /// a failure draining an older window reports `Drain/Exact(0)` for this
-    /// request, with cumulative old-window progress in the nested cause and
-    /// the unsent old suffix in `Pending`.
+    /// request, with cumulative old-window progress in the nested cause. The
+    /// unsent old suffix is `Pending` only when the complete structured cause
+    /// is determinate; an `AtLeast` report or uncertain nested cause makes
+    /// recovery `Indeterminate` and requires reconciling external effects
+    /// before replay.
     ///
     /// # Panics
     ///

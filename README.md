@@ -305,7 +305,10 @@ draining buffered items or `write_fully` converts `Ok(0)` to `WriteZero` only
 when more progress is required. When `write_fully` bypasses the buffer, its
 request remains with the caller; the same applies to a direct large `write`,
 whose source slice is not stored in recovery state. When draining buffered
-items, the unwritten suffix remains `Pending`. A returned write error with valid, fully determinate progress, including
+items, the unwritten suffix is `Pending` only when the complete structured cause is
+determinate; an `AtLeast` report or uncertain nested cause makes recovery
+`Indeterminate` and requires reconciling external effects before replay. A returned
+write error with valid, fully determinate progress, including
 `WriteZero/Exact(0)`, leaves the exact unsent window `Pending`; partial `Exact`
 consumes only its confirmed prefix. An `AtLeast` report or uncertain nested
 cause makes recovery indeterminate even when the outer layer reports `Exact`.
@@ -315,7 +318,7 @@ original returned error is distinct from later `RecoveryRequired` errors,
 which inherit the latched cause's error kind and preserve it structurally. An
 unwind with no returned error uses a synthetic `Other/AtLeast(0)` cause. If
 draining returns `Ok(0)`, the wrapper-generated `WriteZero` records known
-progress and keeps the suffix `Pending`. The zero-progress rule applies to one
+progress and keeps the determinate suffix `Pending`. The zero-progress rule applies to one
 transfer; the flush stage follows its own progress contract. Determinacy
 recurses through structured `Drain` causes and both `Mirror` branches, while
 `RecoveryRequired` is indeterminate. `Io` and `Flush` use their own variant
