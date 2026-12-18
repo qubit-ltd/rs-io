@@ -401,17 +401,34 @@ where
     /// # Returns
     ///
     /// Returns the wrapped output and the recovery state holding items in
-    /// logical write order. `Pending` means the retained buffered window is
-    /// the exact unsent suffix after a normally returned operation with valid
-    /// `Exact` progress, including a direct `WriteZero` with `Exact(0)` or a
-    /// wrapper-generated `WriteZero` after a drain made no further progress.
-    /// Valid partial `Exact` progress removes its confirmed prefix and leaves
-    /// the exact suffix pending. A large write delegated directly to the inner
-    /// output is not stored in the returned buffer; its source slice remains
-    /// the caller's responsibility. `AtLeast` progress, an impossible write
-    /// count, or an unwind during a write, flush, position query, or seek
-    /// yields `Indeterminate` and requires reconciliation before replay, even
-    /// if the returned buffer is empty. Further operations are rejected with
+    /// logical write order. A valid in-range `Exact` count identifies the
+    /// confirmed prefix and removes it from the retained buffer. After a failed
+    /// write, the retained suffix is `Pending` only when the complete structured
+    /// transfer error is determinate, including every nested drain or mirror
+    /// cause. An exact outer count alone is not enough: in a two-layer example,
+    /// the terminal may have written `ab` while the outer request reports
+    /// `Drain/Exact(0)` and the nested old-buffer drain is indeterminate. The
+    /// outer recovery is `Indeterminate(de)` and, after extracting the inner
+    /// layer, its recovery is `Indeterminate(bc)`. Reconcile those external
+    /// effects before deciding whether to replay either suffix. By contrast, a
+    /// determinate `WriteZero/Exact(1)` for the old-buffer drain leaves the
+    /// known suffix `bc` as `Pending`.
+    ///
+    /// A large write delegated directly to the inner output is not stored in
+    /// the returned buffer; its source slice remains the caller's
+    /// responsibility. `AtLeast` progress, an impossible write count, an
+    /// indeterminate structured cause, or an unwind during a write, flush,
+    /// position query, or seek yields `Indeterminate` and requires
+    /// reconciliation before replay, even if the returned buffer is empty.
+    /// Determinacy follows nested `Drain` and `Mirror` causes recursively;
+    /// `RecoveryRequired` is indeterminate, while `Io` and `Flush` leaves use
+    /// their own progress.
+    /// A normally returned final flush, position query, or seek error does not
+    /// itself change recovery status; an ordinary seek may first drain pending
+    /// items, while `Current(0)` does not drain.
+    /// This method does not perform I/O. Call [`Self::flush`] first for normal
+    /// completion; a successful flush leaves the buffer empty. Further
+    /// operations after indeterminate recovery are rejected with
     /// `RecoveryRequired` using the latched cause's error kind and preserving
     /// that cause structurally. Only an unwind without a returned error uses
     /// a synthetic `Other/AtLeast(0)` cause.
