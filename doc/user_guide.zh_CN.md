@@ -386,6 +386,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 
+`BufferedInput::into_parts()` 和 `AsyncBufferedInput::into_parts()` 返回未读窗口和底层输入，不执行恢复；两个元组都不携带锁存诊断。只有在源位置已知且返回窗口有效时，才可先消费窗口，再顺序读取底层输入。上方示例中的通常情况满足这些前提：此前没有定位操作失败，可读窗口包含后续连续元素。如果操作导致位置或连续性不确定，应保留原始错误和可靠检查点，确认连续性并恢复到已确认边界后再继续；否则不能根据返回元组推断已恢复。
+
 输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时应显式调用 `flush` 并检查结果。`into_parts()` 不会刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。底层写入正常返回错误后，先验证当前请求的主路和镜像路计数都未超出该请求范围；只有两路均有效，才移除主路进度确认的前缀，再依据完整结构化错误判断确定性。只有每个结构化原因均确定，`Pending` 才恰好包含未发送后缀：检查会递归经过 `Drain` 和两路 `Mirror`，将 `RecoveryRequired` 视为不确定，并以 `Io`、`Flush` variant 自身的进度作为叶节点；不会检查任意 I/O payload 的 source 链。直接返回 `WriteZero/Exact(0)` 会保留整个窗口。即使外层部分 `Exact(2)`，嵌套镜像分支的 `AtLeast(0)` 仍会使剩余窗口成为 `Indeterminate`；重放前先对账两路效果。镜像路超报时，先保留此前已确认的排空进度，但不消费该失败步骤的主路前缀。例如先确认 `a` 后，对 `bc` 的主路 `Exact(1)`、镜像路 `Exact(3)` 会规范化为 `InvalidData/AtLeast(1)`，并保留 `bc`；没有此前进度时下界为零。两路计数通过当前请求范围检查后，再消费主路确认的前缀并判断完整结构化原因树。`AtLeast`、不可能的超报数量，或写入、flush、位置查询、定位调用 unwind，都会使恢复状态不确定；重放前须核对外部效果。正常返回的 flush、位置查询或定位错误本身不会使恢复状态不确定。定位若先排空待写输出，该排空仍按写入进度及结构化原因判断。排空时底层返回 `Ok(0)` 会生成 `WriteZero/Exact(n)`，其中 `n` 是本次调用此前已确认排空的数量。超报会生成 `InvalidData/AtLeast(n)`：不会消费无效数量，已确认前缀仍被消费，并锁存 `Indeterminate`。普通定位的排空失败，以及调用开始时因恢复已锁存而被拒绝，都会表示为 `SeekError::Drain { cause, primary_position, branch_position }`，并保留结构化排空原因；开始时被拒绝的 `RecoveryRequired` 两个位置字段均为 `None`；委托后返回的定位错误保留底层 `SeekError` 形状，包括 `TeeOutput` 分支错误 `SeekError::Branch { cause, primary_position, branch_position }`。`Current(0)` 和 `stream_position()` 会直接查询底层位置，再对本层待写数量做溢出检查；溢出属于 primary 定位阶段。以下程序拆开未刷新的输出，展示调用方如何处理正常的 `Pending` 状态：
 
 ```rust
