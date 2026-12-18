@@ -160,7 +160,10 @@ impl ScriptedOutput {
     }
 
     fn with_close_error(mut self, kind: ErrorKind) -> Self {
-        self.close_steps.push_back(CloseStep::Error(transfer_error(Error::new(kind, "scripted close failure"))));
+        self.close_steps.push_back(CloseStep::Error(transfer_error(Error::new(
+            kind,
+            "scripted close failure",
+        ))));
         self
     }
 
@@ -316,8 +319,7 @@ where
     let mut cx = Context::from_waker(Waker::noop());
 
     for original in cases {
-        let terminal = ScriptedOutput::new([], [], false)
-            .with_close_steps([CloseStep::Error(original)]);
+        let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Error(original)]);
         let calls = Rc::clone(&terminal.close_observer);
         let mut wrapper = make_wrapper(terminal);
         let error = match AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx) {
@@ -330,9 +332,10 @@ where
         assert_eq!(1, calls.get(), "one wrapper poll must make one terminal poll");
     }
 
-    let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Error(
-        marked_close_error(ErrorKind::BrokenPipe, TransferProgress::Exact(0)),
-    )]);
+    let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Error(marked_close_error(
+        ErrorKind::BrokenPipe,
+        TransferProgress::Exact(0),
+    ))]);
     let calls = Rc::clone(&terminal.close_observer);
     let mut wrapper = make_wrapper(terminal);
     let error = match AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx) {
@@ -343,9 +346,10 @@ where
     assert_eq!(TransferProgress::Exact(0), error.progress());
     assert_eq!(1, calls.get());
 
-    let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Error(
-        marked_close_error(ErrorKind::WouldBlock, TransferProgress::Exact(0)),
-    )]);
+    let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Error(marked_close_error(
+        ErrorKind::WouldBlock,
+        TransferProgress::Exact(0),
+    ))]);
     let calls = Rc::clone(&terminal.close_observer);
     let mut wrapper = make_wrapper(terminal);
     let error = match AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx) {
@@ -356,13 +360,18 @@ where
     assert_eq!(TransferProgress::Exact(0), error.progress());
     assert_eq!(1, calls.get());
 
-    let terminal = ScriptedOutput::new([], [], false)
-        .with_close_steps([CloseStep::Pending, CloseStep::Success]);
+    let terminal = ScriptedOutput::new([], [], false).with_close_steps([CloseStep::Pending, CloseStep::Success]);
     let calls = Rc::clone(&terminal.close_observer);
     let mut wrapper = make_wrapper(terminal);
-    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx), Poll::Pending));
+    assert!(matches!(
+        AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx),
+        Poll::Pending
+    ));
     assert_eq!(1, calls.get());
-    assert!(matches!(AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx), Poll::Ready(Ok(()))));
+    assert!(matches!(
+        AsyncClose::poll_close(Pin::new(&mut wrapper), &mut cx),
+        Poll::Ready(Ok(()))
+    ));
     assert_eq!(2, calls.get());
 }
 

@@ -6,19 +6,19 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
+use std::future::Future;
 use std::io::Cursor;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Result;
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
-use qubit_io::AsyncOutput;
 use qubit_io::AsyncClose;
+use qubit_io::AsyncOutput;
 use qubit_io::PinnedAsyncOutputExt;
 use qubit_io::TokioOutput;
 use qubit_io::TransferProgress;
@@ -65,12 +65,13 @@ fn test_tokio_output_rejects_forbidden_error_kinds() {
         };
         assert_eq!(ErrorKind::InvalidData, write_error.kind());
         assert_eq!(TransferProgress::Exact(0), write_error.progress());
-        assert_eq!(
-            Some(kind),
-            write_error.raw_io_error().map(Error::kind)
-        );
+        assert_eq!(Some(kind), write_error.raw_io_error().map(Error::kind));
         assert!(super::support_tests::error_chain_has_io_kind(&write_error, kind));
-        assert!(write_error.to_string().contains("asynchronous I/O implementation returned"));
+        assert!(
+            write_error
+                .to_string()
+                .contains("asynchronous I/O implementation returned")
+        );
         super::support_tests::assert_error_stage(&write_error, false);
         super::support_tests::assert_raw_payload_identity(write_error, kind, &payload);
 
@@ -80,10 +81,7 @@ fn test_tokio_output_rejects_forbidden_error_kinds() {
         };
         assert_eq!(ErrorKind::InvalidData, flush_error.kind());
         assert_eq!(TransferProgress::Exact(0), flush_error.progress());
-        assert_eq!(
-            Some(kind),
-            flush_error.raw_io_error().map(Error::kind)
-        );
+        assert_eq!(Some(kind), flush_error.raw_io_error().map(Error::kind));
         assert!(super::support_tests::error_chain_has_io_kind(&flush_error, kind));
         super::support_tests::assert_error_stage(&flush_error, true);
         super::support_tests::assert_raw_payload_identity(flush_error, kind, &payload);

@@ -16,8 +16,8 @@ use std::task::Poll;
 use std::task::Waker;
 
 use futures_io::AsyncWrite;
-use qubit_io::AsyncOutput;
 use qubit_io::AsyncClose;
+use qubit_io::AsyncOutput;
 use qubit_io::FuturesOutput;
 use qubit_io::TransferProgress;
 
@@ -62,10 +62,7 @@ fn test_futures_output_rejects_forbidden_error_kinds() {
         };
         assert_eq!(ErrorKind::InvalidData, write_error.kind());
         assert_eq!(TransferProgress::Exact(0), write_error.progress());
-        assert_eq!(
-            Some(kind),
-            write_error.raw_io_error().map(Error::kind)
-        );
+        assert_eq!(Some(kind), write_error.raw_io_error().map(Error::kind));
         assert!(super::support_tests::error_chain_has_io_kind(&write_error, kind));
         super::support_tests::assert_error_stage(&write_error, false);
         super::support_tests::assert_raw_payload_identity(write_error, kind, &payload);
@@ -76,10 +73,7 @@ fn test_futures_output_rejects_forbidden_error_kinds() {
         };
         assert_eq!(ErrorKind::InvalidData, flush_error.kind());
         assert_eq!(TransferProgress::Exact(0), flush_error.progress());
-        assert_eq!(
-            Some(kind),
-            flush_error.raw_io_error().map(Error::kind)
-        );
+        assert_eq!(Some(kind), flush_error.raw_io_error().map(Error::kind));
         assert!(super::support_tests::error_chain_has_io_kind(&flush_error, kind));
         super::support_tests::assert_error_stage(&flush_error, true);
         super::support_tests::assert_raw_payload_identity(flush_error, kind, &payload);

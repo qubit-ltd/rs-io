@@ -32,7 +32,11 @@ impl AsyncRead for ErrorReader {
 struct HostSystemErrorReader(Option<Error>);
 
 impl AsyncRead for HostSystemErrorReader {
-    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, _buffer: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         Poll::Ready(Err(self.0.take().expect("host error is returned once")))
     }
 }
