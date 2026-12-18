@@ -203,7 +203,7 @@ where
     /// # Errors
     ///
     /// Retries only a direct I/O [`std::io::ErrorKind::Interrupted`] error with
-    /// [`TransferProgress::Exact(0)`], and only when its source chain can be
+    /// `TransferProgress::Exact(0)`, and only when its source chain can be
     /// fully checked within the bounded scan without finding a structured
     /// [`TransferError::RecoveryRequired`]. If the chain cannot be fully
     /// scan cannot finish, or contains a recovery refusal, the

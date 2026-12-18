@@ -137,7 +137,7 @@ pub trait Input {
     /// The error carries this call's confirmed progress. Aggregate methods add
     /// their earlier successful prefix before returning a later failure.
     /// Aggregate methods retry only direct I/O [`Interrupted`](ErrorKind::Interrupted)
-    /// errors with [`TransferProgress::Exact(0)`] whose source chains can be
+    /// errors with `TransferProgress::Exact(0)` whose source chains can be
     /// fully checked within the bounded scan without a structured
     /// [`TransferError::RecoveryRequired`]. An incomplete source-chain scan or
     /// recovery refusal returns the original error.
@@ -185,7 +185,7 @@ pub trait Input {
     /// reached.
     ///
     /// This method retries only direct I/O [`Interrupted`](ErrorKind::Interrupted)
-    /// errors with [`TransferProgress::Exact(0)`] whose source chains can be
+    /// errors with `TransferProgress::Exact(0)` whose source chains can be
     /// fully checked within the bounded scan without a structured
     /// [`TransferError::RecoveryRequired`]. An incomplete source-chain scan or
     /// recovery refusal returns the original error. It treats the first

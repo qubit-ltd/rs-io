@@ -20,6 +20,27 @@ use crate::util::io_slices_mut;
 use crate::util::standard_descriptor_items;
 use crate::util::standard_descriptor_limit;
 
+/// Reads from standard vectored buffers after validating each descriptor
+/// length.
+///
+/// # Type Parameters
+///
+/// - `R`: A standard reader, which may be unsized.
+///
+/// # Parameters
+///
+/// - `reader`: The standard reader to invoke after validation.
+/// - `buffers`: Destination buffers supplied to the reader.
+/// - `descriptor_limit`: Maximum permitted length of each descriptor.
+///
+/// # Returns
+///
+/// The number of bytes reported by the standard reader.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` before invoking the reader if a descriptor exceeds
+/// the limit, or propagates a standard read error with transfer progress.
 fn read_vectored<R: Read + ?Sized>(
     reader: &mut R,
     buffers: &mut [&mut [u8]],
@@ -35,71 +56,14 @@ fn read_vectored<R: Read + ?Sized>(
         Read::read_vectored(reader, &mut slices)
             .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
     } else {
-        let mut slices = io_slices_mut(buffers)
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        let mut slices =
+            io_slices_mut(buffers).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         Read::read_vectored(reader, &mut slices)
             .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
     };
     validate_read_count(count, capacity)
         .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
     Ok(count)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::read_vectored;
-    use std::io;
-    use std::io::IoSliceMut;
-    use std::io::Read;
-
-    struct CountedReader {
-        calls: usize,
-    }
-
-    impl Read for CountedReader {
-        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-            unreachable!()
-        }
-
-        fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-            self.calls += 1;
-            Ok(buffers.iter().map(|buffer| buffer.len()).sum())
-        }
-    }
-
-    #[test]
-    fn test_read_vectored_rejects_each_over_limit_descriptor_before_io() {
-        for lengths in [vec![3], vec![1, 3]] {
-            let mut storage = [[0_u8; 3]; 2];
-            let mut buffers: Vec<&mut [u8]> = if lengths == [3] {
-                vec![&mut storage[0][..3]]
-            } else {
-                let (first, second) = storage.split_at_mut(1);
-                vec![&mut first[0][..1], &mut second[0][..3]]
-            };
-            let mut reader = CountedReader { calls: 0 };
-            let error = read_vectored(&mut reader, &mut buffers, 2).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(error.progress(), crate::TransferProgress::Exact(0));
-            assert_eq!(reader.calls, 0);
-        }
-    }
-
-    #[test]
-    fn test_read_vectored_calls_terminal_for_legal_descriptor_lengths() {
-        for lengths in [vec![2], vec![1, 2]] {
-            let mut storage = [[0_u8; 2]; 2];
-            let mut buffers: Vec<&mut [u8]> = if lengths == [2] {
-                vec![&mut storage[0][..2]]
-            } else {
-                let (first, second) = storage.split_at_mut(1);
-                vec![&mut first[0][..1], &mut second[0][..2]]
-            };
-            let mut reader = CountedReader { calls: 0 };
-            assert_eq!(read_vectored(&mut reader, &mut buffers, 2).unwrap(), lengths.iter().sum());
-            assert_eq!(reader.calls, 1);
-        }
-    }
 }
 
 /// Bridges byte-oriented standard readers to item-oriented input.
@@ -201,3 +165,64 @@ where
 }
 
 unsafe impl<R> crate::adapters::ExactReadProgress for R where R: Read + ?Sized {}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::io::IoSliceMut;
+    use std::io::Read;
+
+    use super::read_vectored;
+
+    struct CountedReader {
+        calls: usize,
+    }
+
+    impl Read for CountedReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+
+        fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            Ok(buffers.iter().map(|buffer| buffer.len()).sum())
+        }
+    }
+
+    #[test]
+    fn test_read_vectored_rejects_each_over_limit_descriptor_before_io() {
+        for lengths in [vec![3], vec![1, 3]] {
+            let mut storage = [[0_u8; 3]; 2];
+            let mut buffers: Vec<&mut [u8]> = if lengths == [3] {
+                vec![&mut storage[0][..3]]
+            } else {
+                let (first, second) = storage.split_at_mut(1);
+                vec![&mut first[0][..1], &mut second[0][..3]]
+            };
+            let mut reader = CountedReader { calls: 0 };
+            let error = read_vectored(&mut reader, &mut buffers, 2).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.progress(), crate::TransferProgress::Exact(0));
+            assert_eq!(reader.calls, 0);
+        }
+    }
+
+    #[test]
+    fn test_read_vectored_calls_terminal_for_legal_descriptor_lengths() {
+        for lengths in [vec![2], vec![1, 2]] {
+            let mut storage = [[0_u8; 2]; 2];
+            let mut buffers: Vec<&mut [u8]> = if lengths == [2] {
+                vec![&mut storage[0][..2]]
+            } else {
+                let (first, second) = storage.split_at_mut(1);
+                vec![&mut first[0][..1], &mut second[0][..2]]
+            };
+            let mut reader = CountedReader { calls: 0 };
+            assert_eq!(
+                read_vectored(&mut reader, &mut buffers, 2).unwrap(),
+                lengths.iter().sum()
+            );
+            assert_eq!(reader.calls, 1);
+        }
+    }
+}

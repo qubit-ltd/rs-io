@@ -245,19 +245,13 @@ fn finite_recovery_error(recovery_position: usize, source_calls: Arc<AtomicUsize
             source_calls: Arc::clone(&source_calls),
         });
     }
-    Error::new(
-        ErrorKind::Interrupted,
-        FiniteErrorSource { next, source_calls },
-    )
+    Error::new(ErrorKind::Interrupted, FiniteErrorSource { next, source_calls })
 }
 
 fn assert_finite_recovery_chain_is_not_retried(recovery_position: usize, expected_source_calls: usize) {
     let source_calls = Arc::new(AtomicUsize::new(0));
     let error = finite_recovery_error(recovery_position, Arc::clone(&source_calls));
-    let mut input = BufferedInput::with_capacity(
-        FiniteRecoveryInterruptedInput { calls: 0, error },
-        4,
-    );
+    let mut input = BufferedInput::with_capacity(FiniteRecoveryInterruptedInput { calls: 0, error }, 4);
 
     let error = input
         .read_fully(&mut [0; 1])

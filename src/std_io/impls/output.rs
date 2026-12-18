@@ -15,11 +15,31 @@ use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
 use crate::traits::validate_write_count;
+use crate::util::UncheckedSlice;
 use crate::util::io_slices;
 use crate::util::standard_descriptor_items;
 use crate::util::standard_descriptor_limit;
-use crate::util::UncheckedSlice;
 
+/// Writes to standard vectored buffers after validating each descriptor length.
+///
+/// # Type Parameters
+///
+/// - `W`: A standard writer, which may be unsized.
+///
+/// # Parameters
+///
+/// - `writer`: The standard writer to invoke after validation.
+/// - `buffers`: Source buffers supplied to the writer.
+/// - `descriptor_limit`: Maximum permitted length of each descriptor.
+///
+/// # Returns
+///
+/// The number of bytes reported by the standard writer.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` before invoking the writer if a descriptor exceeds
+/// the limit, or propagates a standard write error with transfer progress.
 fn write_vectored<W: Write + ?Sized>(
     writer: &mut W,
     buffers: &[&[u8]],
@@ -35,71 +55,13 @@ fn write_vectored<W: Write + ?Sized>(
         Write::write_vectored(writer, &slices)
             .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
     } else {
-        let slices = io_slices(buffers)
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        let slices = io_slices(buffers).map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         Write::write_vectored(writer, &slices)
             .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
     };
     validate_write_count(count, capacity)
         .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
     Ok(count)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::write_vectored;
-    use std::io;
-    use std::io::IoSlice;
-    use std::io::Write;
-
-    struct CountedWriter {
-        calls: usize,
-    }
-
-    impl Write for CountedWriter {
-        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-            unreachable!()
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
-            self.calls += 1;
-            Ok(buffers.iter().map(|buffer| buffer.len()).sum())
-        }
-    }
-
-    #[test]
-    fn test_write_vectored_rejects_each_over_limit_descriptor_before_io() {
-        let storage = [[0_u8; 3]; 2];
-        for lengths in [vec![3], vec![1, 3]] {
-            let buffers: Vec<&[u8]> = if lengths == [3] {
-                vec![&storage[0][..3]]
-            } else {
-                vec![&storage[0][..1], &storage[1][..3]]
-            };
-            let mut writer = CountedWriter { calls: 0 };
-            let error = write_vectored(&mut writer, &buffers, 2).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(error.progress(), crate::TransferProgress::Exact(0));
-            assert_eq!(writer.calls, 0);
-        }
-    }
-
-    #[test]
-    fn test_write_vectored_calls_terminal_for_legal_descriptor_lengths() {
-        let storage = [[0_u8; 2]; 2];
-        for (buffers, expected) in [
-            (vec![&storage[0][..2]], 2),
-            (vec![&storage[0][..1], &storage[1][..2]], 3),
-        ] {
-            let mut writer = CountedWriter { calls: 0 };
-            assert_eq!(write_vectored(&mut writer, &buffers, 2).unwrap(), expected);
-            assert_eq!(writer.calls, 1);
-        }
-    }
 }
 
 /// Bridges byte-oriented standard writers to item-oriented output.
@@ -209,3 +171,61 @@ where
 }
 
 unsafe impl<W> crate::adapters::ExactWriteProgress for W where W: Write + ?Sized {}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::io::IoSlice;
+    use std::io::Write;
+
+    use super::write_vectored;
+
+    struct CountedWriter {
+        calls: usize,
+    }
+
+    impl Write for CountedWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            Ok(buffers.iter().map(|buffer| buffer.len()).sum())
+        }
+    }
+
+    #[test]
+    fn test_write_vectored_rejects_each_over_limit_descriptor_before_io() {
+        let storage = [[0_u8; 3]; 2];
+        for lengths in [vec![3], vec![1, 3]] {
+            let buffers: Vec<&[u8]> = if lengths == [3] {
+                vec![&storage[0][..3]]
+            } else {
+                vec![&storage[0][..1], &storage[1][..3]]
+            };
+            let mut writer = CountedWriter { calls: 0 };
+            let error = write_vectored(&mut writer, &buffers, 2).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.progress(), crate::TransferProgress::Exact(0));
+            assert_eq!(writer.calls, 0);
+        }
+    }
+
+    #[test]
+    fn test_write_vectored_calls_terminal_for_legal_descriptor_lengths() {
+        let storage = [[0_u8; 2]; 2];
+        for (buffers, expected) in [
+            (vec![&storage[0][..2]], 2),
+            (vec![&storage[0][..1], &storage[1][..2]], 3),
+        ] {
+            let mut writer = CountedWriter { calls: 0 };
+            assert_eq!(write_vectored(&mut writer, &buffers, 2).unwrap(), expected);
+            assert_eq!(writer.calls, 1);
+        }
+    }
+}

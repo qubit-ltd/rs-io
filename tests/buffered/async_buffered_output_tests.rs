@@ -1624,10 +1624,7 @@ fn test_bare_close_reports_drain_failure_as_nested_drain_progress() {
 #[test]
 fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
     let (inner_output, state) = drain_accounting_output(
-        vec![DrainStep::UnknownError(io::Error::new(
-            io::ErrorKind::Other,
-            "terminal write failure",
-        ))],
+        vec![DrainStep::UnknownError(io::Error::other("terminal write failure"))],
         false,
         false,
     );

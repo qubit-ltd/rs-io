@@ -610,14 +610,14 @@ where
     /// the caller retains its source slice and uses returned progress to select
     /// any suffix. Valid fully determinate progress leaves the buffered
     /// unsent suffix determinate, including `WriteZero/Exact(0)`; partial
-    /// `Exact` consumes only its confirmed prefix. An `AtLeast` report or uncertain nested
-    /// cause makes recovery indeterminate, even with outer `Exact` progress.
-    /// An impossible count is rejected without consuming the reported count.
-    /// Later operations return `RecoveryRequired`, inherit the latched cause's
-    /// error kind, and preserve the cause structurally. An unwind without a
-    /// returned error is represented by a synthetic `Other/AtLeast(0)` cause.
-    /// Returns `RecoveryRequired` with the latched cause's error kind if
-    /// recovery is already indeterminate on entry.
+    /// `Exact` consumes only its confirmed prefix. An `AtLeast` report or
+    /// uncertain nested cause makes recovery indeterminate, even with outer
+    /// `Exact` progress. An impossible count is rejected without consuming the
+    /// reported count. Later operations return `RecoveryRequired`, inherit the
+    /// latched cause's error kind, and preserve the cause structurally. An
+    /// unwind without a returned error is represented by a synthetic
+    /// `Other/AtLeast(0)` cause. Returns `RecoveryRequired` with the latched
+    /// cause's error kind if recovery is already indeterminate on entry.
     ///
     /// # Panics
     ///
