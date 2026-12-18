@@ -444,6 +444,14 @@ fn test_box_async_input_normalizes_all_illegal_progress_and_preserves_legal_poll
         Poll::Ready(Ok(0))
     ));
     assert_eq!(1, safe_calls.get());
+    assert_eq!(0, unchecked_calls.get());
+    // SAFETY: The empty destination has a valid zero-length range.
+    assert!(matches!(
+        unsafe { AsyncInput::poll_read_unchecked(Pin::new(&mut input), &mut cx, &mut [], 0, 0) },
+        Poll::Ready(Ok(0))
+    ));
+    assert_eq!(1, safe_calls.get());
+    assert_eq!(0, unchecked_calls.get());
 
     let safe_calls = Rc::new(Cell::new(0));
     let unchecked_calls = Rc::new(Cell::new(0));
