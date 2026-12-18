@@ -249,9 +249,8 @@ pub trait Input {
         Ok(total)
     }
 
-    /// Reads items into the full output slice until it is full or EOF is
-    /// reached. It stops at the first `Ok(0)`, which does not prove permanent
-    /// EOF.
+    /// Reads items into the full output slice until it is full or the first
+    /// read returns `Ok(0)`, which does not prove permanent EOF.
     ///
     /// # Parameters
     /// - `output`: Destination storage to fill as far as possible.
