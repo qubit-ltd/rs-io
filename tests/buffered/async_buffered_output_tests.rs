@@ -26,6 +26,7 @@ use qubit_io::AsyncBufferedOutput;
 use qubit_io::AsyncClose;
 use qubit_io::AsyncCountingOutput;
 use qubit_io::AsyncOutput;
+use qubit_io::BufferedOutputRecovery;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::TransferResult;
@@ -235,7 +236,7 @@ fn test_shared_flush_diagnostic_preserves_original_io_leaf_on_write_recovery() {
         cause: Arc::clone(&saved_flush),
         write_calls: Rc::clone(&write_calls),
     };
-    let mut outer = std::pin::pin!(AsyncBufferedOutput::with_capacity(decorator, 4));
+    let mut outer = Box::pin(AsyncBufferedOutput::with_capacity(decorator, 4));
     let first = match outer.as_mut().poll_write(&mut context(), b"large") {
         Poll::Ready(Err(error)) => error,
         other => panic!("direct write should report the recovery failure: {other:?}"),
@@ -271,6 +272,12 @@ fn test_shared_flush_diagnostic_preserves_original_io_leaf_on_write_recovery() {
     assert!(outer.as_ref().get_ref().pending().is_empty());
     assert_eq!(1, write_calls.get());
     assert_eq!(1, flush_calls.get());
+
+    let (_, recovery) = Pin::into_inner(outer).into_parts();
+    match recovery {
+        BufferedOutputRecovery::Indeterminate(buffer) => assert!(buffer.readable().is_empty()),
+        BufferedOutputRecovery::Pending(_) => panic!("uncertain direct write must be indeterminate"),
+    }
 }
 
 #[test]
@@ -2326,4 +2333,10 @@ fn test_bare_close_keeps_uncertain_drain_progress_nested() {
     assert_eq!(b"a", state.borrow().written.as_slice());
     assert_eq!(b"bc", output.as_ref().get_ref().pending());
     assert_eq!(0, state.borrow().close_calls);
+
+    let (_, recovery) = Pin::into_inner(output).into_parts();
+    match recovery {
+        BufferedOutputRecovery::Indeterminate(buffer) => assert_eq!(b"bc", buffer.readable()),
+        BufferedOutputRecovery::Pending(_) => panic!("uncertain drain must be indeterminate"),
+    }
 }
