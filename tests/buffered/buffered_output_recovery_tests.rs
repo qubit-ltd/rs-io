@@ -897,6 +897,83 @@ impl Output for ObservableErrorSink {
 }
 
 #[test]
+fn test_nested_old_buffer_drain_latches_outer_recovery() {
+    let sink = ObservableErrorSink::default();
+    let state = Arc::clone(&sink.0);
+    let mut inner = BufferedOutput::with_capacity(sink, 4);
+    inner
+        .write_fully(b"abc")
+        .expect("inner buffer should accept the old window");
+    let mut outer = BufferedOutput::with_capacity(inner, 4);
+    outer
+        .write_fully(b"de")
+        .expect("outer buffer should accept the new window");
+
+    let first_error = outer
+        .flush()
+        .expect_err("outer flush should fail while draining the inner old window");
+    assert_eq!(ErrorKind::Other, first_error.kind());
+    match &first_error {
+        TransferError::Drain { cause, progress } => {
+            assert_eq!(TransferProgress::Exact(0), *progress);
+            assert_eq!(TransferProgress::AtLeast(1), cause.progress());
+        }
+        _ => panic!("outer flush should retain the nested old-window drain error"),
+    }
+    {
+        let terminal = state.lock().expect("observable sink mutex should be available");
+        assert_eq!(2, terminal.0);
+        assert_eq!(b"ab", terminal.1.as_slice());
+    }
+
+    let rejected = outer
+        .write(b"z")
+        .expect_err("outer recovery latch must reject a new write immediately");
+    assert_eq!(TransferProgress::Exact(0), rejected.progress());
+    match &rejected {
+        TransferError::RecoveryRequired { cause, progress } => {
+            assert_eq!(TransferProgress::Exact(0), *progress);
+            match cause.as_ref() {
+                TransferError::Drain { cause, progress } => {
+                    assert_eq!(TransferProgress::Exact(0), *progress);
+                    assert_eq!(TransferProgress::AtLeast(1), cause.progress());
+                }
+                _ => panic!("recovery error should retain the original outer drain"),
+            }
+        }
+        _ => panic!("latched outer recovery should reject the write"),
+    }
+    {
+        let terminal = state.lock().expect("observable sink mutex should be available");
+        assert_eq!(2, terminal.0, "rejected write must not reach the terminal sink");
+        assert_eq!(b"ab", terminal.1.as_slice());
+    }
+
+    let (inner, outer_recovery) = outer.into_parts();
+    match outer_recovery {
+        BufferedOutputRecovery::Indeterminate(buffer) => {
+            assert_eq!(b"de", buffer.readable());
+        }
+        BufferedOutputRecovery::Pending(_) => {
+            panic!("nested indeterminate drain must latch outer recovery")
+        }
+    }
+    let (terminal_sink, inner_recovery) = inner.into_parts();
+    match inner_recovery {
+        BufferedOutputRecovery::Indeterminate(buffer) => {
+            assert_eq!(b"bc", buffer.readable());
+        }
+        BufferedOutputRecovery::Pending(_) => {
+            panic!("side-effecting inner drain must remain indeterminate")
+        }
+    }
+    drop(terminal_sink);
+    let terminal = state.lock().expect("observable sink mutex should be available");
+    assert_eq!(2, terminal.0, "decomposition must not retry terminal writes");
+    assert_eq!(b"ab", terminal.1.as_slice());
+}
+
+#[test]
 fn test_side_effecting_write_error_is_not_replayed_or_classified_pending() {
     let sink = ObservableErrorSink::default();
     let state = Arc::clone(&sink.0);
