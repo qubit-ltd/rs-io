@@ -485,7 +485,8 @@ where
     /// added to the readable prefix. An `AtLeast` result latches the source
     /// position, so later source reads are rejected until an absolute seek
     /// succeeds. Also returns [`ErrorKind::InvalidData`]
-    /// if a previous seek failure left the wrapped input position unknown.
+    /// if a previous seek failure or uncertain read left the wrapped input
+    /// position unknown.
     #[inline(always)]
     pub fn fill_until(&mut self, count: usize) -> Result<bool> {
         if count > self.capacity() {
