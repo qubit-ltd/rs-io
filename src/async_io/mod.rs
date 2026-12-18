@@ -89,8 +89,9 @@ pub(crate) fn normalize_async_poll_error(error: TransferError) -> TransferError 
     if has_exact_zero_progress {
         error
     } else {
-        TransferError::from_io(
-            Error::new(ErrorKind::InvalidData, error),
+        TransferError::from_shared_cause_with_kind(
+            std::sync::Arc::new(error),
+            ErrorKind::InvalidData,
             crate::TransferProgress::AtLeast(0),
         )
     }
