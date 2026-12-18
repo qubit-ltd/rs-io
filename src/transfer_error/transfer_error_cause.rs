@@ -75,6 +75,9 @@ impl TransferErrorCause {
         fn find(error: &TransferError) -> Option<&std::io::Error> {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
+                    if let Some(original) = super::normalized_io_error_from(cause) {
+                        return Some(original);
+                    }
                     let source = cause.get_ref();
                     if let Some(diagnostic) = source.and_then(|s| s.downcast_ref::<super::PreCloseDiagnostic>()) {
                         diagnostic.cause.raw_io_error()

@@ -31,7 +31,7 @@ pub(crate) fn normalize_async_transfer_error(error: TransferError) -> TransferEr
     /// - `cause`: I/O failure returned by the asynchronous operation.
     fn normalize_io(cause: Error) -> Error {
         match cause.kind() {
-            ErrorKind::WouldBlock | ErrorKind::Interrupted => Error::new(ErrorKind::InvalidData, cause),
+            ErrorKind::WouldBlock | ErrorKind::Interrupted => crate::transfer_error::normalized_async_io_error(cause),
             _ => cause,
         }
     }

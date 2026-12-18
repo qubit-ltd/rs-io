@@ -23,6 +23,7 @@ use qubit_io::AsyncOutput;
 use qubit_io::ReadExactFuture;
 use qubit_io::ReadFullyFuture;
 use qubit_io::ReadFuture;
+use qubit_io::FlushFuture;
 use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::WriteFullyFuture;
@@ -33,6 +34,8 @@ enum Step {
     Count(usize),
     Error(ErrorKind),
     ErrorProgress(ErrorKind, TransferProgress),
+    RawError(Error),
+    TransferError(TransferError),
 }
 
 struct ScriptInput(VecDeque<Step>);
@@ -71,6 +74,11 @@ impl AsyncInput for ScriptInput {
                     progress,
                 )))
             }
+            Step::RawError(error) => Poll::Ready(Err(TransferError::from_io(
+                error,
+                TransferProgress::Exact(0),
+            ))),
+            Step::TransferError(error) => Poll::Ready(Err(error)),
         }
     }
 }
@@ -98,12 +106,158 @@ impl AsyncOutput for ScriptOutput {
                 Error::new(kind, "scripted write failure"),
                 progress,
             ))),
+            Step::RawError(error) => Poll::Ready(Err(TransferError::from_io(
+                error,
+                TransferProgress::Exact(0),
+            ))),
+            Step::TransferError(error) => Poll::Ready(Err(error)),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
         Poll::Ready(Ok(()))
     }
+}
+
+#[derive(Debug)]
+struct IdentityPayload(Arc<()>);
+
+impl std::fmt::Display for IdentityPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("identity payload")
+    }
+}
+
+impl std::error::Error for IdentityPayload {}
+
+struct FlushErrorOutput(Option<Error>);
+
+impl AsyncOutput for FlushErrorOutput {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<qubit_io::TransferResult<usize>> {
+        unreachable!("flush-only fixture")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<qubit_io::TransferResult<()>> {
+        Poll::Ready(Err(TransferError::flush(
+            self.get_mut().0.take().expect("one flush poll"),
+            TransferProgress::Exact(0),
+        )))
+    }
+}
+
+#[test]
+fn test_async_flush_normalization_preserves_forbidden_raw_leaf() {
+    let mut output = FlushErrorOutput(Some(Error::new(ErrorKind::WouldBlock, "flush leaf")));
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.progress(), TransferProgress::Exact(0));
+    assert_eq!(
+        error.raw_io_error().expect("flush retains its raw leaf").kind(),
+        ErrorKind::WouldBlock
+    );
+    assert!(error_chain_contains(&error, "flush leaf"));
+}
+
+#[test]
+fn test_async_forbidden_kind_normalization_preserves_raw_leaf_and_source() {
+    for kind in [ErrorKind::WouldBlock, ErrorKind::Interrupted] {
+        let identity = Arc::new(());
+        let error = Error::new(kind, IdentityPayload(Arc::clone(&identity)));
+        let mut input = ScriptInput(VecDeque::from([Step::RawError(error)]));
+        let mut output = [0; 1];
+        let mut future = ReadFuture::new(Pin::new(&mut input), &mut output);
+        let mut cx = Context::from_waker(Waker::noop());
+        let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.progress(), TransferProgress::Exact(0));
+        let raw = error.raw_io_error().expect("normalized error retains raw I/O leaf");
+        assert_eq!(raw.kind(), kind);
+        let payload = raw
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<IdentityPayload>())
+            .expect("raw error retains custom payload");
+        assert!(Arc::ptr_eq(&identity, &payload.0));
+        assert!(std::error::Error::source(raw).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_async_interrupted_system_error_preserves_raw_os_code() {
+    let error = Error::from_raw_os_error(4);
+    assert_eq!(error.kind(), ErrorKind::Interrupted, "fixture must be EINTR");
+    let mut input = ScriptInput(VecDeque::from([Step::RawError(error)]));
+    let mut output = [0; 1];
+    let mut future = ReadFuture::new(Pin::new(&mut input), &mut output);
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    let raw = error.raw_io_error().expect("normalized error retains system error");
+    assert_eq!(raw.kind(), ErrorKind::Interrupted);
+    assert_eq!(raw.raw_os_error(), Some(4));
+}
+
+#[test]
+fn test_async_mirror_keeps_normalized_primary_and_branch_raw_leaves_queryable() {
+    let primary = TransferError::from_io(
+        Error::new(ErrorKind::WouldBlock, "primary forbidden error"),
+        TransferProgress::Exact(0),
+    );
+    let branch = TransferError::from_io(
+        Error::new(ErrorKind::BrokenPipe, "branch error"),
+        TransferProgress::Exact(0),
+    );
+    let mirror = TransferError::mirror(
+        Some(primary),
+        Some(branch),
+        TransferProgress::Exact(0),
+        TransferProgress::Exact(0),
+    )
+    .expect("mirror has both causes");
+    let mut input = ScriptInput(VecDeque::from([Step::TransferError(mirror)]));
+    let mut output = [0; 1];
+    let mut future = ReadFuture::new(Pin::new(&mut input), &mut output);
+    let mut cx = Context::from_waker(Waker::noop());
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("unexpected result: {other:?}"),
+    };
+
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.progress(), TransferProgress::Exact(0));
+    assert_eq!(
+        error.raw_io_error().expect("primary mirror leaf").kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        error
+            .branch_error()
+            .and_then(TransferError::raw_io_error)
+            .expect("branch mirror leaf")
+            .kind(),
+        ErrorKind::BrokenPipe
+    );
 }
 
 impl AsyncClose for ScriptOutput {
@@ -358,6 +512,7 @@ fn test_async_recovery_read_normalizes_forbidden_cause_kinds_at_safe_and_future_
             other => panic!("unexpected result: {other:?}"),
         };
         assert_recovery_error(&error, ErrorKind::InvalidData);
+        assert_eq!(error.raw_io_error().expect("shared cause exposes raw leaf").kind(), kind);
 
         let mut input = RecoveryInput(kind);
         let mut bytes = [0; 1];

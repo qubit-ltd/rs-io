@@ -28,6 +28,36 @@ use self::pre_close_diagnostic::PreCloseDiagnostic;
 use self::transfer_error_cause::TransferErrorCause;
 use self::transfer_error_path::TransferErrorPath;
 
+/// Marks an I/O error normalized at an asynchronous boundary while retaining
+/// the original error as a source.
+#[derive(Debug)]
+struct NormalizedIoError(io::Error);
+
+impl Display for NormalizedIoError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.0, formatter)
+    }
+}
+
+impl Error for NormalizedIoError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Wraps a forbidden asynchronous error with a library-private transparent marker.
+pub(crate) fn normalized_async_io_error(error: io::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, NormalizedIoError(error))
+}
+
+/// Returns an original I/O error held by the asynchronous normalization marker.
+pub(super) fn normalized_io_error_from(error: &io::Error) -> Option<&io::Error> {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<NormalizedIoError>())
+        .map(|source| &source.0)
+}
+
 /// An I/O failure together with confirmed transfer and recovery information.
 ///
 /// Errors preserve the current operation's confirmed prefix. Nested drain
@@ -1030,6 +1060,9 @@ impl TransferError {
 ///
 /// The original I/O error when one is available, or `cause` itself otherwise.
 fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
+    if let Some(original) = normalized_io_error_from(cause) {
+        return Some(original);
+    }
     let Some(source) = cause.get_ref() else {
         return Some(cause);
     };
