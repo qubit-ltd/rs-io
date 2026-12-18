@@ -568,16 +568,19 @@ fn assert_invalid_terminal_close_identity(error: &TransferError, expected_code: 
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     let mut terminal_cause = None;
     while let Some(current) = source {
-        if let Some(TransferError::Io { cause, .. }) = current.downcast_ref::<TransferError>() {
-            if cause.raw_os_error() == Some(expected_code) {
-                terminal_cause = Some(cause);
-                break;
-            }
+        if let Some(TransferError::Io { cause, .. }) = current.downcast_ref::<TransferError>()
+            && cause.raw_os_error() == Some(expected_code)
+        {
+            terminal_cause = Some(cause);
+            break;
         }
         source = current.source();
     }
     let cause = terminal_cause.expect("source chain should reach original terminal TransferError I/O cause");
-    assert_eq!(Some(expected_code), error.raw_io_error().and_then(io::Error::raw_os_error));
+    assert_eq!(
+        Some(expected_code),
+        error.raw_io_error().and_then(io::Error::raw_os_error)
+    );
     let raw = error.raw_io_error().expect("original terminal I/O leaf");
     assert!(std::ptr::eq(raw, cause));
 }
