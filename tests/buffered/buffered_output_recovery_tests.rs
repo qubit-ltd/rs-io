@@ -19,6 +19,7 @@ use qubit_atomic::atomic::primitive::AtomicUsize;
 use qubit_io::BoxOutput;
 use qubit_io::BufferedOutput;
 use qubit_io::BufferedOutputRecovery;
+use qubit_io::CountingOutput;
 use qubit_io::Output;
 use qubit_io::SeekError;
 use qubit_io::Seekable;
@@ -376,6 +377,27 @@ fn test_at_least_failed_progress_is_indeterminate_and_drop_does_not_replay() {
         state.lock().expect("sink state should be available").calls,
         "dropping recovered output must not replay the uncertain suffix"
     );
+    assert_eq!(
+        b"ab",
+        state.lock().expect("sink state should be available").bytes.as_slice()
+    );
+}
+
+#[test]
+fn test_counting_output_at_least_failure_keeps_only_unconfirmed_outer_suffix() {
+    let state = Arc::new(Mutex::new(PanicState::default()));
+    let counting = CountingOutput::new(AtLeastFailureOnceSink {
+        state: Arc::clone(&state),
+    });
+    let mut output = BufferedOutput::with_capacity(counting, 8);
+    output.write_fully(b"abc").expect("outer buffer accepts data");
+
+    let error = output.flush().expect_err("underlying write fails after prefix");
+    assert_eq!(TransferProgress::AtLeast(2), error.progress());
+    let (counting, recovery) = output.into_parts();
+    assert_eq!(2, counting.items_written());
+    assert!(matches!(recovery, BufferedOutputRecovery::Indeterminate(buffer)
+        if buffer.readable() == b"c"));
     assert_eq!(
         b"ab",
         state.lock().expect("sink state should be available").bytes.as_slice()

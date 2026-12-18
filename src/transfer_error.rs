@@ -297,10 +297,17 @@ impl TransferError {
     ///
     /// # Returns
     ///
-    /// A zero-progress error carrying a private typed close diagnostic.
+    /// A zero-progress error carrying a private typed close diagnostic when
+    /// close itself failed. For a pre-close drain failure, the pre-close
+    /// marker is retained; nonzero local delivery is nested as a `Drain` stage
+    /// so each buffer layer keeps its own count.
     #[allow(dead_code)] // The async close implementation consumes this in T4.
     pub(crate) fn close_failure(delivered: TransferProgress, cause: Self) -> Self {
         if cause.is_pre_close_failure() {
+            let cause = match delivered {
+                TransferProgress::Exact(0) => cause,
+                _ => Self::drain(cause, delivered),
+            };
             return Self::pre_close_failure(cause);
         }
         let kind = cause.kind();
@@ -640,10 +647,10 @@ impl TransferError {
     ///
     /// For a mirror failure, this is the primary stream's progress; use
     /// [`mirrored_progress`](Self::mirrored_progress) for the branch count.
-    /// A recovery-required error reports zero progress for a rejected single
-    /// operation; an aggregate operation may include its earlier confirmed
-    /// prefix. Inspect [`recovery_cause`](Self::recovery_cause) for the
-    /// original failure's progress.
+    /// A recovery-required error from the first latched failure reports that
+    /// operation's validated progress. Later rejected operations report
+    /// `Exact(0)`; inspect [`recovery_cause`](Self::recovery_cause) for the original
+    /// failure's progress.
     ///
     /// # Returns
     ///
@@ -668,13 +675,13 @@ impl TransferError {
     /// buffered layer may report its local handoff count while retaining the
     /// delegated flush progress in its structured cause; if it made no local
     /// handoff, it may report the delegated progress directly. This method
-    /// uses delegated progress when the reports overlap. Otherwise, it adds
-    /// only independent drain and flush stages measured in the same item
-    /// unit. Manual pollers should call it after `poll_drain_buffer` and
-    /// `poll_flush`, passing the count confirmed by that call to
-    /// `poll_drain_buffer`. It combines only stages those manual calls actually
-    /// drove; unlike [`crate::FlushFuture`], it does not drive a wrapped
-    /// output's layered drain hook.
+    /// follows nested overlapping flush diagnostics to the deepest delegated
+    /// progress. Otherwise, it adds only independent drain and flush stages
+    /// measured in the same item unit. Manual pollers should call it after
+    /// `poll_drain_buffer` and `poll_flush`, passing the count confirmed by
+    /// that call to `poll_drain_buffer`. It combines only stages those manual
+    /// calls actually drove; unlike [`crate::FlushFuture`], it does not drive a
+    /// wrapped output's layered drain hook.
     ///
     /// # Parameters
     ///
@@ -712,7 +719,13 @@ impl TransferError {
                 return primary.as_deref().and_then(Self::flush_delegate_progress);
             }
         }?;
-        diagnostic.overlaps_delivered.then(|| diagnostic.cause.progress())
+        if !diagnostic.overlaps_delivered {
+            return None;
+        }
+        diagnostic
+            .cause
+            .flush_delegate_progress()
+            .or(Some(diagnostic.cause.progress()))
     }
 
     /// Adds confirmed progress from earlier successful steps in a batch

@@ -533,9 +533,16 @@ where
     /// [`ErrorKind::WriteZero`] and an impossible count into
     /// [`ErrorKind::InvalidData`]; these known outcomes keep the unwritten
     /// suffix pending. Direct writes return the wrapped writer's `Ok(0)` or
-    /// error unchanged, and a non-`Interrupted` direct error makes recovery
-    /// indeterminate. Returns [`ErrorKind::Other`] when recovery is already
-    /// indeterminate on entry.
+    /// error unchanged. A returned error with valid, fully determinate
+    /// progress leaves recovery determinate, including `WriteZero/Exact(0)`;
+    /// valid partial `Exact` progress consumes only its confirmed prefix. An
+    /// `AtLeast` report or uncertain nested cause makes recovery
+    /// indeterminate, even when this layer reports `Exact`. An impossible
+    /// count is rejected as [`ErrorKind::InvalidData`] without consuming the
+    /// reported count. Later operations return [`ErrorKind::Other`] with a
+    /// structured `RecoveryRequired` cause preserving the original error
+    /// class. If an inner call unwinds before returning an error, recovery is
+    /// indeterminate with a synthetic `Other/AtLeast(0)` cause.
     ///
     /// # Panics
     ///
@@ -583,10 +590,17 @@ where
     /// Returns errors produced while draining pending items or writing a large
     /// input directly. Draining converts an underlying `Ok(0)` into
     /// [`ErrorKind::WriteZero`] and an impossible count into
-    /// [`ErrorKind::InvalidData`]; exact progress leaves the unwritten suffix
-    /// pending. Direct writes return an underlying error unchanged, and a
-    /// non-`Interrupted` direct error makes recovery indeterminate. Returns
-    /// [`ErrorKind::Other`] when recovery is already indeterminate on entry.
+    /// [`ErrorKind::InvalidData`]. Direct writes return an underlying error
+    /// unchanged. Valid fully determinate progress leaves the unsent suffix
+    /// determinate, including `WriteZero/Exact(0)`; partial `Exact` consumes
+    /// only its confirmed prefix. An `AtLeast` report or uncertain nested
+    /// cause makes recovery indeterminate, even with outer `Exact` progress.
+    /// An impossible count is rejected without consuming the reported count.
+    /// Later operations return `Other/RecoveryRequired` with the original
+    /// error class in its structured cause. An unwind without a returned
+    /// error is represented by a synthetic `Other/AtLeast(0)` cause.
+    /// Returns [`ErrorKind::Other`] if recovery is already indeterminate on
+    /// entry.
     ///
     /// # Panics
     ///
@@ -674,7 +688,13 @@ where
     /// if an inner I/O operation has indeterminate recovery. A large request
     /// bypassing the buffer gets wrapper-generated `WriteZero` when the wrapped
     /// writer returns `Ok(0)` and progress is still required; that request
-    /// remains with the caller rather than the recovery buffer.
+    /// remains with the caller rather than the recovery buffer. Returned
+    /// write errors with valid fully determinate progress leave recovery
+    /// determinate; nested uncertain progress does not. An impossible count
+    /// is rejected without consuming the reported count. Later rejection is
+    /// `RecoveryRequired` with the original error preserved as a structured
+    /// cause; an unwind without a returned error produces a synthetic
+    /// `Other/AtLeast(0)` cause.
     ///
     /// # Panics
     ///
@@ -699,12 +719,18 @@ where
     /// `Ok(0)` while draining the buffer; this wrapper-generated error records
     /// known zero progress, leaving the unwritten suffix in `Pending`. An error
     /// returned directly by the underlying write, including a direct
-    /// [`ErrorKind::WriteZero`], is passed through; every non-`Interrupted`
-    /// write error leaves recovery indeterminate. Also returns
+    /// [`ErrorKind::WriteZero`], is passed through. Valid fully determinate
+    /// progress leaves the unwritten suffix pending, including `Exact(0)`;
+    /// partial `Exact` consumes its confirmed prefix. Nested `AtLeast` or
+    /// other uncertain causes make recovery indeterminate, even with outer
+    /// `Exact` progress. Also returns
     /// [`ErrorKind::InvalidData`] if the writer reports an impossible item
     /// count, or any error returned by [`Output::flush`] after the buffer has
-    /// drained. A normally returned flush error is passed through and does not
-    /// make recovery indeterminate. Returns [`ErrorKind::Other`] if recovery
+    /// drained. A normally returned inner flush error is wrapped in
+    /// [`TransferError::Flush`] with `Exact` progress equal to the number of
+    /// items this layer drained; it does not make recovery indeterminate.
+    /// Normally returned position-query and seek errors likewise do not latch
+    /// uncertain write recovery. Returns [`ErrorKind::Other`] if recovery
     /// is already indeterminate on entry.
     ///
     /// # Panics
@@ -1007,8 +1033,13 @@ where
     /// # Errors
     ///
     /// Returns the wrapped writer's error, or [`ErrorKind::InvalidData`] if it
-    /// reports more items than requested. Both cases leave recovery
-    /// indeterminate unless the error is [`ErrorKind::Interrupted`].
+    /// reports more items than requested. Valid, fully determinate progress
+    /// leaves recovery determinate; uncertain nested progress leaves it
+    /// indeterminate. An impossible count is rejected without consuming the
+    /// reported count. The returned original error is distinct from later
+    /// `RecoveryRequired` errors, whose structured cause retains its class. An
+    /// unwind has no returned original error and is represented later by a
+    /// synthetic `Other/AtLeast(0)` cause.
     fn finish_inner_write(&mut self, result: Result<usize>, count: usize) -> Result<usize> {
         match result {
             Ok(written) => {

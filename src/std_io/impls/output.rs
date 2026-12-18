@@ -98,13 +98,14 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`std::io::ErrorKind::InvalidInput`] if the total buffer length
-    /// overflows, [`std::io::ErrorKind::OutOfMemory`] if multiple-descriptor
+    /// Returns [`std::io::ErrorKind::InvalidInput`] if a buffer exceeds the
+    /// platform descriptor limit or the total buffer length overflows,
+    /// [`std::io::ErrorKind::OutOfMemory`] if multiple-descriptor
     /// preparation fails before I/O, [`std::io::ErrorKind::InvalidData`] if
     /// the writer reports more than the total buffer length, or the error
     /// returned by the standard writer.
     fn write_vectored(&mut self, buffers: &[&[u8]]) -> TransferResult<usize> {
-        let capacity = crate::util::requested_items(buffers.iter().map(|buffer| buffer.len()))
+        let capacity = crate::util::standard_descriptor_items(buffers.iter().map(|buffer| buffer.len()))
             .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if capacity == 0 {
             return Ok(0);

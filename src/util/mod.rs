@@ -41,6 +41,9 @@ pub use streams::coverage_fail_next_add_item_count;
 pub use streams::coverage_reset_add_item_count_hooks;
 pub(crate) use vectored::byte_slices;
 pub(crate) use vectored::byte_slices_mut;
+#[cfg(test)]
+pub(crate) use vectored::checked_items;
 pub(crate) use vectored::io_slices;
 pub(crate) use vectored::io_slices_mut;
 pub(crate) use vectored::requested_items;
+pub(crate) use vectored::standard_descriptor_items;

@@ -17,7 +17,7 @@ use crate::TransferResult;
 use crate::traits::validate_read_count;
 use crate::util::UncheckedSlice;
 use crate::util::io_slices_mut;
-use crate::util::requested_items;
+use crate::util::standard_descriptor_items;
 
 /// Bridges byte-oriented standard readers to item-oriented input.
 impl<R> Input for R
@@ -106,13 +106,14 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`std::io::ErrorKind::InvalidInput`] if the total buffer length
-    /// overflows, [`std::io::ErrorKind::OutOfMemory`] if multiple-descriptor
+    /// Returns [`std::io::ErrorKind::InvalidInput`] if a buffer exceeds the
+    /// platform descriptor limit or the total buffer length overflows,
+    /// [`std::io::ErrorKind::OutOfMemory`] if multiple-descriptor
     /// preparation fails before I/O, [`std::io::ErrorKind::InvalidData`] if
     /// the reader reports more than the total capacity, or the error reported
     /// by the standard reader.
     fn read_vectored(&mut self, buffers: &mut [&mut [u8]]) -> TransferResult<usize> {
-        let capacity = requested_items(buffers.iter().map(|buffer| buffer.len()))
+        let capacity = standard_descriptor_items(buffers.iter().map(|buffer| buffer.len()))
             .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
         if capacity == 0 {
             return Ok(0);

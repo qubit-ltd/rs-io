@@ -1719,6 +1719,43 @@ fn test_bare_close_retains_typed_actual_close_failure() {
 }
 
 #[test]
+fn test_bare_nested_close_retains_outer_and_inner_drain_progress() {
+    let state = Rc::new(RefCell::new(DrainState {
+        steps: VecDeque::from(vec![DrainStep::Accept(1), DrainStep::Accept(0)]),
+        ..DrainState::default()
+    }));
+    let inner = DrainAccountingOutput(Rc::clone(&state));
+    let mut output = Box::pin(AsyncBufferedOutput::with_capacity(
+        AsyncBufferedOutput::with_capacity(inner, 8),
+        8,
+    ));
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
+
+    let error = match output.as_mut().poll_close(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("bare nested close should fail while draining: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert!(error.close_details().is_none());
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut drain_counts = Vec::new();
+    while let Some(cause) = current {
+        if let Some(TransferError::Drain { progress, .. }) = cause.downcast_ref::<TransferError>() {
+            drain_counts.push(*progress);
+        }
+        current = cause.source();
+    }
+    assert!(drain_counts.contains(&TransferProgress::Exact(3)), "{drain_counts:?}");
+    assert!(drain_counts.contains(&TransferProgress::Exact(1)), "{drain_counts:?}");
+    assert_eq!(b"a", state.borrow().written.as_slice());
+    assert_eq!(b"bc", output.as_ref().get_ref().inner().pending());
+    assert_eq!(0, state.borrow().close_calls);
+}
+
+#[test]
 fn test_bare_close_preserves_unknown_close_effect_progress() {
     let (mut output, state) = drain_accounting_output(vec![DrainStep::Accept(2)], false, false);
     buffer_abc(&mut output);
