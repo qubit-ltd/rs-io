@@ -1624,7 +1624,10 @@ fn test_bare_close_reports_drain_failure_as_nested_drain_progress() {
 #[test]
 fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
     let (inner_output, state) = drain_accounting_output(
-        vec![DrainStep::UnknownError(io::Error::other("terminal write failure"))],
+        vec![DrainStep::UnknownError(io::Error::new(
+            io::ErrorKind::Other,
+            RecoveryPayload,
+        ))],
         false,
         false,
     );
@@ -1636,7 +1639,18 @@ fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
     };
     assert_eq!(io::ErrorKind::InvalidData, write_error.kind());
     assert_eq!(TransferProgress::AtLeast(0), write_error.progress());
-    assert!(error_chain_contains(&write_error, "terminal write failure"));
+    let ordinary_rejection = match Pin::new(&mut inner).poll_write(&mut context(), b"again") {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("ordinary write should reject the latched failure: {other:?}"),
+    };
+    let ordinary_cause = ordinary_rejection
+        .recovery_cause()
+        .expect("ordinary write rejection should expose the original failure");
+    assert_eq!(TransferProgress::AtLeast(0), ordinary_cause.progress());
+    let write_io_error = ordinary_rejection
+        .raw_io_error()
+        .expect("original I/O error");
+    assert!(error_chain_has_payload(write_io_error));
 
     let direct_close = match Pin::new(&mut inner).poll_close(&mut context()) {
         Poll::Ready(Err(error)) => error,
@@ -1646,7 +1660,14 @@ fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
     assert_eq!(io::ErrorKind::InvalidData, direct_close.kind());
     assert_eq!(TransferProgress::Exact(0), direct_close.progress());
     assert!(direct_close.close_details().is_none());
-    assert!(error_chain_contains(&direct_close, "terminal write failure"));
+    let direct_cause = direct_close
+        .recovery_cause()
+        .expect("close rejection should retain the write failure");
+    assert_eq!(TransferProgress::AtLeast(0), direct_cause.progress());
+    assert!(std::ptr::eq(
+        direct_close.raw_io_error().expect("original I/O error"),
+        write_io_error,
+    ));
 
     let mut outer = Box::pin(AsyncBufferedOutput::with_capacity(inner, 4));
     assert!(outer.as_ref().get_ref().pending().is_empty());
@@ -1658,7 +1679,14 @@ fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
     assert_eq!(io::ErrorKind::InvalidData, outer_close.kind());
     assert_eq!(TransferProgress::Exact(0), outer_close.progress());
     assert!(outer_close.close_details().is_none());
-    assert!(error_chain_contains(&outer_close, "terminal write failure"));
+    let outer_cause = outer_close
+        .recovery_cause()
+        .expect("nested close rejection should retain the write failure");
+    assert_eq!(TransferProgress::AtLeast(0), outer_cause.progress());
+    assert!(std::ptr::eq(
+        outer_close.raw_io_error().expect("original I/O error"),
+        write_io_error,
+    ));
     assert_eq!(1, state.borrow().write_calls);
     assert_eq!(0, state.borrow().close_calls);
 }
@@ -1780,21 +1808,36 @@ fn test_bare_nested_close_retains_outer_and_inner_drain_progress() {
         Poll::Ready(Err(error)) => error,
         other => panic!("bare nested close should fail while draining: {other:?}"),
     };
+    assert_eq!(io::ErrorKind::WriteZero, error.kind());
     assert_eq!(TransferProgress::Exact(0), error.progress());
+    assert!(error.recovery_cause().is_none());
     assert!(error.close_details().is_none());
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-    let mut drain_counts = Vec::new();
-    while let Some(cause) = current {
-        if let Some(TransferError::Drain { progress, .. }) = cause.downcast_ref::<TransferError>() {
-            drain_counts.push(*progress);
-        }
-        current = cause.source();
-    }
-    assert!(drain_counts.contains(&TransferProgress::Exact(3)), "{drain_counts:?}");
-    assert!(drain_counts.contains(&TransferProgress::Exact(1)), "{drain_counts:?}");
+    let (outer_progress, inner_error) = match &error {
+        TransferError::Drain { progress, cause } => (*progress, cause.as_ref()),
+        other => panic!("outer drain stage should be retained: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(3), outer_progress);
+    let (inner_progress, terminal_error) = match inner_error {
+        TransferError::Drain { progress, cause } => (*progress, cause.as_ref()),
+        other => panic!("inner drain stage should be retained: {other:?}"),
+    };
+    assert_eq!(TransferProgress::Exact(1), inner_progress);
+    assert_eq!(io::ErrorKind::WriteZero, terminal_error.kind());
+    assert_eq!(TransferProgress::Exact(0), terminal_error.progress());
     assert_eq!(b"a", state.borrow().written.as_slice());
+    assert!(output.as_ref().get_ref().pending().is_empty());
     assert_eq!(b"bc", output.as_ref().get_ref().inner().pending());
     assert_eq!(0, state.borrow().close_calls);
+
+    assert!(matches!(
+        output.as_mut().poll_close(&mut context()),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(vec![b"abc".to_vec(), b"bc".to_vec(), b"bc".to_vec()], state.borrow().offered);
+    assert_eq!(b"abc", state.borrow().written.as_slice());
+    assert!(output.as_ref().get_ref().pending().is_empty());
+    assert!(output.as_ref().get_ref().inner().pending().is_empty());
+    assert_eq!(1, state.borrow().close_calls);
 }
 
 #[test]
