@@ -447,8 +447,10 @@ where
     ///
     /// # Returns
     ///
-    /// Returns `Ok(true)` after appending at least one item, `Ok(false)` at
-    /// EOF, or [`Poll::Pending`] while the wrapped input is not ready.
+    /// Returns `Ok(true)` after appending at least one item, `Ok(false)` when
+    /// this nonempty read returns zero, or [`Poll::Pending`] while the wrapped
+    /// input is not ready. A zero read can mean temporary unavailability as
+    /// well as EOF.
     ///
     /// # Errors
     ///
@@ -515,8 +517,9 @@ where
     /// - `count`: Minimum number of unread items to make available.
     ///
     /// A request larger than capacity returns an error without changing the
-    /// unread window. Normal EOF before `count` items returns `Ok(false)` and
-    /// preserves the partial window. An error returned by the wrapped input,
+    /// unread window. A zero read before `count` items returns `Ok(false)` and
+    /// preserves the partial window; zero may mean temporary unavailability
+    /// as well as EOF. An error returned by the wrapped input,
     /// including [`std::io::ErrorKind::UnexpectedEof`], preserves already
     /// readable items.
     ///
@@ -526,14 +529,18 @@ where
     ///
     /// # Returns
     ///
-    /// Returns `Ok(true)` when `count` items are available, `Ok(false)` at
-    /// EOF, or [`Poll::Pending`] while more polling is needed.
+    /// Returns `Ok(true)` when `count` items are available, `Ok(false)` when a
+    /// read returns zero before `count` items are available, or
+    /// [`Poll::Pending`] while more polling is needed. A zero read can be
+    /// temporary and does not prove permanent EOF.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidInput`] when `count` exceeds the buffer
     /// capacity, [`ErrorKind::InvalidData`] when the wrapped input reports an
     /// excessive count, or another error reported by the wrapped input.
+    /// `WouldBlock` and `Interrupted` are normalized to
+    /// [`ErrorKind::InvalidData`] with the original error in the cause chain.
     pub fn poll_fill_until(mut self: Pin<&mut Self>, cx: &mut Context<'_>, count: usize) -> Poll<TransferResult<bool>> {
         if count > self.as_ref().get_ref().buffer.capacity() {
             return Poll::Ready(Err(TransferError::from_io(
@@ -587,8 +594,9 @@ where
     /// - `count`: Minimum number of unread items to make available.
     ///
     /// A request larger than capacity returns an error without changing the
-    /// unread window. If normal EOF arrives before `count` items, this method
-    /// consumes the incomplete window and returns
+    /// unread window. If a read returns zero before `count` items (which may
+    /// mean temporary unavailability), this method consumes the incomplete
+    /// window and returns
     /// [`std::io::ErrorKind::UnexpectedEof`]. Errors returned directly by the
     /// wrapped input, including [`std::io::ErrorKind::UnexpectedEof`], preserve
     /// readable items.
@@ -608,7 +616,8 @@ where
     /// incomplete unread window, [`ErrorKind::InvalidInput`] when `count`
     /// exceeds the buffer capacity, [`ErrorKind::InvalidData`] when the wrapped
     /// input reports an excessive count, or another error reported by the
-    /// wrapped input.
+    /// wrapped input. `WouldBlock` and `Interrupted` are normalized to
+    /// [`ErrorKind::InvalidData`] with the original error in the cause chain.
     pub fn poll_ensure_available(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -645,13 +654,15 @@ where
     ///
     /// # Returns
     ///
-    /// Returns `Ok(true)` when data was appended or `Ok(false)` at end of
-    /// input.
+    /// Returns `Ok(true)` when data was appended or `Ok(false)` when a read
+    /// returns zero. Zero may mean temporary unavailability as well as EOF.
     ///
     /// # Errors
     ///
-    /// Returns an error when the buffer is full and cannot reclaim space, or
-    /// when the wrapped input returns an error.
+    /// Returns an error when the buffer is full and cannot reclaim space, when
+    /// the wrapped input reports an invalid count, or when it returns another
+    /// error. `WouldBlock` and `Interrupted` are normalized to
+    /// [`ErrorKind::InvalidData`] with the original error in the cause chain.
     pub async fn fill_more_async(&mut self) -> TransferResult<bool> {
         poll_fn(|cx| Pin::new(&mut *self).poll_fill_more(cx)).await
     }
@@ -666,12 +677,15 @@ where
     /// # Returns
     ///
     /// Returns `Ok(true)` when `count` items are available or `Ok(false)` when
-    /// the wrapped input reaches end of input first.
+    /// a read returns zero first. Zero may mean temporary unavailability as
+    /// well as EOF.
     ///
     /// # Errors
     ///
-    /// Returns an error when `count` exceeds the buffer capacity or when the
-    /// wrapped input returns an error.
+    /// Returns an error when `count` exceeds the buffer capacity, the wrapped
+    /// input reports an invalid count, or it returns another error.
+    /// `WouldBlock` and `Interrupted` are normalized to
+    /// [`ErrorKind::InvalidData`] with the original error in the cause chain.
     pub async fn fill_until_async(&mut self, count: usize) -> TransferResult<bool> {
         let mut added_before_pending = 0usize;
         poll_fn(|cx| {
@@ -706,9 +720,12 @@ where
     /// # Errors
     ///
     /// Returns [`std::io::ErrorKind::UnexpectedEof`] after discarding
-    /// incomplete unread data when the wrapped input ends early,
+    /// incomplete unread data when a read returns zero early (which may be
+    /// temporary),
     /// [`ErrorKind::InvalidInput`] when `count` exceeds the buffer capacity, or
-    /// an error from the wrapped input.
+    /// an error from the wrapped input. `WouldBlock` and `Interrupted` are
+    /// normalized to [`ErrorKind::InvalidData`] with the original error in the
+    /// cause chain.
     pub async fn ensure_available_async(&mut self, count: usize) -> TransferResult<()> {
         let mut added_before_pending = 0usize;
         poll_fn(|cx| {
