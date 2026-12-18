@@ -1014,7 +1014,9 @@ impl TransferError {
 ///
 /// The original I/O error when one is available, or `cause` itself otherwise.
 fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
-    let source = cause.get_ref()?;
+    let Some(source) = cause.get_ref() else {
+        return Some(cause);
+    };
     if let Some(diagnostic) = source.downcast_ref::<PreCloseDiagnostic>() {
         return diagnostic.cause.raw_io_error();
     }
