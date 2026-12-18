@@ -456,17 +456,21 @@ where
     /// changing the unread window. EOF before `count` items leaves the partial
     /// window readable. Errors from the wrapped input, including
     /// [`ErrorKind::UnexpectedEof`], also leave already readable items in the
-    /// window.
+    /// window. A zero request is already satisfied and performs no refill;
+    /// the same is true when the unread window already contains `count` items.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidInput`] when `count` exceeds the internal
     /// buffer capacity. Returns [`ErrorKind::InvalidData`] if the wrapped
     /// reader reports more items than the spare buffer range could hold.
-    /// Returns any non-interrupted I/O error produced by the wrapped reader
-    /// while refilling the buffer, preserving its readable items. Also returns
-    /// [`ErrorKind::InvalidData`] if a previous seek failure left the wrapped
-    /// input position unknown.
+    /// Returns errors produced by the wrapped reader while refilling the
+    /// buffer, preserving its readable items. Direct I/O `Interrupted` errors
+    /// with `Exact(0)` progress are retried only when their bounded source-chain
+    /// scan completes without finding a structured recovery refusal; an
+    /// incomplete scan or refusal may return the original `Interrupted` error
+    /// unchanged. Also returns [`ErrorKind::InvalidData`] if a previous seek
+    /// failure left the wrapped input position unknown.
     #[inline(always)]
     pub fn fill_until(&mut self, count: usize) -> Result<bool> {
         if count > self.capacity() {
@@ -485,10 +489,12 @@ where
     /// requested item count as [`ErrorKind::UnexpectedEof`]. A zero read can
     /// mean temporary unavailability as well as EOF. Any partial items buffered
     /// before that zero read are consumed so callers observe the same
-    /// logical position as a failed exact read. A request larger than capacity
-    /// leaves the unread window unchanged. Errors returned directly by the
-    /// wrapped input, including [`ErrorKind::UnexpectedEof`], preserve readable
-    /// items.
+    /// logical position as a failed exact read. A zero request or a request
+    /// already satisfied by the unread window performs no refill. A request
+    /// larger than capacity leaves the unread window unchanged. Errors returned
+    /// directly by the wrapped input, including
+    /// [`ErrorKind::UnexpectedEof`], preserve readable items and the original
+    /// diagnostic.
     ///
     /// # Parameters
     ///
@@ -504,10 +510,13 @@ where
     /// items are available. Returns [`ErrorKind::InvalidInput`] when `count`
     /// exceeds the internal buffer capacity. Returns [`ErrorKind::InvalidData`]
     /// if the wrapped reader reports more items than the spare buffer range
-    /// could hold. Returns any non-interrupted I/O error produced by the
-    /// wrapped reader while refilling the buffer. Returns
-    /// [`ErrorKind::InvalidData`] if a previous seek failure left the wrapped
-    /// input position unknown.
+    /// could hold. Returns other errors produced by the wrapped reader while
+    /// refilling the buffer. Direct I/O `Interrupted` errors with `Exact(0)`
+    /// progress are retried only when their bounded
+    /// source-chain scan completes without a structured recovery refusal; an
+    /// incomplete scan or refusal may return the original error unchanged.
+    /// Returns [`ErrorKind::InvalidData`] if a previous seek failure left the
+    /// wrapped input position unknown.
     #[inline(always)]
     pub fn ensure_available(&mut self, count: usize) -> Result<()> {
         if count > self.capacity() {

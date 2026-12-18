@@ -361,7 +361,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 预读、待写数据与所有权恢复
 
-输入可能预读。`unread()`、`unread_len()` 查看尚未交给调用方的元素；`fill_more`、`fill_until` 可以补充缓冲，`ensure_available` 在无法取得所需数量时返回错误。非空回填本次返回零项表示本次没有可读数据，可能只是暂时无数据，并不能证明 EOF；未读窗口已满足请求时不会回填。`into_parts()` 不执行 I/O，返回底层输入和 `Buffer`，后者的 `readable()` 是必须先处理的未读窗口。请求数量超过缓冲容量时会报错，且不会改变未读窗口。`fill_until(n)` 在回填返回零且不足 `n` 项时返回 `false`，并保留未读窗口；`ensure_available(n)` 则返回 `UnexpectedEof` 并消费这个不足窗口。由于零读也可能是暂时无数据，这里的 `UnexpectedEof` 表示本次请求未满足，不证明底层流已永久结束。底层输入直接返回的错误（包括底层自身的 `UnexpectedEof`）会保留已有可读元素。缓冲回填只重试直接 I/O 的 `Interrupted/Exact(0)`，且原因链有界扫描完整结束并未发现结构化 `RecoveryRequired`；扫描未完成或遇到恢复拒绝时可能返回 `Interrupted`。同步与异步输入缓冲遵循相同区别。需要保留截断内容时使用 `fill_until`；`ensure_available` 因正常 EOF 失败后，不要假设窗口仍然存在。
+输入可能预读。`unread()`、`unread_len()` 查看尚未交给调用方的元素；`fill_more`、`fill_until` 可以补充缓冲，`ensure_available` 在无法取得所需数量时返回错误。非空回填本次返回零项表示本次没有可读数据，可能只是暂时无数据，并不能证明 EOF；未读窗口已满足请求时不会回填。`into_parts()` 不执行 I/O，返回底层输入和 `Buffer`，后者的 `readable()` 是必须先处理的未读窗口。零请求和未读窗口已经满足的请求都不会回填。请求数量超过缓冲容量时会报错，且不会改变未读窗口。同步 `BufferedInput` 的 `fill_until(n)` 在非空回填返回零且不足 `n` 项时返回 `false`，并保留可见的未读前缀。`ensure_available(n)` 则合成 `UnexpectedEof` 并消费这个不足窗口。由于零读也可能是暂时无数据，这里的错误表示本次调用未满足，不证明底层流已永久结束。底层输入直接返回的错误（包括底层自身的 `UnexpectedEof`）会原样传播，并保留可读窗口和诊断。回填只重试直接 I/O 的 `Interrupted/Exact(0)`，且原因链有界扫描完整结束并未发现结构化 `RecoveryRequired`；扫描未完成或遇到恢复拒绝时可能原样返回 `Interrupted`。
+
+`AsyncBufferedInput` 遵循不同契约：poll 返回的 `WouldBlock` 和 `Interrupted` 不允许穿过异步边界，会规范化为 `InvalidData`，并将原错误保留为原因。非空零读返回 `false`，也可能只是暂时无数据。`poll_fill_until` 返回 `false` 或 `Pending` 时保留可读前缀；成功读取的前缀也会跨 `Pending` 保留。不确定的 poll 错误会锁存源位置：调用方通过 `into_parts()` 取出输入和缓冲并完成对账前，后续源读取都会以 `InvalidData` 拒绝。只有零读后，`poll_ensure_available` 才合成 `UnexpectedEof` 并消费不足窗口；直接返回的错误会保留它。异步零请求、已经满足的请求不会回填，容量错误也不改变窗口。需要保留截断内容时使用同步 `fill_until`；同步 `ensure_available` 因零读失败后，不要假设该窗口仍然存在。
 
 ```rust
 use std::io;
