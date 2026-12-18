@@ -179,20 +179,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 操作 | 成功结果与结束条件 |
 | --- | --- |
-| `read` | 单次读取，返回实际元素数；非空请求返回 0 表示流结束 |
-| `read_fully` | 重复读取直到填满或 EOF，返回已读取数量，重试 `Interrupted` |
-| `read_exactly` | 必须填满；提前 EOF 返回 `UnexpectedEof` |
+| `read` | 单次读取，返回实际元素数；非空请求返回 0 表示本次暂无数据或已到 EOF，不能证明永久 EOF |
+| `read_fully` | 重复读取直到填满或某次读取返回 0；返回已读取数量，只重试直接 I/O 的零进度 `Interrupted` |
+| `read_exactly` | 必须填满；未填满时某次读取返回 0，则返回 `UnexpectedEof` |
 | `write` | 单次写入，返回实际接纳数量，可能短写 |
-| `write_fully` | 重复写入直到全部接纳，重试 `Interrupted`；无进展返回 `WriteZero` |
+| `write_fully` | 重复写入直到全部接纳；只重试直接 I/O 的零进度 `Interrupted`，零进展返回 `WriteZero` |
 | `flush` | 请求输出实现完成其刷新职责，须检查结果 |
 
-空切片的零数量结果不代表 EOF。读取后只处理 `buffer[..n]`，不要把未填充的尾部当作有效元素。聚合方法返回错误时，前面的读取或写入可能已发生；错误不会自动恢复流位置，也不会提供事务回滚。
+非空请求的一次读取返回 0，只表示本次没有数据或流已到末尾；零进度也可能只是暂时的，不能证明永久 EOF。空请求返回 0 同样不能确定 EOF。聚合读取遇到 0 就停止：`read_fully` 返回已读取数量；若目标尚未填满，`read_exactly` 返回 `UnexpectedEof`。读取后只处理 `buffer[..n]`，不要把未填充的尾部当作有效元素。聚合方法返回错误时，前面的读取或写入可能已发生；错误不会自动恢复流位置，也不会提供事务回滚。
 
 ### 重试前先检查失败进度
 
 Qubit 的传输失败会返回 `TransferError`。重试前先读取 `progress()`：`Exact(n)` 表示本次操作已确认前 `n` 个元素，`AtLeast(n)` 则表示至少确认了这个前缀，后续效果仍不确定。数量按流元素计数；字节流按字节，字符流按字符，对象流按对象。`read_fully` 和 `write_fully` 还会把本次调用此前成功轮次的前缀累计到错误中。
 
-缓冲写入先移除有效进度确认的前缀，再判定恢复状态。`WriteZero` 和 `Exact(0)` 表示没有写入元素，整个待写窗口都会保留。部分 `Exact(n)` 会移除前 n 个元素；只有完整结构化错误（包括每一层嵌套原因和镜像分支）的效果都确定时，恢复状态才是 `Pending`。例如外层镜像错误的主路为 `Exact(2)`、内层分支错误为 `AtLeast(0)` 时，外层窗口仍会移除两个元素，然后恢复状态锁存为 `Indeterminate`。这两个主路确认元素不会放回；重放剩余窗口前，须核对两个目标端和内层原因。`AtLeast` 或不可能的计数也需要核对。`BufferedOutput::into_parts` 会同时交还底层流和 `BufferedOutputRecovery`：`Pending` 表示剩余窗口恰是未发送后缀，`Indeterminate` 则必须先核对外部副作用，即使缓冲区为空也一样。镜像两路失配后，再次传输会得到带原始故障的零进度 `RecoveryRequired`；应先核对两路状态，或通过 `into_parts` 接管它们。定位失败使用 `SeekError`，其中会标明排空、主路或分支阶段，并保留仍可确认的位置。
+缓冲写入返回的错误属于原始操作失败；之后被拒绝的操作返回 `RecoveryRequired`，其结构化原因保留原错误类别。合法且完全确定的 `WriteZero/Exact(0)` 会保留整个窗口；部分 `Exact(n)` 只移除已确认的前缀。仅当所有嵌套原因和镜像分支都确定时，恢复状态才是 `Pending`：即使外层为 `Exact(2)`、内层分支为 `AtLeast(0)`，也会先消费两个已确认元素，但剩余窗口会成为 `Indeterminate`，须核对两路后才可重放。不可能的超报数量会被拒绝，不按无效数值消费，并使恢复状态不确定。`BufferedOutput::into_parts` 同时交还底层流和 `BufferedOutputRecovery`：`Pending` 表示窗口恰是未发送后缀；`Indeterminate` 即使缓冲区为空也必须核对。内层写入、flush、位置查询或 seek unwind 也会使恢复状态不确定；由于没有返回原始错误，后续 `RecoveryRequired` 使用合成的 `Other/AtLeast(0)` 原因。正常返回的 flush、位置查询或 seek 错误本身不会锁存不确定写入状态。定位失败使用 `SeekError`，标明失败阶段并保留已知位置。
 
 从 `std::io`、Tokio 或 futures-io 接入时，如果源接口不报告已完成数量，适配器会把错误标成零进度。反向转换到标准 `Read`/`Write` 时，必须显式声明实现能精确报告进度：已确认的正数先作为成功数量返回，关联错误留到下一次非空操作或完成操作再交付。将自定义流暴露为标准 reader/writer 前，请先阅读适配器章节。
 
@@ -384,7 +384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 
-输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。底层写入正常返回错误后，先移除有效进度确认的前缀，再检查完整结构化错误是否确定；所有嵌套效果均确定时，`Pending` 才恰好包含可精确重试的未发送后缀。直接返回 `WriteZero/Exact(0)` 会保留整个窗口。外层部分 `Exact(2)` 即使嵌套镜像分支报告 `AtLeast(0)`，也会移除前两个元素；随后该不确定分支会使恢复状态变为 `Indeterminate`，核对两路效果前不得重放剩余窗口。上面的镜像示例也遵循相同顺序：先消费主路确认前缀，再判定完整原因树。错误中出现 `AtLeast`、不可能的计数，或写入、flush、位置查询、seek 调用 unwind，都会使恢复状态不确定；重放前应核对外部副作用。正常返回的 flush、位置查询或 seek 错误本身不会使恢复状态变为不确定。若 seek 前先排空待写数据，排空也会递归检查写入进度与结构化原因。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
+输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。底层写入正常返回错误后，先移除有效进度确认的前缀，再检查完整结构化错误是否确定。当前返回的是原始写入错误；后续操作若被拒绝，则返回 `RecoveryRequired`，其结构化原因保留原错误类别。所有嵌套效果均确定时，`Pending` 才恰好包含可精确重试的未发送后缀。直接返回 `WriteZero/Exact(0)` 会保留整个窗口。外层部分 `Exact(2)` 即使嵌套镜像分支报告 `AtLeast(0)`，也会移除前两个元素；随后该不确定分支会使恢复状态变为 `Indeterminate`，核对两路效果前不得重放剩余窗口。不可能的计数会被拒绝，不会按无效报告数量消费。写入、flush、位置查询或 seek 调用 unwind 也会使恢复状态不确定；由于没有原始返回错误，之后的拒绝会携带合成的 `Other/AtLeast(0)` 原因。正常返回的 flush、位置查询或 seek 错误本身不会锁存不确定写入状态。若 seek 前先排空待写数据，排空也会递归检查写入进度与结构化原因。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
 
 ```rust
 use std::io::{self, Cursor};
@@ -560,7 +560,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `finalize()` | 消费包装器，返回 `(inner, digest)` |
 | `into_parts()` | 返回 `(inner, hasher)`，供调用方继续计算 |
 
-`digest_all` 使用固定 16 KiB 读缓冲，不将整个输入载入内存，也无须先根据 `is_buffered()` 再包一层。要计算完整原始输入的指纹，应从输入起点调用。遇到 `Interrupted` 会在原位置重试，保留此前成功读取的前缀和摘要状态。其他读取错误不返回部分摘要，也不回退已消费的位置；再次调用会从当前输入位置开始创建新的摘要状态。
+`digest_all` 使用固定 16 KiB 读缓冲，不将整个输入载入内存，也无须先根据 `is_buffered()` 再包一层。要计算完整原始输入的指纹，应从输入起点调用。读取返回 0 时，本次摘要计算结束；若输入可能暂时无数据，调用方须确保所需范围可读后再调用。它只重试直接 I/O 的 `Interrupted/Exact(0)`，并保留此前成功读取的前缀和摘要状态。部分或不确定的中断及其他读取错误不会返回部分摘要，也不会回退已消费的位置；再次调用会从当前输入位置开始创建新的摘要状态。
 
 校验和与摘要包装器累计已确认的字节前缀。同步写入失败若报告 `Exact(2)`，返回错误前仍会把确认的两个字节计入摘要；`AtLeast(2)` 则计入已确认下界，但后缀效果仍未知。符合合同的单次异步 poll 错误报告 `Exact(0)`，不增加字节；`Pending` 也不增加字节。若 poll 覆写在错误时报告正进度，库会将其规范化为 `InvalidData` 和 `AtLeast(0)`，因为该轮副作用不确定。多轮操作仍可报告此前成功 poll 确认的前缀；若失败 poll 的效果未知，累计进度为 `AtLeast`，其后缀须先核对。`inner_mut()` 绕过跟踪，`hasher_mut()` 直接改变算法状态。跟踪状态不确定时，检查 `into_parts_with_recovery()`，并先核对流和算法状态再继续。
 
@@ -611,7 +611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 seek 也要选对语义：普通 `TeeInput` 仅定位来源；`TeeInput::with_sync_branch_seek` 返回 `SyncSeekTeeInput`，定位来源后再对齐分支。`TeeOutput` 同样先定位主路，再对齐分支。第二路定位失败不回滚第一路。这些类型目前没有对应的异步 tee 包装器。
 
-分支定位错误会立即返回结构化错误，并包含主路和分支的位置结果；主路定位不会回滚。发生错误后应先停止普通传输；处理底层定位失败后，通过同一个 tee 显式定位到选定的绝对位置，确认成功后再继续。重新定位只对齐后续传输，不会修复已经写到错误位置的内容，也不会回滚先前副作用。
+主路定位失败时立即返回结构化错误，分支位置为 `None`，且不会调用分支定位；主路定位不会回滚。主路成功、分支定位失败时，错误包含两路位置结果，且不会回滚主路。发生错误后应先停止普通传输；处理底层定位失败后，通过同一个 tee 显式定位到选定的绝对位置，确认成功后再继续。重新定位只对齐后续传输，不会修复已经写到错误位置的内容，也不会回滚先前副作用。
 
 ## 9. 定位、复制与比较
 
@@ -953,17 +953,17 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 `InputRef`/`OutputRef` 用于同步借用；拥有的异步 boxed 边界可使用 `BoxAsyncInput`、`BoxAsyncOutput`。已经固定的值应继续保持其固定状态，不应为取得所有权而移动底层 `!Unpin` 值。
 
-对单次异步读写 primitive 请求，符合合同的错误进度为 `Exact(0)`；`Pending` 不传输该请求中的元素。若安全 poll 覆写在错误时报告正进度或不确定进度，库会将无效报告规范化为 `InvalidData` 和 `AtLeast(0)`，因为失败 poll 的副作用不确定。这些规则只针对单次 primitive 请求，不适用于整个排空或刷新操作：已确认的排空进度会跨 `Pending` 保留。裸 `poll_flush` 的错误报告最终刷新阶段的进度，可能计入本层交接量，而底层委托进度保留在结构化原因中。例如，缓冲刷新写出 `b` 后遇到 `WriteZero`，报告 `Exact(1)`，`cd` 仍待发送。关闭失败只计量实际关闭调用，先前排空进度另行记录；具名 `CloseFuture` 会跨 `Pending` 保留排空进度。聚合 future 报错前可能已经有过成功 poll，因此整体进度会包含此前确认的前缀；若失败 poll 不确定，则为 `AtLeast(n)`。`Exact(n)` 表示完整前缀已确认；`AtLeast(n)` 只确认一个下界，剩余效果未知。轮询期间可保留具名 future，并在取消前查看 `items_read()` 或 `items_written()`；错误后再检查 `progress()`，存在未知后缀时先核对外部状态再重试。库提供的 future 和缓冲 refill/drain 辅助入口会将安全 poll 覆写返回的 `WouldBlock`、`Interrupted` 规范化为 `InvalidData`，并在原因链中保留原错误；它们不会重试，也不会撤销已有副作用。自定义覆写仍须正确处理就绪状态和中断。需要取消并恢复时，先保留具名 future，在丢弃前读取 `items_read()` 或 `items_written()`；读取进度不是协议解析状态，应用仍要维护消息或批次状态，不能从头重试并假设没有副作用。
+对单次异步读写 primitive 请求，符合合同的错误进度为 `Exact(0)`；`Pending` 不传输该请求中的元素。若安全 poll 覆写在错误时报告正进度或不确定进度，库会将无效报告规范化为 `InvalidData` 和 `AtLeast(0)`，因为失败 poll 的副作用不确定。这些规则只针对单次 primitive 请求，不适用于整个排空或刷新操作：已确认的排空进度会跨 `Pending` 保留。裸 `poll_flush` 的错误报告最终刷新阶段的进度，可能计入本层交接量，而底层委托进度保留在结构化原因中。同单位的重叠交接进度不会重复相加，独立阶段才相加。例如，缓冲刷新写出 `b` 后遇到 `WriteZero`，报告 `Exact(1)`，`cd` 仍待发送。关闭失败只计量实际关闭调用，先前排空进度另行记录；具名 `CloseFuture` 会跨 `Pending` 保留排空进度。聚合 future 报错前可能已经有过成功 poll，因此整体进度会包含此前确认的前缀；若失败 poll 不确定，则为 `AtLeast(n)`。`Exact(n)` 表示完整前缀已确认；`AtLeast(n)` 只确认一个下界，剩余效果未知。轮询期间可保留具名 future，并在取消前查看 `items_read()` 或 `items_written()`；错误后再检查 `progress()`，存在未知后缀时先核对外部状态再重试。库提供的 future 和缓冲 refill/drain 辅助入口会将安全 poll 覆写返回的 `WouldBlock`、`Interrupted` 规范化为 `InvalidData`，并在原因链中保留原错误；它们不会重试，也不会撤销已有副作用。自定义覆写仍须正确处理就绪状态和中断。需要取消并恢复时，先保留具名 future，在丢弃前读取 `items_read()` 或 `items_written()`；读取进度不是协议解析状态，应用仍要维护消息或批次状态，不能从头重试并假设没有副作用。
 
 异步摘要还提供 `AsyncDigestInput::<_, D>::digest_all(input.as_mut())`，接收 `Pin<&mut I>`，返回 `DigestAllFuture`。它在多次 poll 间保留状态，每次 poll 最多进行 64 次成功读取后让出执行机会；取消会丢弃部分摘要，输入位置保留。完成后再次 poll 会 panic。异步摘要包装器支持底层 `!Unpin`；获取快照可通过共享引用，消费型 `finalize()` 则需要包装器所有权。
 
-异步输出必须显式调用 `flush_async`；如果实现了关闭能力，再按应用生命周期调用 `close_async`。`AsyncBufferedOutput` 会先排空缓冲，再关闭底层。`TransferError::close_details()` 只适用于带类型标记的实际关闭失败；普通 `Drain`、`Flush` 错误（包括关闭前排空失败）都会返回 `None`。直接调用 `poll_close` 时，关闭自身的合规错误报告 `Exact(0)`，因为该轮只执行关闭；若关闭实现给出无效的正进度，库会规范化为 `InvalidData`/`AtLeast(0)`。若关闭前排空失败，返回的嵌套 `Drain` 会保留排空进度，而外层关闭 poll 仍报告 `Exact(0)`。具名 `CloseFuture` 会跨 `Pending` 累计排空进度；若关闭前排空失败或实际关闭失败，错误会带上本次操作累计的进度。丢弃 future 会取消操作并清零本次操作计数，但已经送达的数据不会撤回；新建的 future 会从零开始累计。若之后实际关闭失败，`close_details()` 会给出实际关闭调用之前已排空的缓冲元素数及底层关闭原因。失败后应保留输出对象并检查恢复窗口；析构不能代替异步 I/O。
+异步输出必须显式调用 `flush_async`；如果实现了关闭能力，再按应用生命周期调用 `close_async`。`AsyncBufferedOutput` 会先排空缓冲，再关闭底层。`TransferError::close_details()` 只适用于带类型标记的实际关闭失败；普通 `Drain`、`Flush` 错误（包括关闭前排空失败）都会返回 `None`。直接调用 `poll_close` 时，关闭自身的合规错误报告 `Exact(0)`，因为该轮只执行关闭；若关闭实现给出无效的正进度，库会规范化为 `InvalidData`/`AtLeast(0)`。若关闭前排空失败，关闭 poll 自身仍报告 `Exact(0)`，嵌套 `Drain` 原因则分别保留各层交接进度。例如外层缓冲交给内层 3 个元素、内层向 sink 交付 1 个后遇到 `Ok(0)`，原因链依次记录 `Drain/Exact(3)` 和 `Drain/Exact(1)`；这是不同层的坐标，不应相加。具名 `CloseFuture` 会跨 `Pending` 累计排空进度；若关闭前排空失败或实际关闭失败，错误会带上本次操作累计的进度。丢弃 future 会取消操作并清零本次操作计数，但已经送达的数据不会撤回；新建的 future 会从零开始累计。若之后实际关闭失败，`close_details()` 会给出实际关闭调用之前已排空的缓冲元素数及底层关闭原因。失败后应保留输出对象并检查恢复窗口；析构不能代替异步 I/O。
 
 ## 11. 实现自己的输入输出流
 
 ### 从同步适配器开始
 
-同步流的聚合读写方法会重试 `Interrupted`，缓冲 refill 和 drain 路径也一样。因此每次返回 `Interrupted` 的 primitive 调用都不能有已确认传输；过去依靠上层捕获并重试的适配器，应改为在内部重试。若 primitive 已传输合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作之后即使返回错误，也不会撤销此前成功调用的效果。领域错误若已有副作用或副作用不确定，不应为了触发重试而映射成可重试的 `Interrupted`；适配层或应用应根据副作用决定策略。此同步规则不适用于异步 trait；异步实现必须内部处理 `Interrupted`，不能向外返回。
+同步聚合操作只重试直接 I/O 返回且进度为 `Exact(0)` 的 `Interrupted`，缓冲 refill/drain 与 `digest_all` 也遵循此规则。若中断报告已确认的部分前缀或不确定效果（`AtLeast`），错误会返回调用方；检查进度并先核对再重试。每次被重试的 primitive 调用都不得有已确认传输。若 primitive 已传输合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作之后即使返回错误，也不会撤销此前成功调用的效果。领域错误若已有副作用或副作用不确定，不应为了触发重试而映射成可重试的 `Interrupted`。此同步规则不同于异步 trait；异步实现必须内部处理 `Interrupted`，不能向外返回。
 
 第 2 章给出了完整的 `Records<T>`、`Collected<T>` 实现。它们使用 `T: Clone` 是自身的复制策略，不是核心 trait 的统一要求。实现输入需要 `type Item` 与 `read_unchecked`；实现输出需要 `type Item`、`write_unchecked` 和 `flush`。
 

@@ -305,14 +305,21 @@ draining buffered items or `write_fully` converts `Ok(0)` to `WriteZero` only
 when more progress is required. When `write_fully` bypasses the buffer, its
 request remains with the caller; the same applies to a direct large `write`,
 whose source slice is not stored in recovery state. When draining buffered
-items, the unwritten suffix remains `Pending`. A normally returned write
-error with valid `Exact` progress, including a direct `WriteZero/Exact(0)` or
-partial `Exact` report, leaves the exact unsent window `Pending`; `AtLeast`, an impossible count, or an unwind during
-write, flush, position query, or seek makes recovery indeterminate. If draining
+items, the unwritten suffix remains `Pending`. A returned write error with valid, fully determinate progress, including
+`WriteZero/Exact(0)`, leaves the exact unsent window `Pending`; partial `Exact`
+consumes only its confirmed prefix. An `AtLeast` report or uncertain nested
+cause makes recovery indeterminate even when the outer layer reports `Exact`.
+An impossible count is rejected without consuming that count; an unwind during
+write, flush, position query, or seek also makes recovery indeterminate. The
+original returned error is distinct from later `RecoveryRequired` errors, whose
+structured cause preserves its class. An unwind with no returned error uses a
+synthetic `Other/AtLeast(0)` cause. If draining
 returns `Ok(0)`, the wrapper-generated `WriteZero` records known progress and
 keeps the suffix `Pending`. The zero-progress rule applies to one transfer;
-the flush stage follows its own progress contract, and an ordinary returned
-flush, position, or seek error does not itself change recovery status. Ordinary
+the flush stage follows its own progress contract. A normally returned inner
+flush error is wrapped in `Flush` with `Exact(n)` for the number of items this
+layer drained; returned flush, position, or seek errors do not themselves
+latch uncertain write recovery. Ordinary
 seeking drains first; `Current(0)` does not. Reconcile external effects before
 replaying retained items, even when the buffer is empty. Async `into_parts()`
 returns `(inner, BufferedOutputRecovery<item>)`; only `Pending` establishes that the window is the exact unsent suffix, and an
@@ -328,7 +335,8 @@ uncertain error report is normalized to `InvalidData`/`AtLeast(0)`. This rule
 does not reset progress from earlier polls in a drain operation: confirmed
 drain progress is retained across `Pending`. A bare `poll_flush` error reports
 the final flush stage and may count this layer's handoff while keeping a
-delegate's progress in its cause. For example, a buffered flush that writes
+delegate's progress in its cause. Overlapping same-unit handoff progress is
+not added twice; independent stages are added. For example, a buffered flush that writes
 `b`, then gets `WriteZero`, reports `Exact(1)` with `cd` still pending. A close
 failure is measured for the actual close call separately from earlier drain
 progress; a named `CloseFuture` retains that drain progress across `Pending`.
@@ -342,8 +350,9 @@ cause; `into_parts_with_recovery()` also returns that optional cause. Digest
 `finalize()` returns `(inner, digest)` without I/O or a latched cause. For async close, `close_details()` is present only for a typed
 actual-close failure; ordinary drain or flush errors, including a pre-close
 drain failure, return `None`. Bare `poll_close` reports its own close failure
-as `Exact(0)` (or `AtLeast(0)` for an invalid close report), while a nested
-`Drain` retains pre-close drain progress. The named `CloseFuture` aggregates drain progress until completion; cancellation
+as `Exact(0)` (or `AtLeast(0)` for an invalid close report), while nested
+`Drain` causes retain each layer's own handoff progress. These are layer
+coordinates and are not added together. The named `CloseFuture` aggregates drain progress until completion; cancellation
 discards that operation count while already delivered output remains delivered. See the user guide for
 tracker recovery, copy error progress, and the synchronous `Interrupted` retry
 contract.

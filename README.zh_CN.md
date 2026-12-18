@@ -277,8 +277,8 @@ tee 会在发生镜像故障的当前操作中直接返回错误，并分别记�
 进一步说明包装顺序、部分读写以及未读数据和待发送数据的恢复方式。
 同步缓冲输出的恢复结果分为 `Pending` 和 `Indeterminate`。委托给底层的大块单次 `write`
 会透传 `Ok(0)`；排空缓冲或 `write_fully` 仍需进度时，才会将 `Ok(0)` 转为 `WriteZero`。
-底层正常返回且进度有效为 `Exact` 的写入错误（包括直接返回 `WriteZero/Exact(0)` 或部分 `Exact`）会使精确的未发送窗口保持为 `Pending`；`AtLeast`、不可能的计数，以及写入、flush、位置查询或 seek 调用 unwind 会使恢复状态无法确定。排空时底层返回 `Ok(0)`，包装器生成的 `WriteZero` 会记录已知进度并保留 `Pending` 后缀。零进度规则适用于单次传输；flush 阶段遵循自身的进度合同，`write_fully` 直写绕过缓冲时，请求仍由调用者持有；直接执行的大块 `write` 也一样，源切片不会保存在恢复状态中。排空缓冲时，未写后缀保留在 `Pending`。正常返回的 flush、位置查询和定位错误本身不改变恢复状态。
-普通定位会先排空；`Current(0)` 不排空。即使缓冲为空，也应先核对外部副作用再决定是否重放。异步 `into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`：只有 `Pending` 能确定缓冲区正好保存未发送后缀，空的 `Pending` 无需重放且可继续写入；`Indeterminate` 即使缓冲为空也须先核对。异步缓冲不会锁存 panic 中毒；若底层 I/O panic 被应用捕获，无论返回窗口如何都要先核对外部副作用。异步排空失败会保留已确认前缀：`Exact` 表示剩余后缀明确，`AtLeast` 则要求先核对目标端再决定是否重放。异步多轮操作的 `Exact(n)` 可包含此前成功 poll 的进度；符合合同的失败 poll 本身为 `Exact(0)`，无效的正进度错误报告会规范化为 `InvalidData`/`AtLeast(0)`，`Pending` 不增加进度。同步跟踪器也会在返回错误前累计确认的前缀；`AtLeast` 后缀效果未知。计数器的 `into_inner()` 只返回底层流。校验和与摘要的 `into_parts()` 返回 `(inner, hasher)`，不含锁存原因；`into_parts_with_recovery()` 还会返回可选原因。摘要的 `finalize()` 返回 `(inner, digest)`，既不执行 I/O，也不携带锁存原因。异步关闭的 `close_details()` 只对带类型标记的实际关闭失败返回详情；普通 `Drain`、`Flush` 以及关闭前排空失败均返回 `None`。裸 `poll_close` 对关闭自身的合规错误报告 `Exact(0)`，关闭实现给出无效进度时报告 `AtLeast(0)`；嵌套的 `Drain` 保留关闭前排空进度。具名 `CloseFuture` 会累计本次操作的排空进度；取消会丢弃该操作的计数，但已送达的数据仍然送达。用户指南还说明跟踪器恢复、复制错误进度和同步 `Interrupted` 重试约定。
+底层返回且进度完全确定的写入错误（包括 `WriteZero/Exact(0)`）会使精确的未发送窗口保持为 `Pending`；部分 `Exact` 只消费已确认前缀。`AtLeast` 或不确定的嵌套原因即使外层为 `Exact` 也会使恢复状态无法确定。不可能的计数会被拒绝且不会按该无效数量消费；写入、flush、位置查询或 seek 调用 unwind 也会使恢复状态无法确定。原始返回错误与之后的 `RecoveryRequired` 拒绝不同，后者的结构化原因保留原错误类别。若 unwind 时没有原始返回错误，原因使用合成的 `Other/AtLeast(0)`。排空时底层返回 `Ok(0)`，包装器生成的 `WriteZero` 会记录已知进度并保留 `Pending` 后缀。零进度规则适用于单次传输；底层正常返回的 flush 错误会包装为 `Flush`，进度 `Exact(n)` 表示本层排空了 n 个元素；flush 阶段遵循自身的进度合同，`write_fully` 直写绕过缓冲时，请求仍由调用者持有；直接执行的大块 `write` 也一样，源切片不会保存在恢复状态中。排空缓冲时，未写后缀保留在 `Pending`。正常返回的 flush、位置查询和定位错误本身不会锁存不确定写入状态。
+普通定位会先排空；`Current(0)` 不排空。主路定位失败时 tee 不会调用分支，错误中的分支位置为 `None`。即使缓冲为空，也应先核对外部副作用再决定是否重放。异步 `into_parts()` 返回 `(inner, BufferedOutputRecovery<item>)`：只有 `Pending` 能确定缓冲区正好保存未发送后缀，空的 `Pending` 无需重放且可继续写入；`Indeterminate` 即使缓冲为空也须先核对。异步缓冲不会锁存 panic 中毒；若底层 I/O panic 被应用捕获，无论返回窗口如何都要先核对外部副作用。异步排空失败会保留已确认前缀：`Exact` 表示剩余后缀明确，`AtLeast` 则要求先核对目标端再决定是否重放。异步多轮操作的 `Exact(n)` 可包含此前成功 poll 的进度；符合合同的失败 poll 本身为 `Exact(0)`，无效的正进度错误报告会规范化为 `InvalidData`/`AtLeast(0)`，`Pending` 不增加进度。同步跟踪器也会在返回错误前累计确认的前缀；`AtLeast` 后缀效果未知。计数器的 `into_inner()` 只返回底层流。校验和与摘要的 `into_parts()` 返回 `(inner, hasher)`，不含锁存原因；`into_parts_with_recovery()` 还会返回可选原因。摘要的 `finalize()` 返回 `(inner, digest)`，既不执行 I/O，也不携带锁存原因。异步关闭的 `close_details()` 只对带类型标记的实际关闭失败返回详情；普通 `Drain`、`Flush` 以及关闭前排空失败均返回 `None`。裸 `poll_close` 对关闭自身的合规错误报告 `Exact(0)`，关闭实现给出无效进度时报告 `AtLeast(0)`；嵌套 `Drain` 原因分别保留各层交接进度，例如外层 `Exact(3)`、内层 `Exact(1)`；这是不同层的坐标，不应相加。具名 `CloseFuture` 会累计本次操作的排空进度；取消会丢弃该操作的计数，但已送达的数据仍然送达。用户指南还说明跟踪器恢复、复制错误进度和同步 `Interrupted` 重试约定。
 
 ### 内容摘要
 
@@ -316,15 +316,14 @@ fn main() -> TransferResult<()> {
 # fn main() {}
 ```
 
-`digest_all` 使用固定大小的缓冲，从当前位置读到 EOF。只有从输入起点开始读取，
+`digest_all` 使用固定大小的缓冲，从当前位置读取并在某次读取返回 0 时结束。若输入可能暂时无数据，调用方须先确保所需范围可读。只有从输入起点开始读取，
 得到的才是完整原始输入的指纹。同步摘要和校验和包装器会在返回错误前累计 `Exact` 或
 `AtLeast` 确认的前缀；未知后缀须先核对再重试。符合合同的单次异步 poll 错误为
 `Exact(0)`；无效正进度报告规范化为 `InvalidData`/`AtLeast(0)`。这里的 `Pending` 和错误规则
 只针对单次读写 primitive 请求。多轮操作可包含此前成功 poll 确认的前缀；排空进度会跨
-`Pending` 保留。裸 `poll_flush` 报告最终刷新阶段的进度，可能包括本层交接量，委托层进度则在原因中；例如缓冲刷新写出 `b` 后遇到 `WriteZero`，报告 `Exact(1)`，`cd` 仍待发送。关闭失败只计量实际关闭调用，先前排空进度单独保留；具名 `CloseFuture` 会跨 `Pending` 累计排空进度。需要边传输边计算时，可使用 `DigestInput::new`
+`Pending` 保留。裸 `poll_flush` 报告最终刷新阶段的进度，可能包括本层交接量，委托层进度则在原因中；重叠的同单位交接不重复相加，独立阶段才相加。例如缓冲刷新写出 `b` 后遇到 `WriteZero`，报告 `Exact(1)`，`cd` 仍待发送。关闭失败只计量实际关闭调用，先前排空进度单独保留；具名 `CloseFuture` 会跨 `Pending` 累计排空进度。需要边传输边计算时，可使用 `DigestInput::new`
 或 `DigestOutput::new` 包装字节流。算法需要兼容 `digest` 0.11 接口，具体选择由应用决定。
-读取遇到 `Interrupted` 时会重试，并保留此前已累计的摘要；其他读取错误会直接返回，
-不提供部分摘要，输入位置也不会回退。
+只对直接 I/O 的 `Interrupted/Exact(0)` 重试，并保留此前已累计的摘要；部分或不确定的中断及其他读取错误会直接返回，不提供部分摘要，输入位置也不会回退。
 
 摘要包装器按成功传输的顺序更新摘要，定位后重复读取或覆盖写入的字节也会计入，
 因此结果不自动等于最终文件内容的指纹。`finalize()` 不会继续读取、刷新或关闭流。
