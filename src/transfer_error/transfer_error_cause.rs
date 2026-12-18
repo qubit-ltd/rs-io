@@ -74,7 +74,16 @@ impl TransferErrorCause {
         /// - `error`: Error subtree to search.
         fn find(error: &TransferError) -> Option<&std::io::Error> {
             match error {
-                TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => Some(cause),
+                TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
+                    if let Some(diagnostic) = cause
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<super::PreCloseDiagnostic>())
+                    {
+                        diagnostic.cause.raw_io_error()
+                    } else {
+                        Some(cause)
+                    }
+                }
                 TransferError::Drain { cause, .. } => find(cause),
                 TransferError::Mirror { primary, branch, .. } => primary
                     .as_deref()

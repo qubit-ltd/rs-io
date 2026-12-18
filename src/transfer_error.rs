@@ -305,12 +305,18 @@ impl TransferError {
     /// so each buffer layer keeps its own count.
     #[allow(dead_code)] // The async close implementation consumes this in T4.
     pub(crate) fn close_failure(delivered: TransferProgress, cause: Self) -> Self {
+        let recovery_required = matches!(cause, Self::RecoveryRequired { .. });
         if cause.is_pre_close_failure() {
             let cause = match delivered {
                 TransferProgress::Exact(0) => cause,
                 _ => Self::drain(cause, delivered),
             };
-            return Self::pre_close_failure(cause);
+            let diagnostic = Self::pre_close_failure(cause);
+            return if recovery_required {
+                Self::recovery_required(Arc::new(diagnostic))
+            } else {
+                diagnostic
+            };
         }
         let kind = cause.kind();
         Self::from_io(
@@ -878,28 +884,7 @@ impl TransferError {
     #[inline]
     pub fn raw_io_error(&self) -> Option<&io::Error> {
         match self {
-            Self::Io { cause, .. } => cause
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                .and_then(TransferErrorCause::io_error)
-                .or_else(|| {
-                    cause
-                        .get_ref()
-                        .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
-                        .and_then(FlushDiagnostic::raw_io_error)
-                })
-                .or(Some(cause)),
-            Self::Flush { cause, .. } => cause
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<TransferErrorCause>())
-                .and_then(TransferErrorCause::io_error)
-                .or_else(|| {
-                    cause
-                        .get_ref()
-                        .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
-                        .and_then(FlushDiagnostic::raw_io_error)
-                })
-                .or(Some(cause)),
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => raw_io_error_from(cause),
             Self::Drain { cause, .. } => cause.raw_io_error(),
             Self::Mirror { primary, branch, .. } => primary
                 .as_deref()
@@ -965,7 +950,17 @@ impl TransferError {
     #[inline]
     pub fn recovery_cause(&self) -> Option<&Self> {
         match self {
-            Self::RecoveryRequired { cause, .. } => Some(cause.as_ref()),
+            Self::RecoveryRequired { cause, .. } => {
+                let diagnostic = match cause.as_ref() {
+                    Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<PreCloseDiagnostic>()),
+                    _ => None,
+                };
+                diagnostic
+                    .and_then(|diagnostic| pre_close_recovery_cause(&diagnostic.cause))
+                    .or(Some(cause.as_ref()))
+            }
             _ => None,
         }
     }
@@ -1006,6 +1001,45 @@ impl TransferError {
                 .and_then(Self::close_details)
                 .or_else(|| branch.as_deref().and_then(Self::close_details)),
         }
+    }
+}
+
+fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
+    let source = cause.get_ref()?;
+    if let Some(diagnostic) = source.downcast_ref::<PreCloseDiagnostic>() {
+        return diagnostic.cause.raw_io_error();
+    }
+    source
+        .downcast_ref::<TransferErrorCause>()
+        .and_then(TransferErrorCause::io_error)
+        .or_else(|| source.downcast_ref::<FlushDiagnostic>().and_then(FlushDiagnostic::raw_io_error))
+        .or(Some(cause))
+}
+
+/// Returns the original cause held by a recovery refusal inside a close-stage
+/// diagnostic, following only that diagnostic's drain nesting.
+fn pre_close_recovery_cause(error: &TransferError) -> Option<&TransferError> {
+    match error {
+        TransferError::RecoveryRequired { cause, .. } => {
+            let cause = cause.as_ref();
+            if direct_pre_close_diagnostic(cause).is_some() {
+                pre_close_recovery_cause(cause).or(Some(cause))
+            } else {
+                Some(cause)
+            }
+        }
+        TransferError::Drain { cause, .. } => pre_close_recovery_cause(cause),
+        _ => direct_pre_close_diagnostic(error)
+            .and_then(|diagnostic| pre_close_recovery_cause(&diagnostic.cause)),
+    }
+}
+
+fn direct_pre_close_diagnostic(error: &TransferError) -> Option<&PreCloseDiagnostic> {
+    match error {
+        TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => cause
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<PreCloseDiagnostic>()),
+        _ => None,
     }
 }
 
