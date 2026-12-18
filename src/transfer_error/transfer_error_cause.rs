@@ -82,9 +82,7 @@ impl TransferErrorCause {
                         diagnostic.cause.raw_io_error().or(Some(cause))
                     } else if let Some(shared) = source.and_then(|s| s.downcast_ref::<TransferErrorCause>()) {
                         find(shared.leaf()).or(Some(cause))
-                    } else if let Some(diagnostic) =
-                        source.and_then(|s| s.downcast_ref::<super::FlushDiagnostic>())
-                    {
+                    } else if let Some(diagnostic) = source.and_then(|s| s.downcast_ref::<super::FlushDiagnostic>()) {
                         diagnostic.raw_io_error().or(Some(cause))
                     } else {
                         Some(cause)

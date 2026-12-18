@@ -164,7 +164,7 @@ fn test_async_recovery_preserves_direct_write_system_code() {
 }
 
 struct TerminalFlushFailure {
-    flush_calls: Arc<Cell<usize>>,
+    flush_calls: Rc<Cell<usize>>,
 }
 
 impl AsyncOutput for TerminalFlushFailure {
@@ -191,7 +191,7 @@ impl AsyncOutput for TerminalFlushFailure {
 
 struct RecoveryDecorator {
     cause: Arc<TransferError>,
-    write_calls: Arc<Cell<usize>>,
+    write_calls: Rc<Cell<usize>>,
 }
 
 impl AsyncOutput for RecoveryDecorator {
@@ -215,9 +215,9 @@ impl AsyncOutput for RecoveryDecorator {
 
 #[test]
 fn test_shared_flush_diagnostic_preserves_original_io_leaf_on_write_recovery() {
-    let flush_calls = Arc::new(Cell::new(0));
+    let flush_calls = Rc::new(Cell::new(0));
     let terminal = TerminalFlushFailure {
-        flush_calls: Arc::clone(&flush_calls),
+        flush_calls: Rc::clone(&flush_calls),
     };
     let mut inner = AsyncBufferedOutput::with_capacity(terminal, 4);
     let saved_flush = match Pin::new(&mut inner).poll_flush(&mut context()) {
@@ -230,10 +230,10 @@ fn test_shared_flush_diagnostic_preserves_original_io_leaf_on_write_recovery() {
     let terminal_leaf = saved_flush.raw_io_error().expect("terminal flush I/O leaf");
     assert_eq!(Some(13), terminal_leaf.raw_os_error());
 
-    let write_calls = Arc::new(Cell::new(0));
+    let write_calls = Rc::new(Cell::new(0));
     let decorator = RecoveryDecorator {
         cause: Arc::clone(&saved_flush),
-        write_calls: Arc::clone(&write_calls),
+        write_calls: Rc::clone(&write_calls),
     };
     let mut outer = std::pin::pin!(AsyncBufferedOutput::with_capacity(decorator, 4));
     let first = match outer.as_mut().poll_write(&mut context(), b"large") {
@@ -248,10 +248,7 @@ fn test_shared_flush_diagnostic_preserves_original_io_leaf_on_write_recovery() {
     let first_leaf = first.raw_io_error().expect("first error terminal I/O leaf");
     assert_eq!(Some(13), first_leaf.raw_os_error());
     assert!(std::ptr::eq(terminal_leaf, first_leaf));
-    assert!(std::ptr::eq(
-        saved_flush.raw_io_error().unwrap(),
-        first_leaf
-    ));
+    assert!(std::ptr::eq(saved_flush.raw_io_error().unwrap(), first_leaf));
     assert!(outer.as_ref().get_ref().pending().is_empty());
 
     let later = match outer.as_mut().poll_write(&mut context(), b"again") {
@@ -270,10 +267,7 @@ fn test_shared_flush_diagnostic_preserves_original_io_leaf_on_write_recovery() {
     let later_leaf = later.raw_io_error().expect("later error terminal I/O leaf");
     assert_eq!(Some(13), later_leaf.raw_os_error());
     assert!(std::ptr::eq(terminal_leaf, later_leaf));
-    assert!(std::ptr::eq(
-        saved_flush.raw_io_error().unwrap(),
-        later_leaf
-    ));
+    assert!(std::ptr::eq(saved_flush.raw_io_error().unwrap(), later_leaf));
     assert!(outer.as_ref().get_ref().pending().is_empty());
     assert_eq!(1, write_calls.get());
     assert_eq!(1, flush_calls.get());

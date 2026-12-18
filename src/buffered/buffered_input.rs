@@ -466,11 +466,11 @@ where
     /// reader reports more items than the spare buffer range could hold.
     /// Returns errors produced by the wrapped reader while refilling the
     /// buffer, preserving its readable items. Direct I/O `Interrupted` errors
-    /// with `Exact(0)` progress are retried only when their bounded source-chain
-    /// scan completes without finding a structured recovery refusal; an
-    /// incomplete scan or refusal may return the original `Interrupted` error
-    /// unchanged. Also returns [`ErrorKind::InvalidData`] if a previous seek
-    /// failure left the wrapped input position unknown.
+    /// with `Exact(0)` progress are retried only when their bounded
+    /// source-chain scan completes without finding a structured recovery
+    /// refusal; an incomplete scan or refusal may return the original
+    /// `Interrupted` error unchanged. Also returns [`ErrorKind::InvalidData`]
+    /// if a previous seek failure left the wrapped input position unknown.
     #[inline(always)]
     pub fn fill_until(&mut self, count: usize) -> Result<bool> {
         if count > self.capacity() {
