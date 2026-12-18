@@ -392,8 +392,7 @@ impl TransferError {
         fn restore(error: &mut TransferError, deliveries: &[usize], index: &mut usize) {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
-                    if let Some(diagnostic) = cause
-                        .get_mut()
+                    if let Some(diagnostic) = diagnostic_io_source_mut(cause)
                         .and_then(|source| source.downcast_mut::<CloseDiagnostic>())
                     {
                         if let Some(delivered) = deliveries.get(*index) {
@@ -445,7 +444,7 @@ impl TransferError {
     /// `true` when a nested cause marks a pre-close failure.
     pub(crate) fn is_pre_close_failure(&self) -> bool {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause.get_ref().is_some_and(|source| {
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => diagnostic_io_source(cause).is_some_and(|source| {
                 source.downcast_ref::<PreCloseDiagnostic>().is_some()
                     || source
                         .downcast_ref::<TransferErrorCause>()
@@ -551,8 +550,7 @@ impl TransferError {
     /// Mirror branch diagnostics do not describe primary-stream accounting.
     pub(crate) fn flush_overlaps_delivered(&self) -> bool {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                .get_ref()
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => diagnostic_io_source(cause)
                 .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
                 .is_some_and(|diagnostic| diagnostic.overlaps_delivered),
             Self::Drain { cause, .. } => cause.flush_overlaps_delivered(),
@@ -567,8 +565,7 @@ impl TransferError {
     /// Mirror branch diagnostics do not describe primary-stream accounting.
     pub(crate) fn flush_has_actual_overlap(&self) -> bool {
         match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                .get_ref()
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => diagnostic_io_source(cause)
                 .and_then(|source| source.downcast_ref::<FlushDiagnostic>())
                 .is_some_and(|diagnostic| diagnostic.actual_overlap),
             Self::Drain { cause, .. } => cause.flush_has_actual_overlap(),
@@ -762,8 +759,7 @@ impl TransferError {
     /// diagnostic; otherwise returns `None`.
     fn flush_delegate_progress(&self) -> Option<TransferProgress> {
         let diagnostic = match self {
-            Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                .get_ref()
+            Self::Io { cause, .. } | Self::Flush { cause, .. } => diagnostic_io_source(cause)
                 .and_then(|source| source.downcast_ref::<FlushDiagnostic>()),
             Self::Drain { cause, .. } => return cause.flush_delegate_progress(),
             Self::RecoveryRequired { cause, .. } => return cause.flush_delegate_progress(),
@@ -998,8 +994,7 @@ impl TransferError {
         match self {
             Self::RecoveryRequired { cause, .. } => {
                 let diagnostic = match cause.as_ref() {
-                    Self::Io { cause, .. } | Self::Flush { cause, .. } => cause
-                        .get_ref()
+                    Self::Io { cause, .. } | Self::Flush { cause, .. } => diagnostic_io_source(cause)
                         .and_then(|source| source.downcast_ref::<PreCloseDiagnostic>()),
                     _ => None,
                 };
@@ -1023,19 +1018,16 @@ impl TransferError {
         match self {
             Self::Drain { cause, .. } => cause.close_details(),
             Self::Io { cause, .. } | Self::Flush { cause, .. } => {
-                if cause
-                    .get_ref()
+                if diagnostic_io_source(cause)
                     .is_some_and(|source| source.downcast_ref::<PreCloseDiagnostic>().is_some())
                 {
                     None
                 } else {
-                    cause
-                        .get_ref()
+                    diagnostic_io_source(cause)
                         .and_then(|source| source.downcast_ref::<CloseDiagnostic>())
                         .map(|details| (details.delivered, details.cause.as_ref()))
                         .or_else(|| {
-                            cause
-                                .get_ref()
+                            diagnostic_io_source(cause)
                                 .and_then(|source| source.downcast_ref::<TransferErrorCause>())
                                 .and_then(|source| source.leaf().close_details())
                         })
@@ -1060,27 +1052,23 @@ impl TransferError {
 ///
 /// The original I/O error when one is available, or `cause` itself otherwise.
 fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
-    if let Some(original) = normalized_io_error_from(cause) {
-        return Some(original);
-    }
-    let Some(source) = cause.get_ref() else {
-        return Some(cause);
+    let original = normalized_io_error_from(cause);
+    let Some(source) = diagnostic_io_source(cause) else {
+        return Some(original.unwrap_or(cause));
     };
     if let Some(diagnostic) = source.downcast_ref::<PreCloseDiagnostic>() {
         return diagnostic.cause.raw_io_error();
     }
     if let Some(diagnostic) = source.downcast_ref::<CloseDiagnostic>() {
-        return diagnostic.cause.raw_io_error().or(Some(cause));
+        return diagnostic.cause.raw_io_error().or(Some(original.unwrap_or(cause)));
     }
     source
         .downcast_ref::<TransferErrorCause>()
         .and_then(TransferErrorCause::io_error)
         .or_else(|| {
-            source
-                .downcast_ref::<FlushDiagnostic>()
-                .and_then(FlushDiagnostic::raw_io_error)
+            source.downcast_ref::<FlushDiagnostic>().and_then(FlushDiagnostic::raw_io_error)
         })
-        .or(Some(cause))
+        .or(Some(original.unwrap_or(cause)))
 }
 
 /// Returns the original cause held by a recovery refusal inside a close-stage
@@ -1119,10 +1107,29 @@ fn pre_close_recovery_cause(error: &TransferError) -> Option<&TransferError> {
 /// The directly wrapped pre-close diagnostic, if present.
 fn direct_pre_close_diagnostic(error: &TransferError) -> Option<&PreCloseDiagnostic> {
     match error {
-        TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => cause
-            .get_ref()
+        TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => diagnostic_io_source(cause)
             .and_then(|source| source.downcast_ref::<PreCloseDiagnostic>()),
         _ => None,
+    }
+}
+
+/// Returns the immediate error payload used for known private diagnostics.
+///
+/// A normalized marker is unwrapped by one level only; callers must downcast
+/// the result to a library-private diagnostic and must not traverse sources.
+fn diagnostic_io_source(error: &io::Error) -> Option<&(dyn Error + Send + Sync + 'static)> {
+    normalized_io_error_from(error)
+        .and_then(io::Error::get_ref)
+        .or_else(|| error.get_ref())
+}
+
+/// Returns the mutable immediate payload used for known private diagnostics.
+fn diagnostic_io_source_mut(error: &mut io::Error) -> Option<&mut (dyn Error + Send + Sync + 'static)> {
+    let source = error.get_mut()?;
+    if source.is::<NormalizedIoError>() {
+        source.downcast_mut::<NormalizedIoError>()?.0.get_mut()
+    } else {
+        Some(source)
     }
 }
 
@@ -1198,6 +1205,162 @@ mod tests {
     use super::TransferError;
     use super::flush_diagnostic::FlushDiagnostic;
     use crate::TransferProgress;
+
+    #[derive(Debug)]
+    struct DiagnosticPayload(Arc<()>);
+
+    impl std::fmt::Display for DiagnosticPayload {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("diagnostic payload")
+        }
+    }
+
+    impl StdError for DiagnosticPayload {}
+
+    #[derive(Debug)]
+    struct NestedIoPayload(Error);
+
+    impl std::fmt::Display for NestedIoPayload {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("nested caller I/O payload")
+        }
+    }
+
+    impl StdError for NestedIoPayload {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    fn assert_diagnostic_payload(error: &TransferError, identity: &Arc<()>) {
+        let payload = error
+            .raw_io_error()
+            .and_then(Error::get_ref)
+            .and_then(|source| source.downcast_ref::<DiagnosticPayload>())
+            .expect("query returns the diagnostic's original I/O leaf");
+        assert!(Arc::ptr_eq(identity, &payload.0));
+    }
+
+    fn error_chain_contains(error: &(dyn StdError + 'static), text: &str) -> bool {
+        let mut current = Some(error);
+        while let Some(cause) = current {
+            if cause.to_string().contains(text) {
+                return true;
+            }
+            current = cause.source();
+        }
+        false
+    }
+
+    #[test]
+    fn test_normalized_close_diagnostic_remains_queryable_and_restorable() {
+        let close = TransferError::close_failure(
+            TransferProgress::Exact(3),
+            TransferError::from_io(Error::new(std::io::ErrorKind::WouldBlock, "close"), TransferProgress::Exact(0)),
+        );
+        let mut normalized = crate::async_io::normalize_async_transfer_error(close);
+        normalized.restore_close_buffer_deliveries(&[7]);
+
+        let (delivered, cause) = normalized.close_details().expect("close details survive normalization");
+        assert_eq!(TransferProgress::Exact(7), delivered);
+        assert_eq!(std::io::ErrorKind::WouldBlock, cause.raw_io_error().unwrap().kind());
+        assert!(error_chain_contains(&normalized, "close"));
+    }
+
+    #[test]
+    fn test_normalized_pre_close_diagnostic_keeps_pre_close_and_recovery_queries() {
+        let pre_close = TransferError::pre_close_failure(TransferError::from_io(
+            Error::new(std::io::ErrorKind::Interrupted, "pre-close"),
+            TransferProgress::Exact(0),
+        ));
+        let normalized = crate::async_io::normalize_async_transfer_error(pre_close);
+
+        assert!(normalized.is_pre_close_failure());
+        assert!(normalized.close_details().is_none());
+        assert!(normalized.recovery_cause().is_none());
+        assert!(error_chain_contains(&normalized, "pre-close"));
+
+        let recovery = TransferError::recovery_required(Arc::new(normalized));
+        assert!(recovery.is_pre_close_failure());
+        assert_eq!(
+            std::io::ErrorKind::Interrupted,
+            recovery.recovery_cause().unwrap().raw_io_error().unwrap().kind()
+        );
+    }
+
+    #[test]
+    fn test_normalized_flush_diagnostic_keeps_stage_progress_queries() {
+        let flush = TransferError::flush_with_diagnostic(
+            TransferError::from_io(Error::new(std::io::ErrorKind::WouldBlock, "flush"), TransferProgress::Exact(2)),
+            TransferProgress::Exact(2),
+            true,
+            true,
+        );
+        let normalized = crate::async_io::normalize_async_transfer_error(flush);
+
+        assert!(normalized.flush_overlaps_delivered());
+        assert!(normalized.flush_has_actual_overlap());
+        assert!(error_chain_contains(&normalized, "flush"));
+        assert_eq!(TransferProgress::Exact(2), normalized.flush_progress_after_drain(99));
+        assert_eq!(std::io::ErrorKind::WouldBlock, normalized.raw_io_error().unwrap().kind());
+    }
+
+    #[test]
+    fn test_normalized_typed_diagnostics_keep_direct_and_shared_raw_leaf_identity() {
+        let close_identity = Arc::new(());
+        let close = TransferError::close_failure(
+            TransferProgress::Exact(2),
+            TransferError::from_io(
+                Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    DiagnosticPayload(Arc::clone(&close_identity)),
+                ),
+                TransferProgress::Exact(0),
+            ),
+        );
+        let normalized_close = crate::async_io::normalize_async_transfer_error(close);
+        assert_diagnostic_payload(&normalized_close, &close_identity);
+        let shared_close = TransferError::from_shared_cause(Arc::new(normalized_close), TransferProgress::Exact(0));
+        assert_diagnostic_payload(&shared_close, &close_identity);
+
+        let flush_identity = Arc::new(());
+        let flush = TransferError::flush_with_diagnostic(
+            TransferError::from_io(
+                Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    DiagnosticPayload(Arc::clone(&flush_identity)),
+                ),
+                TransferProgress::Exact(0),
+            ),
+            TransferProgress::Exact(0),
+            false,
+            false,
+        );
+        let normalized_flush = crate::async_io::normalize_async_transfer_error(flush);
+        assert_diagnostic_payload(&normalized_flush, &flush_identity);
+        let shared_flush = TransferError::from_shared_cause(Arc::new(normalized_flush), TransferProgress::Exact(0));
+        assert_diagnostic_payload(&shared_flush, &flush_identity);
+    }
+
+    #[test]
+    fn test_normalized_caller_payload_does_not_scan_nested_io_source() {
+        let error = Error::new(
+            std::io::ErrorKind::WouldBlock,
+            NestedIoPayload(Error::new(std::io::ErrorKind::BrokenPipe, "nested caller leaf")),
+        );
+        let normalized = crate::async_io::normalize_async_transfer_error(TransferError::from_io(
+            error,
+            TransferProgress::Exact(0),
+        ));
+
+        let raw = normalized.raw_io_error().expect("caller error remains the raw I/O object");
+        assert_eq!(std::io::ErrorKind::WouldBlock, raw.kind());
+        let payload = raw
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<NestedIoPayload>())
+            .expect("caller payload remains opaque to private diagnostics");
+        assert_eq!(std::io::ErrorKind::BrokenPipe, payload.0.kind());
+    }
 
     #[test]
     fn test_mirror_flush_progress_ignores_branch_overlap_diagnostic() {

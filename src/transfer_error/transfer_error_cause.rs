@@ -75,20 +75,18 @@ impl TransferErrorCause {
         fn find(error: &TransferError) -> Option<&std::io::Error> {
             match error {
                 TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => {
-                    if let Some(original) = super::normalized_io_error_from(cause) {
-                        return Some(original);
-                    }
-                    let source = cause.get_ref();
+                    let original = super::normalized_io_error_from(cause);
+                    let source = super::diagnostic_io_source(cause);
                     if let Some(diagnostic) = source.and_then(|s| s.downcast_ref::<super::PreCloseDiagnostic>()) {
                         diagnostic.cause.raw_io_error()
                     } else if let Some(diagnostic) = source.and_then(|s| s.downcast_ref::<super::CloseDiagnostic>()) {
-                        diagnostic.cause.raw_io_error().or(Some(cause))
+                        diagnostic.cause.raw_io_error().or(Some(original.unwrap_or(cause)))
                     } else if let Some(shared) = source.and_then(|s| s.downcast_ref::<TransferErrorCause>()) {
-                        find(shared.leaf()).or(Some(cause))
+                        find(shared.leaf()).or(Some(original.unwrap_or(cause)))
                     } else if let Some(diagnostic) = source.and_then(|s| s.downcast_ref::<super::FlushDiagnostic>()) {
-                        diagnostic.raw_io_error().or(Some(cause))
+                        diagnostic.raw_io_error().or(Some(original.unwrap_or(cause)))
                     } else {
-                        Some(cause)
+                        Some(original.unwrap_or(cause))
                     }
                 }
                 TransferError::Drain { cause, .. } => find(cause),
