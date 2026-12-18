@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use crate::TransferProgress;
 
+const INTERRUPTED_ERROR_SOURCE_SCAN_BUDGET: usize = 64;
+
 mod close_diagnostic;
 mod flush_diagnostic;
 mod pre_close_diagnostic;
@@ -826,7 +828,10 @@ impl TransferError {
     /// `true` when the error chain contains a recovery-required transfer error.
     fn io_error_requires_recovery(error: &io::Error) -> bool {
         let mut source = error.get_ref().map(|cause| cause as &(dyn Error + 'static));
-        while let Some(cause) = source {
+        for _ in 0..INTERRUPTED_ERROR_SOURCE_SCAN_BUDGET {
+            let Some(cause) = source else {
+                return false;
+            };
             if cause
                 .downcast_ref::<Self>()
                 .is_some_and(|error| matches!(error, Self::RecoveryRequired { .. }))
@@ -839,7 +844,7 @@ impl TransferError {
                 .map(|cause| cause as &(dyn Error + 'static))
                 .or_else(|| cause.source());
         }
-        false
+        source.is_some()
     }
 
     /// Returns the I/O error kind of the most relevant underlying cause.
