@@ -14,6 +14,7 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use qubit_io::BufferedInput;
 use qubit_io::EnsuredBufferedInput;
@@ -58,6 +59,57 @@ fn test_refill_error_advances_only_the_initialized_read_prefix() {
 
     assert_eq!(TransferProgress::Exact(1), error.progress());
     assert_eq!(b"abc", input.unread());
+}
+
+struct RecoveryInterruptedInput {
+    calls: usize,
+}
+
+impl Input for RecoveryInterruptedInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, _output: &mut [u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        if self.calls == 1 {
+            let original = TransferError::from_io(Error::other("original failure"), TransferProgress::Exact(0));
+            return Err(TransferError::from_io(
+                Error::new(
+                    ErrorKind::Interrupted,
+                    TransferError::recovery_required(Arc::new(original)),
+                ),
+                TransferProgress::Exact(0),
+            ));
+        }
+        Err(TransferError::from_io(
+            Error::other("second event must not be consumed"),
+            TransferProgress::Exact(0),
+        ))
+    }
+}
+
+#[test]
+fn test_refill_nested_recovery_interrupted_error_is_not_retried() {
+    let mut input = BufferedInput::with_capacity(RecoveryInterruptedInput { calls: 0 }, 4);
+
+    let error = input
+        .fill_more()
+        .expect_err("recovery-required interruption should be returned on its first attempt");
+
+    assert_eq!(1, input.inner().calls);
+    assert!(input.unread().is_empty());
+    assert_eq!(ErrorKind::Interrupted, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    let structured = error
+        .raw_io_error()
+        .and_then(Error::get_ref)
+        .and_then(|cause| cause.downcast_ref::<TransferError>())
+        .expect("outer I/O error should retain its structured recovery error");
+    let original = structured
+        .recovery_cause()
+        .expect("structured error should retain the recovery cause");
+    assert_eq!(ErrorKind::Other, original.kind());
+    assert_eq!(TransferProgress::Exact(0), original.progress());
+    assert_eq!("original failure", original.raw_io_error().unwrap().to_string());
 }
 
 #[test]

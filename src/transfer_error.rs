@@ -798,8 +798,35 @@ impl TransferError {
             Self::Io {
                 cause,
                 progress: TransferProgress::Exact(0),
-            } if cause.kind() == io::ErrorKind::Interrupted
+            } if cause.kind() == io::ErrorKind::Interrupted && !Self::io_error_requires_recovery(cause)
         )
+    }
+
+    /// Returns whether an I/O error's structured payload requires recovery.
+    ///
+    /// # Parameters
+    ///
+    /// - `error`: I/O error whose payload and source chain are inspected.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the error chain contains a recovery-required transfer error.
+    fn io_error_requires_recovery(error: &io::Error) -> bool {
+        let mut source = error.get_ref().map(|cause| cause as &(dyn Error + 'static));
+        while let Some(cause) = source {
+            if cause
+                .downcast_ref::<Self>()
+                .is_some_and(|error| matches!(error, Self::RecoveryRequired { .. }))
+            {
+                return true;
+            }
+            source = cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .map(|cause| cause as &(dyn Error + 'static))
+                .or_else(|| cause.source());
+        }
+        false
     }
 
     /// Returns the I/O error kind of the most relevant underlying cause.
