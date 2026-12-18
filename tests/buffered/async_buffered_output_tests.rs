@@ -1812,16 +1812,27 @@ fn test_bare_nested_close_retains_outer_and_inner_drain_progress() {
     assert_eq!(TransferProgress::Exact(0), error.progress());
     assert!(error.recovery_cause().is_none());
     assert!(error.close_details().is_none());
-    let (outer_progress, inner_error) = match &error {
-        TransferError::Drain { progress, cause } => (*progress, cause.as_ref()),
-        other => panic!("outer drain stage should be retained: {other:?}"),
-    };
-    assert_eq!(TransferProgress::Exact(3), outer_progress);
-    let (inner_progress, terminal_error) = match inner_error {
-        TransferError::Drain { progress, cause } => (*progress, cause.as_ref()),
-        other => panic!("inner drain stage should be retained: {other:?}"),
-    };
-    assert_eq!(TransferProgress::Exact(1), inner_progress);
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut drain_progress = Vec::new();
+    let mut terminal_error = None;
+    while let Some(cause) = current {
+        if let Some(transfer_error) = cause.downcast_ref::<TransferError>() {
+            match transfer_error {
+                TransferError::Drain { progress, .. } => drain_progress.push(*progress),
+                _ if !drain_progress.is_empty() => {
+                    terminal_error = Some(transfer_error);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        current = cause.source();
+    }
+    assert_eq!(
+        vec![TransferProgress::Exact(3), TransferProgress::Exact(1)],
+        drain_progress
+    );
+    let terminal_error = terminal_error.expect("typed terminal drain error");
     assert_eq!(io::ErrorKind::WriteZero, terminal_error.kind());
     assert_eq!(TransferProgress::Exact(0), terminal_error.progress());
     assert_eq!(b"a", state.borrow().written.as_slice());
