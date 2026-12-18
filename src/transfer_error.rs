@@ -778,14 +778,16 @@ impl TransferError {
             _ => 0,
         };
         if step_count > requested || mirrored_step_count > requested {
-            return Self::from_io(
-                io::Error::new(io::ErrorKind::InvalidData, self),
+            return Self::from_shared_cause_with_kind(
+                Arc::new(self),
+                io::ErrorKind::InvalidData,
                 TransferProgress::AtLeast(confirmed_before),
             );
         }
         let Some(total) = confirmed_before.checked_add(step_count) else {
-            return Self::from_io(
-                io::Error::new(io::ErrorKind::InvalidData, self),
+            return Self::from_shared_cause_with_kind(
+                Arc::new(self),
+                io::ErrorKind::InvalidData,
                 TransferProgress::AtLeast(confirmed_before),
             );
         };
@@ -1482,15 +1484,56 @@ mod tests {
 
     #[test]
     fn test_accumulated_progress_overflow_preserves_confirmed_prefix() {
-        let failure = TransferError::from_io(Error::other("write failed"), TransferProgress::Exact(1));
+        let expected_content = Error::from_raw_os_error(13).to_string();
+        let failure = TransferError::from_io(Error::from_raw_os_error(13), TransferProgress::Exact(1));
         let normalized = failure.with_accumulated_progress(usize::MAX, usize::MAX);
 
         assert_eq!(std::io::ErrorKind::InvalidData, normalized.kind());
         assert_eq!(TransferProgress::AtLeast(usize::MAX), normalized.progress());
-        assert_eq!(
-            "I/O failed after exactly 1 items: write failed",
-            normalized.raw_io_error().expect("original cause").to_string()
-        );
+        let raw = normalized.raw_io_error().expect("original I/O cause");
+        assert_eq!(Some(13), raw.raw_os_error());
+        assert_eq!(expected_content, raw.to_string());
+    }
+
+    #[test]
+    fn test_accumulated_mirror_overreport_falls_back_to_branch_io_leaf() {
+        let primary = TransferError::Mirror {
+            primary: None,
+            branch: None,
+            progress: TransferProgress::Exact(0),
+            mirrored: TransferProgress::Exact(0),
+        };
+        assert!(primary.raw_io_error().is_none());
+
+        let branch = TransferError::from_io(Error::from_raw_os_error(13), TransferProgress::Exact(2));
+        let failure = TransferError::mirror(
+            Some(primary),
+            Some(branch),
+            TransferProgress::Exact(0),
+            TransferProgress::Exact(2),
+        )
+        .expect("primary mirror node is present");
+        let normalized = failure.with_accumulated_progress(5, 1);
+
+        assert_eq!(std::io::ErrorKind::InvalidData, normalized.kind());
+        assert_eq!(TransferProgress::AtLeast(5), normalized.progress());
+        let raw = normalized
+            .raw_io_error()
+            .expect("mirror branch should be used as a fallback");
+        assert_eq!(Some(13), raw.raw_os_error());
+        let source = StdError::source(&normalized)
+            .and_then(|source| source.downcast_ref::<Error>())
+            .expect("normalized source should be its I/O error");
+        let shared = source
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<super::transfer_error_cause::TransferErrorCause>())
+            .expect("normalized I/O error should retain its shared transfer cause");
+        let branch_leaf = shared
+            .cause
+            .branch_error()
+            .and_then(TransferError::raw_io_error)
+            .expect("shared original mirror should retain its branch leaf");
+        assert!(std::ptr::eq(branch_leaf, raw));
     }
 
     #[test]
