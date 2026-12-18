@@ -113,6 +113,7 @@ struct ShortThenZeroFlushOutput {
 
 struct AcceptThenUnknownOutput {
     calls: usize,
+    flush_calls: usize,
     written: Vec<u8>,
     flush_error: Option<TransferError>,
     unknown_write: bool,
@@ -143,6 +144,7 @@ impl AsyncOutput for AcceptThenUnknownOutput {
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         let this = self.get_mut();
+        this.flush_calls += 1;
         match this.flush_error.take() {
             Some(error) => Poll::Ready(Err(error)),
             None => Poll::Ready(Ok(())),
@@ -344,6 +346,7 @@ fn test_nested_flush_future_counts_delivered_batch_once() {
 fn test_nested_flush_drain_failure_reports_deepest_uncertain_layer() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: None,
         unknown_write: true,
@@ -371,6 +374,7 @@ fn test_nested_flush_drain_failure_reports_deepest_uncertain_layer() {
 fn test_named_flush_inline_old_window_uncertainty_preserves_layer_diagnostics() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: None,
         unknown_write: true,
@@ -391,6 +395,7 @@ fn test_named_flush_inline_old_window_uncertainty_preserves_layer_diagnostics() 
     assert_eq!(b"y", output.inner().pending());
     assert_eq!(b"x", output.inner().inner().written.as_slice());
     assert_eq!(1, output.inner().inner().calls);
+    assert_eq!(0, output.inner().inner().flush_calls);
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     let mut drain_progress = Vec::new();
     while let Some(cause) = current {
@@ -407,6 +412,7 @@ fn test_named_flush_inline_old_window_uncertainty_preserves_layer_diagnostics() 
 fn test_nested_flush_same_numeric_progress_uses_deepest_layer_certainty() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: None,
         unknown_write: true,
@@ -435,6 +441,7 @@ fn test_nested_flush_same_numeric_progress_uses_deepest_layer_certainty() {
 fn test_nested_flush_final_zero_progress_retains_completed_inner_buffer() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: Some(TransferError::flush(
             Error::other("terminal flush failed"),
@@ -465,6 +472,7 @@ fn test_nested_flush_final_zero_progress_retains_completed_inner_buffer() {
 fn test_nested_flush_final_at_least_zero_retains_completed_inner_buffer() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: Some(TransferError::flush(
             Error::other("terminal flush effect uncertain"),
