@@ -1624,10 +1624,7 @@ fn test_bare_close_reports_drain_failure_as_nested_drain_progress() {
 #[test]
 fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
     let (inner_output, state) = drain_accounting_output(
-        vec![DrainStep::UnknownError(io::Error::new(
-            io::ErrorKind::Other,
-            RecoveryPayload,
-        ))],
+        vec![DrainStep::UnknownError(io::Error::other(RecoveryPayload))],
         false,
         false,
     );
@@ -1647,9 +1644,7 @@ fn test_bare_close_preserves_latched_write_as_pre_close_recovery() {
         .recovery_cause()
         .expect("ordinary write rejection should expose the original failure");
     assert_eq!(TransferProgress::AtLeast(0), ordinary_cause.progress());
-    let write_io_error = ordinary_rejection
-        .raw_io_error()
-        .expect("original I/O error");
+    let write_io_error = ordinary_rejection.raw_io_error().expect("original I/O error");
     assert!(error_chain_has_payload(write_io_error));
 
     let direct_close = match Pin::new(&mut inner).poll_close(&mut context()) {
@@ -1844,7 +1839,10 @@ fn test_bare_nested_close_retains_outer_and_inner_drain_progress() {
         output.as_mut().poll_close(&mut context()),
         Poll::Ready(Ok(()))
     ));
-    assert_eq!(vec![b"abc".to_vec(), b"bc".to_vec(), b"bc".to_vec()], state.borrow().offered);
+    assert_eq!(
+        vec![b"abc".to_vec(), b"bc".to_vec(), b"bc".to_vec()],
+        state.borrow().offered
+    );
     assert_eq!(b"abc", state.borrow().written.as_slice());
     assert!(output.as_ref().get_ref().pending().is_empty());
     assert!(output.as_ref().get_ref().inner().pending().is_empty());

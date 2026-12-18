@@ -448,9 +448,9 @@ where
     /// Returns `Ok(true)` if at least `count` unread items are buffered.
     /// `Ok(false)` means a refill returned zero before the requested item count
     /// became available. A nonempty request already satisfied by the unread
-    /// window performs no refill. If a refill returns zero before the count is met,
-    /// this method returns `false` and keeps the partial unread window; zero
-    /// can mean temporary unavailability as well as EOF.
+    /// window performs no refill. If a refill returns zero before the count is
+    /// met, this method returns `false` and keeps the partial unread window;
+    /// zero can mean temporary unavailability as well as EOF.
     ///
     /// A request larger than the buffer capacity returns an error without
     /// changing the unread window. EOF before `count` items leaves the partial
@@ -483,10 +483,11 @@ where
     ///
     /// Unlike [`Self::fill_until`], this method treats a zero read before the
     /// requested item count as [`ErrorKind::UnexpectedEof`]. Any partial items
-    /// buffered before a zero read are consumed so callers observe the same logical
-    /// position as a failed exact read. A request larger than capacity leaves
-    /// the unread window unchanged. Errors returned directly by the wrapped
-    /// input, including [`ErrorKind::UnexpectedEof`], preserve readable items.
+    /// buffered before a zero read are consumed so callers observe the same
+    /// logical position as a failed exact read. A request larger than capacity
+    /// leaves the unread window unchanged. Errors returned directly by the
+    /// wrapped input, including [`ErrorKind::UnexpectedEof`], preserve readable
+    /// items.
     ///
     /// # Parameters
     ///

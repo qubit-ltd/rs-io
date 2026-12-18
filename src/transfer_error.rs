@@ -1004,6 +1004,15 @@ impl TransferError {
     }
 }
 
+/// Finds the original I/O error nested in a transfer or flush diagnostic.
+///
+/// # Parameters
+///
+/// - `cause`: I/O error whose structured source may wrap the original failure.
+///
+/// # Returns
+///
+/// The original I/O error when one is available, or `cause` itself otherwise.
 fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
     let source = cause.get_ref()?;
     if let Some(diagnostic) = source.downcast_ref::<PreCloseDiagnostic>() {
@@ -1012,12 +1021,24 @@ fn raw_io_error_from(cause: &io::Error) -> Option<&io::Error> {
     source
         .downcast_ref::<TransferErrorCause>()
         .and_then(TransferErrorCause::io_error)
-        .or_else(|| source.downcast_ref::<FlushDiagnostic>().and_then(FlushDiagnostic::raw_io_error))
+        .or_else(|| {
+            source
+                .downcast_ref::<FlushDiagnostic>()
+                .and_then(FlushDiagnostic::raw_io_error)
+        })
         .or(Some(cause))
 }
 
 /// Returns the original cause held by a recovery refusal inside a close-stage
 /// diagnostic, following only that diagnostic's drain nesting.
+///
+/// # Parameters
+///
+/// - `error`: Transfer error whose close-stage diagnostic is inspected.
+///
+/// # Returns
+///
+/// The original transfer error when a close-stage recovery refusal is found.
 fn pre_close_recovery_cause(error: &TransferError) -> Option<&TransferError> {
     match error {
         TransferError::RecoveryRequired { cause, .. } => {
@@ -1029,11 +1050,19 @@ fn pre_close_recovery_cause(error: &TransferError) -> Option<&TransferError> {
             }
         }
         TransferError::Drain { cause, .. } => pre_close_recovery_cause(cause),
-        _ => direct_pre_close_diagnostic(error)
-            .and_then(|diagnostic| pre_close_recovery_cause(&diagnostic.cause)),
+        _ => direct_pre_close_diagnostic(error).and_then(|diagnostic| pre_close_recovery_cause(&diagnostic.cause)),
     }
 }
 
+/// Returns a pre-close diagnostic directly wrapped by an I/O or flush error.
+///
+/// # Parameters
+///
+/// - `error`: Transfer error to inspect without traversing its nested causes.
+///
+/// # Returns
+///
+/// The directly wrapped pre-close diagnostic, if present.
 fn direct_pre_close_diagnostic(error: &TransferError) -> Option<&PreCloseDiagnostic> {
     match error {
         TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => cause
