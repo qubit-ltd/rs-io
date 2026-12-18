@@ -42,8 +42,8 @@ use crate::util::SliceRange;
 /// # Errors
 ///
 /// Returns [`ErrorKind::InvalidData`] if the input reports more items than the
-/// spare tail can hold. Other non-interrupted errors are propagated from the
-/// input.
+/// spare tail can hold. Other input errors, including `Interrupted` errors
+/// ineligible for retry, are propagated from the input.
 ///
 /// # Panics
 ///
@@ -152,8 +152,8 @@ where
 ///
 /// Returns [`ErrorKind::InvalidInput`] when the buffer is full and has no
 /// consumed prefix to reclaim. Returns [`ErrorKind::InvalidData`] for an
-/// invalid count reported by `inner`; other non-interrupted errors are
-/// propagated.
+/// invalid count reported by `inner`; other input errors, including
+/// `Interrupted` errors ineligible for retry, are propagated.
 pub(in crate::buffered) fn fill_more_impl<T>(inner: &mut dyn Input<Item = T>, buffer: &mut Buffer<T>) -> Result<bool>
 where
     T: Clone + Default,
@@ -197,7 +197,8 @@ where
 ///
 /// Returns [`ErrorKind::InvalidInput`] when `count` exceeds the buffer
 /// capacity. Returns [`ErrorKind::InvalidData`] for an invalid count reported
-/// by `inner`; other non-interrupted input errors are propagated.
+/// by `inner`; other input errors, including `Interrupted` errors ineligible
+/// for retry, are propagated.
 pub(in crate::buffered) fn fill_until_impl<T>(
     inner: &mut dyn Input<Item = T>,
     buffer: &mut Buffer<T>,
@@ -270,7 +271,8 @@ where
 /// requested count (consuming the partial unread window),
 /// [`ErrorKind::InvalidInput`] when `count` exceeds the buffer capacity, or
 /// [`ErrorKind::InvalidData`] for an invalid count reported by `inner`. Other
-/// non-interrupted input errors are propagated.
+/// input errors, including `Interrupted` errors ineligible for retry, are
+/// propagated.
 pub(in crate::buffered) fn ensure_available_impl<T>(
     inner: &mut dyn Input<Item = T>,
     buffer: &mut Buffer<T>,
@@ -538,7 +540,8 @@ where
 /// # Errors
 ///
 /// Returns [`ErrorKind::InvalidData`] if `inner` reports more items than
-/// requested. Other non-interrupted errors are propagated from `inner`.
+/// requested. Other input errors, including `Interrupted` errors ineligible
+/// for retry, are propagated from `inner`.
 ///
 /// # Panics
 ///

@@ -416,16 +416,18 @@ where
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidData`] if the wrapped input reports an
-    /// invalid read count. Also returns any non-interrupted I/O error
-    /// produced by the wrapped reader. A direct error leaves readable items
-    /// available. Interrupted errors are retried only when they are direct
-    /// I/O errors with `Exact(0)` progress and their bounded source-chain scan
-    /// completes without finding a structured recovery refusal; an incomplete
-    /// scan or refusal may be returned as `Interrupted`.
+    /// invalid read count. Other errors from the wrapped reader are returned
+    /// with their reported kind and original I/O leaf. A direct error leaves
+    /// readable items available. Only direct I/O `Interrupted` errors with
+    /// `Exact(0)` progress are retried, and only when a bounded scan completes
+    /// over the full source chain without finding a structured recovery
+    /// refusal. Partial or uncertain progress, an incomplete scan, and a
+    /// structured recovery refusal stop without retrying.
     /// Returns [`ErrorKind::InvalidInput`] when the buffer is already full and
     /// no unread items have been consumed; callers must consume buffered items
     /// before refilling in that state. Returns [`ErrorKind::InvalidData`] if a
-    /// previous seek failure left the wrapped input position unknown.
+    /// previous seek failure or uncertain read left the wrapped input position
+    /// unknown.
     #[inline(always)]
     pub fn fill_more(&mut self) -> Result<bool> {
         self.ensure_position_valid()?;
@@ -460,9 +462,10 @@ where
     /// [`ErrorKind::UnexpectedEof`], also leave already readable items in the
     /// window. If an earlier refill succeeded before a later refill fails, the
     /// returned error includes that successful progress and any valid prefix
-    /// reported by the failing read. A zero request is already satisfied and
-    /// performs no refill; the same is true when the unread window already
-    /// contains `count` items.
+    /// reported by the failing read; progress counts items added during this
+    /// call, not items already in the unread window. A zero request is already
+    /// satisfied and performs no refill; the same is true when the unread
+    /// window already contains `count` items.
     ///
     /// # Errors
     ///
@@ -470,13 +473,20 @@ where
     /// buffer capacity. Returns [`ErrorKind::InvalidData`] if the wrapped
     /// reader reports more items than the spare buffer range could hold.
     /// Returns errors produced by the wrapped reader while refilling the
-    /// buffer, preserving its readable items. Direct I/O `Interrupted` errors
-    /// with `Exact(0)` progress are retried only when their bounded
-    /// source-chain scan completes without finding a structured recovery
-    /// refusal; an incomplete scan or refusal may return the original
-    /// `Interrupted` error unchanged. Partial or uncertain progress is not
-    /// retried. Also returns [`ErrorKind::InvalidData`]
-    /// if a previous seek failure left the wrapped input position unknown.
+    /// buffer, preserving its readable items. For a legal wrapped-input error,
+    /// the reported kind and original I/O leaf are preserved. Only direct I/O
+    /// `Interrupted` errors with `Exact(0)` progress are retried, and only when
+    /// a bounded scan completes over the full source chain without finding a
+    /// structured recovery refusal. Partial or uncertain progress, an
+    /// incomplete scan, and a structured recovery refusal stop without retry;
+    /// an earlier successful refill is included in the returned progress. An
+    /// invalid progress report is normalized to `InvalidData`, bounded by the
+    /// actual spare request for that read, and only its confirmed amount is
+    /// added to the readable prefix. An `AtLeast` result latches the source
+    /// position, so later source reads are rejected until an absolute seek
+    /// succeeds. Also returns [`ErrorKind::InvalidData`]
+    /// if a previous seek failure or uncertain read left the wrapped input
+    /// position unknown.
     #[inline(always)]
     pub fn fill_until(&mut self, count: usize) -> Result<bool> {
         if count > self.capacity() {
@@ -503,8 +513,10 @@ where
     /// larger than capacity leaves the unread window unchanged. Errors returned
     /// directly by the wrapped input, including
     /// [`ErrorKind::UnexpectedEof`], preserve readable items and the original
-    /// diagnostic and any successful refill progress accumulated earlier in
-    /// this call.
+    /// reported kind and original I/O leaf, together with any successful
+    /// refill progress accumulated earlier in this call. That progress counts
+    /// only items added during this operation, not items already in the unread
+    /// window.
     ///
     /// # Parameters
     ///
@@ -518,19 +530,25 @@ where
     ///
     /// Returns [`ErrorKind::UnexpectedEof`] if a nonempty refill returns zero
     /// before `count` items are available. This zero read may be temporary.
-    /// The error consumes the insufficient unread window; its progress counts
-    /// items successfully refilled during this call. A directly returned
-    /// wrapped-input error preserves its kind and I/O leaf, includes earlier
-    /// successful refill progress, and leaves the readable window available.
+    /// The synthesized error consumes the insufficient unread window; its
+    /// progress counts items successfully refilled during this call. A directly
+    /// returned wrapped-input error preserves its reported kind and original
+    /// I/O leaf, includes earlier successful refill progress, and leaves the
+    /// readable window available. Invalid progress is normalized against the
+    /// actual spare request, adding only a confirmed amount; an `AtLeast`
+    /// result latches the source position and later source reads are rejected
+    /// until an absolute seek succeeds.
     /// Returns [`ErrorKind::InvalidInput`] when `count`
     /// exceeds the internal buffer capacity. Returns [`ErrorKind::InvalidData`]
     /// if the wrapped reader reports more items than the spare buffer range
     /// could hold. Returns other errors produced by the wrapped reader while
-    /// refilling the buffer. Direct I/O `Interrupted` errors with `Exact(0)`
-    /// progress are retried only when their bounded
-    /// source-chain scan completes without a structured recovery refusal; an
-    /// incomplete scan or refusal may return the original error unchanged.
-    /// Partial or uncertain progress is not retried.
+    /// refilling the buffer. Only direct I/O `Interrupted` errors with
+    /// `Exact(0)` progress are retried, and only when a bounded scan completes
+    /// over the full source chain without a structured recovery refusal.
+    /// Partial or uncertain progress, an incomplete scan, and a structured
+    /// recovery refusal stop without retry. Errors include earlier successful
+    /// refills in this operation's progress, but not items already in the
+    /// unread window.
     /// Returns [`ErrorKind::InvalidData`] if a previous seek failure left the
     /// wrapped input position unknown.
     #[inline(always)]
@@ -651,8 +669,8 @@ where
     ///
     /// Returns [`ErrorKind::InvalidData`] if the wrapped reader reports more
     /// items than requested or a previous seek failure left the wrapped input
-    /// position unknown. Also returns any non-interrupted I/O error produced
-    /// by the wrapped reader.
+    /// position unknown. Other errors from the wrapped reader, including
+    /// `Interrupted` errors ineligible for retry, are returned.
     ///
     /// # Panics
     ///
@@ -694,8 +712,9 @@ where
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidData`] if the buffered position is invalid
-    /// or the wrapped input reports an invalid read count. Also returns any
-    /// non-interrupted I/O error produced by the wrapped reader.
+    /// or the wrapped input reports an invalid read count. Other errors from
+    /// the wrapped reader, including `Interrupted` errors ineligible for
+    /// retry, are returned.
     ///
     /// # Panics
     ///
@@ -1065,8 +1084,8 @@ where
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidData`] if the wrapped input reports an
-    /// invalid count. Other non-interrupted errors are propagated from the
-    /// wrapped input.
+    /// invalid count. Other errors from the wrapped input, including
+    /// `Interrupted` errors ineligible for retry, are propagated.
     ///
     /// # Panics
     ///
@@ -1097,8 +1116,8 @@ where
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidData`] if the wrapped input reports an
-    /// invalid count. Other non-interrupted errors are propagated from the
-    /// wrapped input.
+    /// invalid count. Other errors from the wrapped input, including
+    /// `Interrupted` errors ineligible for retry, are propagated.
     #[inline(always)]
     fn read_fully(&mut self, output: &mut [Self::Item]) -> Result<usize> {
         BufferedInput::read_fully(self, output)
