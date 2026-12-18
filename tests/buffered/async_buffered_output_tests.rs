@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::error::Error;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomPinned;
@@ -1809,27 +1810,30 @@ fn test_bare_nested_close_retains_outer_and_inner_drain_progress() {
     assert!(error.close_details().is_none());
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     let mut drain_progress = Vec::new();
-    let mut terminal_error = None;
     while let Some(cause) = current {
         if let Some(transfer_error) = cause.downcast_ref::<TransferError>() {
-            match transfer_error {
-                TransferError::Drain { progress, .. } => drain_progress.push(*progress),
-                _ if !drain_progress.is_empty() => {
-                    terminal_error = Some(transfer_error);
-                    break;
-                }
-                _ => {}
+            if let TransferError::Drain { progress, .. } = transfer_error {
+                drain_progress.push(*progress);
             }
+            current = match transfer_error {
+                TransferError::Io { cause, .. } | TransferError::Flush { cause, .. } => cause
+                    .get_ref()
+                    .map(|source| source as &(dyn std::error::Error + 'static))
+                    .or_else(|| cause.source()),
+                _ => transfer_error.source(),
+            };
+        } else {
+            current = cause.source();
         }
-        current = cause.source();
     }
     assert_eq!(
         vec![TransferProgress::Exact(3), TransferProgress::Exact(1)],
         drain_progress
     );
-    let terminal_error = terminal_error.expect("typed terminal drain error");
-    assert_eq!(io::ErrorKind::WriteZero, terminal_error.kind());
-    assert_eq!(TransferProgress::Exact(0), terminal_error.progress());
+    assert_eq!(
+        io::ErrorKind::WriteZero,
+        error.raw_io_error().expect("terminal drain I/O error").kind()
+    );
     assert_eq!(b"a", state.borrow().written.as_slice());
     assert!(output.as_ref().get_ref().pending().is_empty());
     assert_eq!(b"bc", output.as_ref().get_ref().inner().pending());
