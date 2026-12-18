@@ -43,26 +43,28 @@ use crate::Buffer;
 /// the progress already confirmed for that operation. A suffix already in the
 /// buffer remains pending, while uncached caller input remains caller-owned.
 /// A large single `write` delegated directly to the inner output instead
-/// passes through `Ok(0)`. A directly returned `WriteZero` is preserved only
-/// when the primary and mirror progress reports are valid for that request
-/// and its complete structured cause is determinate. Recovery is otherwise
-/// `Indeterminate`, including when an exact outer count wraps an indeterminate
-/// nested cause. Progress counts belong to their individual transfer
-/// operations and must not be combined across nested layers. Determinacy
-/// follows `Drain` and `Mirror` causes recursively; `RecoveryRequired` is
-/// indeterminate, while `Io` and `Flush` leaves are classified by their own
-/// progress.
+/// passes through `Ok(0)`. A directly returned `WriteZero` retains its error
+/// kind when its progress reports are valid, independently of recovery status;
+/// recovery is `Pending` only when the complete structured cause is
+/// determinate, and is otherwise `Indeterminate`, including when an exact
+/// outer count wraps an indeterminate nested cause. Progress counts belong to
+/// their individual transfer operations and must not be combined across
+/// nested layers. Determinacy follows `Drain` and `Mirror` causes recursively;
+/// `RecoveryRequired` is indeterminate, while `Io` and `Flush` leaves are
+/// classified by their own progress.
 ///
-/// For synchronous buffered output, `Indeterminate` means an underlying
-/// write, flush, position query, or seek unwound; a write returned an error
-/// without reporting its exact accepted prefix; or a write reported an
-/// impossible count. The call may have produced
-/// external effects that cannot be matched to the retained buffer. A normally
-/// returned final flush, position query, or seek error does not itself change
-/// this status, though an ordinary seek first drains pending items. `Current(0)`
-/// queries position without draining. Use `into_parts()` and reconcile external
-/// effects before deciding whether any retained items can be replayed, even
-/// when the buffer is empty.
+/// For synchronous buffered output, `Indeterminate` may result when an
+/// underlying write, flush, position query, or seek unwinds; a write reports
+/// uncertain progress or an impossible count; or its complete structured
+/// cause, including nested drain and mirror causes, is not determinate. Thus,
+/// a valid exact outer report can still accompany an indeterminate older
+/// window. The call may have produced external effects that cannot be matched
+/// to the retained buffer. A normally returned final flush, position query,
+/// or seek error does not itself change
+/// this status, though an ordinary seek first drains pending items.
+/// `Current(0)` queries position without draining. Use `into_parts()` and
+/// reconcile external effects before deciding whether any retained items can be
+/// replayed, even when the buffer is empty.
 ///
 /// In asynchronous output, an ordinary poll error is classified from its
 /// structured progress and causes: a determinate error can leave `Pending`,
