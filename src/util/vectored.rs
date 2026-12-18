@@ -31,12 +31,13 @@ pub(crate) fn requested_items(lengths: impl Iterator<Item = usize>) -> io::Resul
     checked_items(lengths, usize::MAX)
 }
 
-/// Checks each standard descriptor length against the platform limit before
+/// Checks each standard descriptor length against the supplied limit before
 /// summing the request.
 ///
 /// # Parameters
 ///
 /// - `lengths`: Descriptor lengths in transfer order.
+/// - `descriptor_limit`: Maximum permitted length of each descriptor.
 ///
 /// # Returns
 ///
@@ -44,7 +45,7 @@ pub(crate) fn requested_items(lengths: impl Iterator<Item = usize>) -> io::Resul
 ///
 /// # Errors
 ///
-/// Returns `InvalidInput` if any descriptor exceeds the platform limit or the
+/// Returns `InvalidInput` if any descriptor exceeds `descriptor_limit` or the
 /// sum exceeds `usize::MAX`.
 pub(crate) fn standard_descriptor_items(
     lengths: impl Iterator<Item = usize>,
