@@ -252,6 +252,29 @@ impl TransferError {
     #[inline]
     pub(crate) fn from_shared_cause(cause: Arc<Self>, progress: TransferProgress) -> Self {
         let kind = cause.kind();
+        Self::from_shared_cause_with_kind(cause, kind, progress)
+    }
+
+    /// Reports a shared structured transfer cause with an explicit I/O kind
+    /// and progress while retaining the original error in the source chain.
+    ///
+    /// # Parameters
+    ///
+    /// - `cause`: Shared earlier transfer failure to expose through the source
+    ///   chain.
+    /// - `kind`: I/O kind reported by the new reason view.
+    /// - `progress`: Confirmed prefix for the new operation.
+    ///
+    /// # Returns
+    ///
+    /// An I/O transfer error retaining the shared failure as its cause.
+    #[must_use]
+    #[inline]
+    pub(crate) fn from_shared_cause_with_kind(
+        cause: Arc<Self>,
+        kind: io::ErrorKind,
+        progress: TransferProgress,
+    ) -> Self {
         Self::from_io(
             io::Error::new(
                 kind,
@@ -278,16 +301,7 @@ impl TransferError {
     /// the original structured error. The caller assigns operation progress
     /// on its outer transfer error.
     pub(crate) fn shared_reason_view(cause: Arc<Self>, kind: io::ErrorKind) -> Self {
-        Self::from_io(
-            io::Error::new(
-                kind,
-                TransferErrorCause {
-                    cause,
-                    path: Vec::new(),
-                },
-            ),
-            TransferProgress::Exact(0),
-        )
+        Self::from_shared_cause_with_kind(cause, kind, TransferProgress::Exact(0))
     }
 
     /// Wraps a close-stage failure with the preceding delivered drain amount.

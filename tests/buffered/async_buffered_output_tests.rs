@@ -562,8 +562,29 @@ fn assert_close_leaf_identity(error: &TransferError, expected_code: i32) {
     assert!(std::ptr::eq(raw, deepest_raw));
 }
 
+fn assert_invalid_terminal_close_identity(error: &TransferError, expected_code: i32) {
+    assert_eq!(io::ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut terminal_cause = None;
+    while let Some(current) = source {
+        if let Some(TransferError::Io { cause, .. }) = current.downcast_ref::<TransferError>() {
+            if cause.raw_os_error() == Some(expected_code) {
+                terminal_cause = Some(cause);
+                break;
+            }
+        }
+        source = current.source();
+    }
+    let cause = terminal_cause.expect("source chain should reach original terminal TransferError I/O cause");
+    assert_eq!(Some(expected_code), error.raw_io_error().and_then(io::Error::raw_os_error));
+    let raw = error.raw_io_error().expect("original terminal I/O leaf");
+    assert!(std::ptr::eq(raw, cause));
+}
+
 fn terminal_close_output(
     steps: Vec<DrainStep>,
+    terminal_progress: TransferProgress,
 ) -> (
     Pin<Box<AsyncBufferedOutput<DrainAccountingOutput>>>,
     Rc<RefCell<DrainState>>,
@@ -571,7 +592,7 @@ fn terminal_close_output(
     let (mut output, state) = drain_accounting_output(steps, false, false);
     state.borrow_mut().terminal_close_error = Some(TransferError::from_io(
         io::Error::from_raw_os_error(13),
-        TransferProgress::Exact(0),
+        terminal_progress,
     ));
     buffer_abc(&mut output);
     (output, state)
@@ -596,7 +617,7 @@ fn nested_terminal_close_output() -> (
 
 #[test]
 fn test_direct_bare_close_traverses_terminal_close_diagnostic() {
-    let (mut output, state) = terminal_close_output(vec![DrainStep::Accept(3)]);
+    let (mut output, state) = terminal_close_output(vec![DrainStep::Accept(3)], TransferProgress::Exact(0));
     let error = match output.as_mut().poll_close(&mut context()) {
         Poll::Ready(Err(error)) => error,
         other => panic!("bare close should retain terminal failure: {other:?}"),
@@ -610,7 +631,7 @@ fn test_direct_bare_close_traverses_terminal_close_diagnostic() {
 
 #[test]
 fn test_direct_named_close_traverses_terminal_close_diagnostic() {
-    let (output, state) = terminal_close_output(vec![DrainStep::Accept(3)]);
+    let (output, state) = terminal_close_output(vec![DrainStep::Accept(3)], TransferProgress::Exact(0));
     let mut output = std::pin::pin!(AsyncCountingOutput::new(*Pin::into_inner(output)));
     let future = output.as_mut().get_mut().close_async();
     let error = {
@@ -625,6 +646,43 @@ fn test_direct_named_close_traverses_terminal_close_diagnostic() {
     assert_eq!(b"abc", state.borrow().written.as_slice());
     assert_eq!(1, state.borrow().write_calls);
     assert_eq!(1, state.borrow().close_calls);
+}
+
+#[test]
+fn test_direct_bare_terminal_close_normalizes_unknown_progress_and_preserves_leaf() {
+    for progress in [TransferProgress::AtLeast(0), TransferProgress::Exact(1)] {
+        let (mut output, state) = terminal_close_output(vec![DrainStep::Accept(3)], progress);
+        let error = match output.as_mut().poll_close(&mut context()) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("bare close should retain terminal failure: {other:?}"),
+        };
+        assert_invalid_terminal_close_identity(&error, 13);
+        assert_eq!(TransferProgress::Exact(3), error.close_details().unwrap().0);
+        assert_eq!(b"abc", state.borrow().written.as_slice());
+        assert_eq!(1, state.borrow().write_calls);
+        assert_eq!(1, state.borrow().close_calls);
+    }
+}
+
+#[test]
+fn test_direct_named_terminal_close_normalizes_unknown_progress_and_preserves_leaf() {
+    for progress in [TransferProgress::AtLeast(0), TransferProgress::Exact(1)] {
+        let (output, state) = terminal_close_output(vec![DrainStep::Accept(3)], progress);
+        let mut output = std::pin::pin!(AsyncCountingOutput::new(*Pin::into_inner(output)));
+        let future = output.as_mut().get_mut().close_async();
+        let error = {
+            let mut future = std::pin::pin!(future);
+            match Future::poll(future.as_mut(), &mut context()) {
+                Poll::Ready(Err(error)) => error,
+                other => panic!("named close should retain terminal failure: {other:?}"),
+            }
+        };
+        assert_invalid_terminal_close_identity(&error, 13);
+        assert_eq!(TransferProgress::Exact(3), error.close_details().unwrap().0);
+        assert_eq!(b"abc", state.borrow().written.as_slice());
+        assert_eq!(1, state.borrow().write_calls);
+        assert_eq!(1, state.borrow().close_calls);
+    }
 }
 
 #[test]
