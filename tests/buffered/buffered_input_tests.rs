@@ -1969,6 +1969,7 @@ fn test_ensure_available_preserves_window_on_direct_unexpected_eof() {
         .expect_err("direct UnexpectedEof should be returned");
 
     assert_eq!(ErrorKind::UnexpectedEof, error.kind());
+    assert_eq!(TransferProgress::Exact(2), error.progress());
     assert_eq!(
         "direct unexpected eof",
         error
@@ -1993,14 +1994,22 @@ fn test_fill_until_rejects_count_exceeding_capacity() {
 
 #[test]
 fn test_ensure_available_returns_unexpected_eof_and_consumes_partial_bytes() {
-    let reader = ScriptedReader::new(vec![ReadStep::Data(b"ab".to_vec()), ReadStep::Eof]);
+    let reader = ScriptedReader::new(vec![
+        ReadStep::Data(b"a".to_vec()),
+        ReadStep::Data(b"b".to_vec()),
+        ReadStep::Eof,
+    ]);
     let mut input = BufferedInput::with_capacity(reader, 4);
+
+    assert!(input.fill_more().expect("initial refill should succeed"));
+    assert_eq!(b"a", input.unread());
 
     let error = input
         .ensure_available(3)
         .expect_err("ensure_available should require the full byte count");
 
     assert_eq!(ErrorKind::UnexpectedEof, error.kind());
+    assert_eq!(TransferProgress::Exact(1), error.progress());
     assert_eq!(0, input.unread_len());
 }
 
