@@ -109,16 +109,9 @@ where
             }
             Err(error) if error.is_retryable_interrupted() => continue,
             Err(error) => {
+                let error = error.with_accumulated_progress(0, count);
                 let confirmed = match error.progress() {
-                    TransferProgress::Exact(confirmed) | TransferProgress::AtLeast(confirmed) if confirmed <= count => {
-                        confirmed
-                    }
-                    _ => {
-                        return Err(TransferError::from_io(
-                            Error::new(ErrorKind::InvalidData, error),
-                            TransferProgress::AtLeast(0),
-                        ));
-                    }
+                    TransferProgress::Exact(confirmed) | TransferProgress::AtLeast(confirmed) => confirmed,
                 };
                 // SAFETY: TransferError reports a confirmed prefix within the
                 // initialized spare range, which is exposed before returning.

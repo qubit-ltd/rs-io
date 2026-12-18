@@ -27,6 +27,210 @@ use qubit_io::TransferError;
 use qubit_io::TransferProgress;
 use qubit_io::TransferResult;
 
+enum RefillStep {
+    Data(u8),
+    MirrorOverreport,
+    MainOverreport,
+    Error(TransferProgress),
+}
+
+struct ScriptedRefillInput {
+    steps: VecDeque<RefillStep>,
+    calls: usize,
+    requests: Vec<usize>,
+    position: usize,
+}
+
+impl ScriptedRefillInput {
+    fn new(steps: impl IntoIterator<Item = RefillStep>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+            calls: 0,
+            requests: Vec::new(),
+            position: 0,
+        }
+    }
+}
+
+impl Input for ScriptedRefillInput {
+    type Item = u8;
+
+    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> TransferResult<usize> {
+        self.calls += 1;
+        self.requests.push(count);
+        match self.steps.pop_front() {
+            Some(RefillStep::Data(byte)) => {
+                if count != 0 {
+                    output[index] = byte;
+                    self.position += 1;
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            }
+            Some(RefillStep::MirrorOverreport) => {
+                output[index] = b'b';
+                let primary =
+                    TransferError::from_io(Error::other("primary refill failure"), TransferProgress::Exact(1));
+                let branch =
+                    TransferError::from_io(Error::other("mirror branch refill failure"), TransferProgress::Exact(4));
+                Err(TransferError::mirror(
+                    Some(primary),
+                    Some(branch),
+                    TransferProgress::Exact(1),
+                    TransferProgress::Exact(4),
+                )
+                .expect("both mirror causes are present"))
+            }
+            Some(RefillStep::MainOverreport) => {
+                if count != 0 {
+                    output[index] = b'b';
+                }
+                Err(TransferError::from_io(
+                    Error::other("main refill overreported"),
+                    TransferProgress::AtLeast(count + 1),
+                ))
+            }
+            Some(RefillStep::Error(progress)) => {
+                if count >= 2 {
+                    output[index..index + 2].copy_from_slice(b"bc");
+                }
+                Err(TransferError::from_io(Error::other("scripted refill error"), progress))
+            }
+            None => Ok(0),
+        }
+    }
+}
+
+impl Seekable for ScriptedRefillInput {
+    type Unit = u8;
+
+    fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
+        let target = match position {
+            SeekFrom::Start(position) => position,
+            _ => 0,
+        };
+        self.position = target as usize;
+        self.steps.clear();
+        self.steps.push_back(RefillStep::Data(b'z'));
+        Ok(target)
+    }
+}
+
+fn scripted_mirror_refill() -> ScriptedRefillInput {
+    ScriptedRefillInput::new([RefillStep::Data(b'a'), RefillStep::MirrorOverreport])
+}
+
+fn assert_mirror_refill_error(error: &TransferError, progress: TransferProgress) {
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(progress, error.progress());
+    let mut source = StdError::source(error);
+    let mut original = None;
+    while let Some(cause) = source {
+        let transfer = cause.downcast_ref::<TransferError>().or_else(|| {
+            cause
+                .downcast_ref::<Error>()
+                .and_then(Error::get_ref)
+                .and_then(|e| e.downcast_ref())
+        });
+        if let Some(transfer) = transfer
+            && transfer.mirrored_progress().is_some()
+        {
+            original = Some(transfer);
+            break;
+        }
+        source = cause.source();
+    }
+    let original = original.expect("normalized error should retain the original mirror");
+    assert_eq!(TransferProgress::Exact(1), original.progress());
+    assert_eq!(Some(TransferProgress::Exact(4)), original.mirrored_progress());
+    assert_eq!(
+        "mirror branch refill failure",
+        original.branch_error().unwrap().raw_io_error().unwrap().to_string()
+    );
+}
+
+#[test]
+fn test_refill_mirror_overreport_after_fill_more_preserves_only_prior_prefix() {
+    let mut input = BufferedInput::with_capacity(scripted_mirror_refill(), 4);
+    assert!(input.fill_more().expect("first refill should provide a"));
+    let error = input.fill_more().expect_err("mirror overreport must fail");
+
+    assert_mirror_refill_error(&error, TransferProgress::AtLeast(0));
+    assert_eq!(b"a", input.unread());
+    assert_eq!([4, 3], input.inner().requests.as_slice());
+    assert_eq!(2, input.inner().calls);
+    assert_eq!(ErrorKind::InvalidData, input.fill_more().unwrap_err().kind());
+    assert_eq!(2, input.inner().calls);
+    assert!(input.seek_to(SeekFrom::Start(0)).is_ok());
+    assert!(input.fill_more().expect("absolute seek should recover position"));
+    assert_eq!(b"z", input.unread());
+}
+
+#[test]
+fn test_refill_mirror_overreport_from_fill_until_retains_prior_prefix() {
+    let mut input = BufferedInput::with_capacity(scripted_mirror_refill(), 4);
+    let error = input.fill_until(4).expect_err("mirror overreport must fail");
+
+    assert_mirror_refill_error(&error, TransferProgress::AtLeast(1));
+    assert_eq!(b"a", input.unread());
+    assert_eq!([4, 3], input.inner().requests.as_slice());
+    assert_eq!(2, input.inner().calls);
+}
+
+#[test]
+fn test_refill_mirror_overreport_from_ensure_available_retains_prior_prefix() {
+    let mut input = BufferedInput::with_capacity(scripted_mirror_refill(), 4);
+    let error = input.ensure_available(4).expect_err("mirror overreport must fail");
+
+    assert_mirror_refill_error(&error, TransferProgress::AtLeast(1));
+    assert_eq!(b"a", input.unread());
+    assert_eq!([4, 3], input.inner().requests.as_slice());
+    assert_eq!(2, input.inner().calls);
+}
+
+#[test]
+fn test_refill_mirror_overreport_does_not_copy_failure_prefix_or_overwrite_sentinel() {
+    let mut input = BufferedInput::with_capacity(scripted_mirror_refill(), 4);
+    assert_eq!(1, input.read(&mut [0]).expect("first read should provide a"));
+    let mut output = [0xcc; 3];
+
+    let error = input.read(&mut output).expect_err("three-item refill should fail");
+
+    assert_mirror_refill_error(&error, TransferProgress::AtLeast(0));
+    assert_eq!([0xcc; 3], output);
+    assert!(input.unread().is_empty());
+    assert_eq!(3, input.inner().requests[1]);
+}
+
+#[test]
+fn test_refill_main_route_overreport_exposes_no_failure_step_items() {
+    let inner = ScriptedRefillInput::new([RefillStep::MainOverreport]);
+    let mut input = BufferedInput::with_capacity(inner, 4);
+
+    let error = input.fill_more().expect_err("main route overreport must fail");
+
+    assert_eq!(ErrorKind::InvalidData, error.kind());
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert!(input.unread().is_empty());
+}
+
+#[test]
+fn test_refill_legal_exact_and_at_least_progress_exposes_confirmed_prefix() {
+    for progress in [TransferProgress::Exact(1), TransferProgress::AtLeast(1)] {
+        let inner = ScriptedRefillInput::new([RefillStep::Error(progress)]);
+        let mut input = BufferedInput::with_capacity(inner, 4);
+        let error = input.fill_more().expect_err("scripted refill should fail");
+
+        assert_eq!(progress, error.progress());
+        assert_eq!(b"b", input.unread());
+        if matches!(progress, TransferProgress::AtLeast(_)) {
+            assert_eq!(ErrorKind::InvalidData, input.fill_more().unwrap_err().kind());
+            assert_eq!(1, input.inner().calls);
+        }
+    }
+}
+
 struct PrefixThenErrorInput {
     calls: usize,
 }
