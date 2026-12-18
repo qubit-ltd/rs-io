@@ -264,9 +264,14 @@ where
 
     /// Consumes this wrapper and preserves its unread buffer without I/O.
     ///
-    /// The returned input can be physically ahead of the returned buffer. To
-    /// continue the same logical stream, consume the buffer's readable window
-    /// before reading from that input.
+    /// This method performs no recovery, and the returned tuple carries no
+    /// latched diagnostic. Sequentially concatenate the returned buffer and
+    /// input only when the source position is known and the readable window is
+    /// valid. The input can be physically ahead of the buffer, so consume the
+    /// window before reading from the input. If position or continuity is
+    /// uncertain, preserve the original error and a reliable checkpoint,
+    /// establish continuity, and recover to a confirmed boundary before
+    /// resuming. Do not infer recovery from this tuple.
     ///
     /// # Returns
     ///

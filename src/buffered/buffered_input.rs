@@ -266,11 +266,16 @@ where
     /// Consumes this buffered input and returns the wrapped input object plus
     /// its buffer.
     ///
-    /// This method performs no I/O. Units that have already been read from the
+    /// This method performs no I/O or recovery, and the returned tuple carries
+    /// no latched diagnostic. Units that have already been read from the
     /// wrapped input but not consumed by this buffered input remain in the
-    /// readable window of the returned buffer. To continue the same logical
-    /// stream, consume that window before reading from the returned input,
-    /// whose physical position may already be ahead of those items.
+    /// readable window of the returned buffer. Sequentially concatenate that
+    /// window and the returned input only when the source position is known and
+    /// the window is valid; consume the window before reading from the input,
+    /// whose physical position may already be ahead of those items. If position
+    /// or continuity is uncertain, preserve the original error and a reliable
+    /// checkpoint, establish continuity, and recover to a confirmed boundary
+    /// before resuming. Do not infer recovery from this tuple.
     ///
     /// # Returns
     ///
