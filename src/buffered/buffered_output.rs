@@ -554,8 +554,10 @@ where
     /// error unchanged. A returned error with valid, fully determinate
     /// progress leaves recovery determinate, including `WriteZero/Exact(0)`;
     /// valid partial `Exact` progress consumes only its confirmed prefix. An
-    /// `AtLeast` report or uncertain nested cause makes recovery
-    /// indeterminate, even when this layer reports `Exact`. An impossible
+    /// `AtLeast` report or uncertain structured `Drain`/`Mirror` cause makes
+    /// recovery indeterminate, even when this layer reports `Exact`. `Io` and
+    /// `Flush` nodes are classified by their own progress; arbitrary I/O
+    /// payload source chains are opaque to this check. An impossible
     /// count is rejected as [`ErrorKind::InvalidData`] without consuming the
     /// reported count. Later operations return `RecoveryRequired`, inherit
     /// the latched cause's error kind, and preserve the cause structurally. If
@@ -616,9 +618,12 @@ where
     /// any suffix. Valid fully determinate progress leaves the buffered
     /// unsent suffix determinate, including `WriteZero/Exact(0)`; partial
     /// `Exact` consumes only its confirmed prefix. An `AtLeast` report or
-    /// uncertain nested cause makes recovery indeterminate, even with outer
-    /// `Exact` progress. An impossible count is rejected without consuming the
-    /// reported count. Later operations return `RecoveryRequired`, inherit the
+    /// uncertain structured `Drain`/`Mirror` cause makes recovery
+    /// indeterminate, even with outer `Exact` progress. `Io` and `Flush` nodes
+    /// are classified by their own progress; arbitrary I/O payload source
+    /// chains are opaque to this check. An impossible count is rejected
+    /// without consuming the reported count. Later operations return
+    /// `RecoveryRequired`, inherit the
     /// latched cause's error kind, and preserve the cause structurally. An
     /// unwind without a returned error is represented by a synthetic
     /// `Other/AtLeast(0)` cause. Returns `RecoveryRequired` with the latched
@@ -659,12 +664,15 @@ where
     /// # Errors
     ///
     /// Returns any I/O error produced while flushing pending items or writing a
-    /// large input directly to the wrapped writer. Flush failures include
+    /// large input directly to the wrapped writer. Drain failures include
     /// [`ErrorKind::WriteZero`] if the writer reports that zero items were
     /// written before the buffer is drained, and [`ErrorKind::InvalidData`] if
-    /// it reports more items than the requested range contained. For a large
-    /// request bypassing the buffer, `Ok(0)` also becomes `WriteZero` when more
-    /// progress is required, while the caller retains the request. Returns
+    /// it reports more items than the requested range contained. A normal
+    /// returned final flush error is wrapped as `Flush/Exact(n)`, where `n`
+    /// is the number drained by this layer before delegation; that flush-stage
+    /// progress does not replace progress nested in the structured cause. For
+    /// a large request bypassing the buffer, `Ok(0)` becomes `WriteZero` when
+    /// more progress is required, and the caller retains the request. Returns
     /// `RecoveryRequired` with the latched cause's error kind if an inner I/O
     /// operation has indeterminate recovery. If this request first drains
     /// older buffered items and that drain fails, the outer error is
@@ -719,8 +727,12 @@ where
     /// writer returns `Ok(0)` and progress is still required; that request
     /// remains with the caller rather than the recovery buffer. Returned
     /// write errors with valid fully determinate progress leave recovery
-    /// determinate; nested uncertain progress does not. An impossible count
-    /// is rejected without consuming the reported count. Later rejection is
+    /// determinate only when its structured cause tree is determinate; an
+    /// `Io` or `Flush` leaf uses its own progress, and an arbitrary I/O
+    /// payload's source chain is opaque. Nested uncertain progress does not
+    /// become determinate merely because this layer reports `Exact`. An
+    /// impossible count is rejected without consuming the reported count.
+    /// Later rejection is
     /// `RecoveryRequired`, which inherits the latched cause's error kind and
     /// preserves that cause structurally. An unwind without a returned error
     /// produces a synthetic
@@ -929,22 +941,19 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error directly returned by the wrapped writer. A valid
-    /// `Exact` progress report, including `WriteZero` with `Exact(0)` or a
-    /// partial `Exact` prefix, leaves the remaining window in `Pending`; an
-    /// `AtLeast` report makes recovery indeterminate. If the writer returns
-    /// `Ok(0)` before all buffered items are drained, the wrapper generates
-    /// [`ErrorKind::WriteZero`] with `Exact(drained)` after recording known
-    /// zero progress, so the retained suffix remains `Pending`. Returns
-    /// [`ErrorKind::InvalidData`] with `AtLeast(drained)`
-    /// if the writer reports more items than the pending range contained; this
-    /// leaves recovery indeterminate. The over-reported count is not consumed;
-    /// earlier confirmed drain progress remains consumed and is reported as
-    /// `AtLeast` because the later effect is unknown. A normally returned
-    /// wrapped flush error follows its own progress
-    /// contract and does not by itself make recovery indeterminate. The
-    /// zero-progress rule
-    /// above applies to one write transfer, not the flush stage.
+    /// Returns errors from writes to the wrapped output. A valid, fully
+    /// determinate error consumes its confirmed prefix and leaves the exact
+    /// unsent suffix in `Pending`; an `AtLeast` report or uncertain structured
+    /// `Drain`/`Mirror` cause makes recovery indeterminate. `Io` and `Flush`
+    /// cause nodes use their own progress, and arbitrary I/O payload source
+    /// chains are opaque. If the writer returns `Ok(0)` before all buffered
+    /// items are drained, the wrapper generates [`ErrorKind::WriteZero`] with
+    /// `Exact(drained)` after recording the confirmed prefix, so the remaining
+    /// suffix stays `Pending`. If the writer over-reports, the wrapper returns
+    /// [`ErrorKind::InvalidData`] with `AtLeast(drained)`: it does not consume
+    /// the invalid count, keeps earlier confirmed progress consumed, and marks
+    /// recovery indeterminate. This helper drains the buffer only; the final
+    /// wrapped flush is a separate stage with its own progress contract.
     ///
     /// # Panics
     ///
@@ -1435,7 +1444,8 @@ where
     /// errors, which report `Exact(0)` and inherit that cause's error kind. A
     /// normally returned wrapped flush error is reported as
     /// [`TransferError::Flush`] with `Exact(n)`, where `n` is the number of
-    /// items drained by this layer before the wrapped flush call.
+    /// items drained by this layer before the wrapped flush call; the wrapped
+    /// flush error and its progress remain in the structured cause.
     #[inline(always)]
     fn flush(&mut self) -> Result<()> {
         BufferedOutput::flush(self)
