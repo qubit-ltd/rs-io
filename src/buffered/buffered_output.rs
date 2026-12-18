@@ -564,8 +564,8 @@ where
     /// causes are uncertain, the shared error view retains the original
     /// diagnostic and latches recovery; later operations return
     /// `RecoveryRequired` with that cause structurally preserved. Determinacy
-    /// recurses through `Drain`, both `Mirror` branches, and
-    /// `RecoveryRequired`; `Io` and `Flush` nodes use their own progress, while
+    /// recurses through `Drain` and both `Mirror` branches; `RecoveryRequired`
+    /// is indeterminate. `Io` and `Flush` nodes use their own progress, while
     /// ordinary I/O payload source chains are opaque. A successful count or
     /// failed-error progress beyond the direct request is normalized to
     /// `InvalidData/AtLeast(0)` and latches indeterminate recovery. A normally
