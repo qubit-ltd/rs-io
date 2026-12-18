@@ -460,8 +460,9 @@ where
     /// [`ErrorKind::UnexpectedEof`], also leave already readable items in the
     /// window. If an earlier refill succeeded before a later refill fails, the
     /// returned error includes that successful progress and any valid prefix
-    /// reported by the failing read. A zero request is already satisfied and performs no refill;
-    /// the same is true when the unread window already contains `count` items.
+    /// reported by the failing read. A zero request is already satisfied and
+    /// performs no refill; the same is true when the unread window already
+    /// contains `count` items.
     ///
     /// # Errors
     ///

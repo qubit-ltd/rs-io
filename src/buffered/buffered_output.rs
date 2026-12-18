@@ -688,11 +688,11 @@ where
     /// request is normalized to `InvalidData/AtLeast(n)`, where `n` is the
     /// prefix already confirmed by this operation, and latches indeterminate
     /// recovery. This method does not call [`Self::flush`]; final flush errors
-    /// are returned by that method. Returns `RecoveryRequired` with the latched cause's error kind if an inner I/O
-    /// operation has indeterminate recovery. If this request first drains
-    /// older buffered items and that drain fails, the outer error is
-    /// `Drain/Exact(0)` for this request; the nested cause retains progress
-    /// made while draining the old window.
+    /// are returned by that method. Returns `RecoveryRequired` with the latched
+    /// cause's error kind if an inner I/O operation has indeterminate recovery.
+    /// If this request first drains older buffered items and that drain fails,
+    /// the outer error is `Drain/Exact(0)` for this request; the nested cause
+    /// retains progress made while draining the old window.
     ///
     /// # Panics
     ///
@@ -805,10 +805,9 @@ where
         let result = Output::flush(&mut self.inner);
         self.recovery_indeterminate = false;
         self.recovery_cause = None;
-        result
-            .map_err(|error| {
-                TransferError::flush_with_diagnostic(error, TransferProgress::Exact(delivered), false, false)
-            })
+        result.map_err(|error| {
+            TransferError::flush_with_diagnostic(error, TransferProgress::Exact(delivered), false, false)
+        })
     }
 
     /// Returns the logical output position without flushing pending items.

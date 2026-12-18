@@ -609,16 +609,16 @@ fn test_named_flush_preserves_raw_io_leaf_for_empty_and_drained_buffers() {
         let mut current: Option<&(dyn StdError + 'static)> = Some(&error);
         let mut leaf = None;
         while let Some(cause) = current {
-            if let Some(transfer) = cause.downcast_ref::<TransferError>() {
-                if let TransferError::Io { cause, progress } = transfer {
-                    assert_eq!(TransferProgress::Exact(0), *progress);
-                    leaf = Some(cause);
-                }
+            if let Some(TransferError::Io { cause, progress }) = cause.downcast_ref::<TransferError>() {
+                assert_eq!(TransferProgress::Exact(0), *progress);
+                leaf = Some(cause);
             }
             current = cause.source();
         }
         let leaf = leaf.expect("source chain should retain the typed terminal I/O leaf");
-        let raw = error.raw_io_error().expect("outer error should expose terminal I/O leaf");
+        let raw = error
+            .raw_io_error()
+            .expect("outer error should expose terminal I/O leaf");
         assert_eq!(Some(13), raw.raw_os_error());
         assert!(std::ptr::eq(raw, leaf));
         assert_eq!(expected_writes, output.inner().writes);
