@@ -397,9 +397,10 @@ fn main() -> TransferResult<()> {
 # fn main() {}
 ```
 
-`digest_all` reads from the current position using a fixed-size buffer and ends
-this digest call at the first `Ok(0)`. An input that can be temporarily empty
-must have the requested range made readable before the call. It fingerprints
+`digest_all` reads from the current position using a fixed-size, nonempty
+buffer and ends this digest call when that read first returns `Ok(0)`. An input
+that can be temporarily empty must have the requested range made readable
+before the call. It fingerprints
 the entire original input only when started at its beginning. It retries only
 a direct I/O `Interrupted/Exact(0)` error whose source chain can be fully
 checked within a bounded scan and contains no structured `RecoveryRequired`;

@@ -29,8 +29,8 @@
 //! [`AsyncBufferedInput`], and [`AsyncBufferedOutput`]. Limit, counting, and
 //! checksum wrappers are available for both operation modes. The optional
 //! `digest` feature adds fixed-output content digests and helpers that read
-//! byte inputs through the first `Ok(0)` result. Binary and text codecs remain
-//! in sibling crates.
+//! from the current position until a nonempty read returns the first `Ok(0)`.
+//! Binary and text codecs remain in sibling crates.
 //! Buffered refill operations stop on the first read for a nonempty request
 //! that returns zero; this reports no data for that call and may be temporary,
 //! so it does not prove permanent EOF.
