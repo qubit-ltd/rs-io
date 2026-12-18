@@ -1957,6 +1957,29 @@ fn test_fill_until_returns_read_error() {
 }
 
 #[test]
+fn test_ensure_available_preserves_window_on_direct_unexpected_eof() {
+    let reader = ScriptedReader::new(vec![
+        ReadStep::Data(b"ab".to_vec()),
+        ReadStep::Error(ErrorKind::UnexpectedEof, "direct unexpected eof"),
+    ]);
+    let mut input = BufferedInput::with_capacity(reader, 4);
+
+    let error = input
+        .ensure_available(3)
+        .expect_err("direct UnexpectedEof should be returned");
+
+    assert_eq!(ErrorKind::UnexpectedEof, error.kind());
+    assert_eq!(
+        "direct unexpected eof",
+        error
+            .raw_io_error()
+            .expect("wrapped input error should be preserved")
+            .to_string()
+    );
+    assert_eq!(b"ab", input.unread());
+}
+
+#[test]
 fn test_fill_until_rejects_count_exceeding_capacity() {
     let cursor = Cursor::new(b"abc".to_vec());
     let mut input = BufferedInput::with_capacity(cursor, 4);
