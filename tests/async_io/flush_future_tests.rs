@@ -113,6 +113,7 @@ struct ShortThenZeroFlushOutput {
 
 struct AcceptThenUnknownOutput {
     calls: usize,
+    flush_calls: usize,
     written: Vec<u8>,
     flush_error: Option<TransferError>,
     unknown_write: bool,
@@ -143,6 +144,7 @@ impl AsyncOutput for AcceptThenUnknownOutput {
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
         let this = self.get_mut();
+        this.flush_calls += 1;
         match this.flush_error.take() {
             Some(error) => Poll::Ready(Err(error)),
             None => Poll::Ready(Ok(())),
@@ -344,6 +346,7 @@ fn test_nested_flush_future_counts_delivered_batch_once() {
 fn test_nested_flush_drain_failure_reports_deepest_uncertain_layer() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: None,
         unknown_write: true,
@@ -368,9 +371,48 @@ fn test_nested_flush_drain_failure_reports_deepest_uncertain_layer() {
 }
 
 #[test]
+fn test_named_flush_inline_old_window_uncertainty_preserves_layer_diagnostics() {
+    let bottom = AcceptThenUnknownOutput {
+        calls: 0,
+        flush_calls: 0,
+        written: Vec::new(),
+        flush_error: None,
+        unknown_write: true,
+    };
+    let inner = AsyncBufferedOutput::with_capacity(bottom, 4);
+    let mut output = AsyncBufferedOutput::with_capacity(inner, 8);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(Pin::new(output.inner_mut()).poll_write(&mut cx, b"xy"), Poll::Ready(Ok(2))));
+    assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+
+    let mut future = FlushFuture::new(Pin::new(&mut output));
+    let error = match Future::poll(Pin::new(&mut future), &mut cx) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("named flush should report inline old-window uncertainty: {other:?}"),
+    };
+    assert_eq!(TransferProgress::AtLeast(0), error.progress());
+    assert_eq!(b"abc", output.pending());
+    assert_eq!(b"y", output.inner().pending());
+    assert_eq!(b"x", output.inner().inner().written.as_slice());
+    assert_eq!(1, output.inner().inner().calls);
+    assert_eq!(0, output.inner().inner().flush_calls);
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut drain_progress = Vec::new();
+    while let Some(cause) = current {
+        if let Some(transfer) = cause.downcast_ref::<TransferError>() {
+            drain_progress.push(transfer.progress());
+        }
+        current = cause.source();
+    }
+    assert!(drain_progress.contains(&TransferProgress::Exact(0)), "{drain_progress:?}");
+    assert!(drain_progress.contains(&TransferProgress::AtLeast(1)), "{drain_progress:?}");
+}
+
+#[test]
 fn test_nested_flush_same_numeric_progress_uses_deepest_layer_certainty() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: None,
         unknown_write: true,
@@ -399,6 +441,7 @@ fn test_nested_flush_same_numeric_progress_uses_deepest_layer_certainty() {
 fn test_nested_flush_final_zero_progress_retains_completed_inner_buffer() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: Some(TransferError::flush(
             Error::other("terminal flush failed"),
@@ -429,6 +472,7 @@ fn test_nested_flush_final_zero_progress_retains_completed_inner_buffer() {
 fn test_nested_flush_final_at_least_zero_retains_completed_inner_buffer() {
     let bottom = AcceptThenUnknownOutput {
         calls: 0,
+        flush_calls: 0,
         written: Vec::new(),
         flush_error: Some(TransferError::flush(
             Error::other("terminal flush effect uncertain"),
@@ -661,6 +705,34 @@ fn test_manual_flush_composition_overflow_preserves_lower_bound() {
         TransferProgress::AtLeast(usize::MAX),
         failure.flush_progress_after_drain(usize::MAX)
     );
+}
+
+#[test]
+fn test_three_layer_manual_flush_composition_uses_deepest_overlapping_progress() {
+    for (inner_progress, expected) in [
+        (TransferProgress::Exact(1), TransferProgress::Exact(1)),
+        (TransferProgress::AtLeast(1), TransferProgress::AtLeast(1)),
+    ] {
+        let bottom = PublicFlushBuffer {
+            pending: Vec::new(),
+            written: Vec::new(),
+            flush_progress: inner_progress,
+        };
+        let middle = AsyncBufferedOutput::with_capacity(bottom, 8);
+        let mut output = AsyncBufferedOutput::with_capacity(middle, 8);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+        let mut delivered = 0;
+        assert!(matches!(Pin::new(&mut output).poll_drain_buffer(&mut cx, &mut delivered), Poll::Ready(Ok(()))));
+        assert_eq!(3, delivered);
+        let error = match Pin::new(&mut output).poll_flush(&mut cx) {
+            Poll::Ready(Err(error)) => error,
+            other => panic!("nested manual flush should fail: {other:?}"),
+        };
+        assert_eq!(expected, error.flush_progress_after_drain(delivered));
+        assert_eq!(b"a", output.inner().inner().written.as_slice());
+        assert_eq!(b"bc", output.inner().inner().pending.as_slice());
+    }
 }
 
 struct HookThenReportedProgressFlush {

@@ -755,7 +755,7 @@ where
                 }
                 Poll::Ready(Err(error)) => {
                     state.deepest_delivered = state.delivered;
-                    state.failure_uncertain = matches!(error.progress(), TransferProgress::AtLeast(_));
+                    state.failure_uncertain = !async_error_is_determinate(&error);
                     let progress = error.progress();
                     return Poll::Ready(Err(TransferError::drain(error, progress)));
                 }
