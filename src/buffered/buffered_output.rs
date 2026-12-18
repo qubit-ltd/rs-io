@@ -100,8 +100,11 @@ fn is_fully_determinate(error: &TransferError) -> bool {
 /// indeterminate inner write.
 ///
 /// A nonempty drain that receives `Ok(0)` returns `WriteZero` after recording
-/// the exact successful prefix, so the remaining window stays determinate. A
-/// valid error with `Exact(n)` progress also leaves a determinate suffix only
+/// the exact successful prefix, so the remaining window stays determinate.
+/// Before consuming a prefix from a failed write, both primary and mirrored
+/// progress counts must be within that write's requested range; if either
+/// route over-reports, no prefix is consumed. A valid error with `Exact(n)`
+/// progress also leaves a determinate suffix only
 /// when the complete structured transfer error is determinate. This check
 /// recurses through `Drain` and both `Mirror` branches, and treats
 /// `RecoveryRequired` as indeterminate. For `Io` and `Flush`, it examines the
@@ -402,8 +405,11 @@ where
     ///
     /// Returns the wrapped output and the recovery state holding items in
     /// logical write order. A valid in-range `Exact` count identifies the
-    /// confirmed prefix and removes it from the retained buffer. After a failed
-    /// write, the retained suffix is `Pending` only when the complete structured
+    /// confirmed prefix and removes it from the retained buffer after both
+    /// primary and mirrored counts have been validated against the full
+    /// request. If either count is invalid, no prefix is consumed and the
+    /// entire window is `Indeterminate`. After a failed write, the retained
+    /// suffix is `Pending` only when the complete structured
     /// transfer error is determinate, including every nested drain or mirror
     /// cause. An exact outer count alone is not enough: in a two-layer example,
     /// the terminal may have written `ab` while the outer request reports

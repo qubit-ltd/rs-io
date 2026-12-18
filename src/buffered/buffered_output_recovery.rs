@@ -8,8 +8,9 @@
 
 use crate::Buffer;
 
-/// Describes the recovery status of items retained by a synchronous buffered
-/// output.
+/// Describes the recovery status of items retained by a buffered output.
+/// The state distinction applies to both synchronous and asynchronous buffered
+/// outputs; the unwind and panic behavior differs by implementation.
 ///
 /// `Pending` contains items not reported as written when every inner write
 /// returned a determinate result. A valid in-range `Exact` count identifies
@@ -38,9 +39,10 @@ use crate::Buffer;
 /// `RecoveryRequired` is indeterminate, while `Io` and `Flush` leaves are
 /// classified by their own progress.
 ///
-/// `Indeterminate` means an underlying write, flush, position query, or seek
-/// unwound; a write returned an error without reporting its exact accepted
-/// prefix; or a write reported an impossible count. The call may have produced
+/// For synchronous buffered output, `Indeterminate` means an underlying
+/// write, flush, position query, or seek unwound; a write returned an error
+/// without reporting its exact accepted prefix; or a write reported an
+/// impossible count. The call may have produced
 /// external effects that cannot be matched to the retained buffer. A normally
 /// returned flush, position query, or seek error does not itself change this
 /// status, though an ordinary seek first drains pending items. `Current(0)`
