@@ -180,10 +180,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 操作 | 成功结果与结束条件 |
 | --- | --- |
 | `read` | 单次读取，返回实际元素数；非空请求返回 0 表示本次暂无数据或已到 EOF，不能证明永久 EOF |
-| `read_fully` | 重复读取直到填满或某次读取返回 0；返回已读取数量，只重试直接 I/O 的零进度 `Interrupted` |
+| `read_fully` | 重复读取直到填满或某次读取返回 0；只在直接 I/O 的 `Interrupted/Exact(0)` 原因链能在有界扫描中完整检查且不含结构化 `RecoveryRequired` 时重试 |
 | `read_exactly` | 必须填满；未填满时某次读取返回 0，则返回 `UnexpectedEof` |
 | `write` | 单次写入，返回实际接纳数量，可能短写 |
-| `write_fully` | 重复写入直到全部接纳；只重试直接 I/O 的零进度 `Interrupted`，零进展返回 `WriteZero` |
+| `write_fully` | 重复写入直到全部接纳；只在直接 I/O 的 `Interrupted/Exact(0)` 原因链能在有界扫描中完整检查且不含结构化 `RecoveryRequired` 时重试；零进展返回 `WriteZero` |
 | `flush` | 请求输出实现完成其刷新职责，须检查结果 |
 
 非空请求的一次读取返回 0，只表示本次没有数据或流已到末尾；零进度也可能只是暂时的，不能证明永久 EOF。空请求返回 0 同样不能确定 EOF。聚合读取遇到 0 就停止：`read_fully` 返回已读取数量；若目标尚未填满，`read_exactly` 返回 `UnexpectedEof`。读取后只处理 `buffer[..n]`，不要把未填充的尾部当作有效元素。聚合方法返回错误时，前面的读取或写入可能已发生；错误不会自动恢复流位置，也不会提供事务回滚。
@@ -554,13 +554,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | 方法 | 行为 |
 | --- | --- |
-| `DigestInput::<_, D>::digest_all(&mut input)` | 创建新算法状态，从当前位置读取到 EOF；输入所有权保留在调用方 |
+| `DigestInput::<_, D>::digest_all(&mut input)` | 创建新算法状态，从当前位置读取至首次 `Ok(0)`；输入所有权保留在调用方 |
 | `new(inner, hasher)` | 保留传入算法的初始状态，随正常读写累计 |
 | `digest()` | 克隆并终结状态副本，得到快照后仍可继续传输；要求 `D: Clone` |
 | `finalize()` | 消费包装器，返回 `(inner, digest)` |
 | `into_parts()` | 返回 `(inner, hasher)`，供调用方继续计算 |
 
-`digest_all` 使用固定 16 KiB 读缓冲，不将整个输入载入内存，也无须先根据 `is_buffered()` 再包一层。要计算完整原始输入的指纹，应从输入起点调用。读取返回 0 时，本次摘要计算结束；若输入可能暂时无数据，调用方须确保所需范围可读后再调用。它只重试直接 I/O 的 `Interrupted/Exact(0)`，并保留此前成功读取的前缀和摘要状态。部分或不确定的中断及其他读取错误不会返回部分摘要，也不会回退已消费的位置；再次调用会从当前输入位置开始创建新的摘要状态。
+`digest_all` 使用固定 16 KiB 读缓冲，不将整个输入载入内存，也无须先根据 `is_buffered()` 再包一层。它从当前位置读取至首次 `Ok(0)`；若输入可能暂时为空，调用方须确保所需范围可读后再调用。要计算完整原始输入的指纹，应从输入起点调用。它只重试直接 I/O 的 `Interrupted/Exact(0)`，且原因链必须能在有界扫描中完整检查并且不含结构化 `RecoveryRequired`。若扫描未完成或遇到恢复拒绝，则返回原错误。符合条件的重试会保留此前成功读取的前缀和摘要状态。其他错误不会返回部分摘要，也不会回退已消费的位置；再次调用会从当前输入位置开始创建新的摘要状态。
 
 校验和与摘要包装器累计已确认的字节前缀。同步写入失败若报告 `Exact(2)`，返回错误前仍会把确认的两个字节计入摘要；`AtLeast(2)` 则计入已确认下界，但后缀效果仍未知。符合合同的单次异步 poll 错误报告 `Exact(0)`，不增加字节；`Pending` 也不增加字节。若 poll 覆写在错误时报告正进度，库会将其规范化为 `InvalidData` 和 `AtLeast(0)`，因为该轮副作用不确定。多轮操作仍可报告此前成功 poll 确认的前缀；若失败 poll 的效果未知，累计进度为 `AtLeast`，其后缀须先核对。`inner_mut()` 绕过跟踪，`hasher_mut()` 直接改变算法状态。跟踪状态不确定时，检查 `into_parts_with_recovery()`，并先核对流和算法状态再继续。
 
@@ -963,7 +963,7 @@ assert_eq!(b"ok", output.as_ref().get_ref().pending());
 
 ### 从同步适配器开始
 
-同步聚合操作只重试直接 I/O 返回且进度为 `Exact(0)` 的 `Interrupted`，缓冲 refill/drain 与 `digest_all` 也遵循此规则。若中断报告已确认的部分前缀或不确定效果（`AtLeast`），错误会返回调用方；检查进度并先核对再重试。每次被重试的 primitive 调用都不得有已确认传输。若 primitive 已传输合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作之后即使返回错误，也不会撤销此前成功调用的效果。领域错误若已有副作用或副作用不确定，不应为了触发重试而映射成可重试的 `Interrupted`。此同步规则不同于异步 trait；异步实现必须内部处理 `Interrupted`，不能向外返回。
+同步聚合操作只重试直接 I/O 返回、进度为 `Exact(0)`，且原因链可在有界扫描中完整检查并且不含结构化 `RecoveryRequired` 的 `Interrupted`；缓冲 refill/drain 与 `digest_all` 也遵循此规则。原因链扫描未完成或遇到恢复拒绝时返回原错误。若中断报告已确认的部分前缀或不确定效果（`AtLeast`），错误会返回调用方；检查进度并先核对再重试。每次被重试的 primitive 调用都不得有已确认传输。若 primitive 已传输合法前缀，应先返回 `Ok(n)`，再由后续调用报告错误。聚合操作之后即使返回错误，也不会撤销此前成功调用的效果。领域错误若已有副作用或副作用不确定，不应为了触发重试而映射成可重试的 `Interrupted`。此同步规则不同于异步 trait；异步实现必须内部处理 `Interrupted`，不能向外返回。
 
 第 2 章给出了完整的 `Records<T>`、`Collected<T>` 实现。它们使用 `T: Clone` 是自身的复制策略，不是核心 trait 的统一要求。实现输入需要 `type Item` 与 `read_unchecked`；实现输出需要 `type Item`、`write_unchecked` 和 `flush`。
 

@@ -183,8 +183,8 @@ where
         }
     }
 
-    /// Reads an input to EOF and computes a fresh digest of its remaining
-    /// bytes.
+    /// Reads from the input's current position through the first `Ok(0)` and
+    /// computes a fresh digest of the bytes returned by those reads.
     ///
     /// Starts at the current input position with a new algorithm state. Uses a
     /// fixed-size buffer for bulk reads, whether or not the input is buffered.
@@ -192,7 +192,8 @@ where
     ///
     /// # Parameters
     ///
-    /// - `input`: Byte input to consume from its current position to EOF.
+    /// - `input`: Byte input to consume from its current position until a read
+    ///   returns `Ok(0)`.
     ///
     /// # Returns
     ///
@@ -201,17 +202,24 @@ where
     ///
     /// # Errors
     ///
-    /// Retries a zero-progress [`std::io::ErrorKind::Interrupted`] error.
-    /// Returns any other input error, or [`std::io::ErrorKind::InvalidData`]
-    /// if the input reports more bytes than the buffer can hold. The returned
-    /// error's progress includes confirmed bytes from earlier reads and from
-    /// the failed read: [`TransferProgress::Exact`] reports an exact prefix,
-    /// while [`TransferProgress::AtLeast`] reports only a confirmed lower
-    /// bound. Bytes already consumed are not rewound, and no partial digest is
+    /// Retries only a direct I/O [`std::io::ErrorKind::Interrupted`] error with
+    /// [`TransferProgress::Exact(0)`], and only when its source chain can be
+    /// fully checked within the bounded scan without finding a structured
+    /// [`TransferError::RecoveryRequired`]. If the chain cannot be fully
+    /// scan cannot finish, or contains a recovery refusal, the
+    /// original error is returned. Returns any other input error, or
+    /// [`std::io::ErrorKind::InvalidData`] if the input reports more bytes than
+    /// the buffer can hold. The returned error's progress includes confirmed
+    /// bytes from earlier reads and from the failed read:
+    /// [`TransferProgress::Exact`] reports an exact prefix, while
+    /// [`TransferProgress::AtLeast`] reports only a confirmed lower bound.
+    /// Bytes already consumed are not rewound, and no partial digest is
     /// returned on error. The input remains with the caller, who must
     /// reconcile its position using the reported progress before reusing it;
     /// this helper does not create a wrapper recovery latch or return wrapper
-    /// parts.
+    /// parts. A temporary empty read ends this digest call, so callers whose
+    /// input may be temporarily short must ensure the requested range is
+    /// readable before calling.
     ///
     /// This associated helper requires a sized input type. For a byte-input
     /// trait object, wrap its mutable reference in [`crate::InputRef`] and pass

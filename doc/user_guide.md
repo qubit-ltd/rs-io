@@ -180,10 +180,10 @@ The repository also provides a shorter [typed-record example](../examples/typed_
 | Operation | Successful result and stopping condition |
 | --- | --- |
 | `read` | One read; returns the actual count. Zero on a nonempty request means no data now or EOF; it does not establish permanent EOF |
-| `read_fully` | Repeats until the slice is full or one read returns zero; returns the count and retries direct zero-progress `Interrupted` I/O errors |
+| `read_fully` | Repeats until the slice is full or one read returns zero; retries direct I/O `Interrupted/Exact(0)` errors only when their source chains can be fully checked within a bounded scan and contain no structured `RecoveryRequired` |
 | `read_exactly` | Must fill the slice; if a read returns zero before it is full, returns `UnexpectedEof` |
 | `write` | One write; returns the accepted count and may be short |
-| `write_fully` | Repeats until all items are accepted; retries direct zero-progress `Interrupted` I/O errors and returns `WriteZero` on zero progress |
+| `write_fully` | Repeats until all items are accepted; retries direct I/O `Interrupted/Exact(0)` errors only when their source chains can be fully checked within a bounded scan and contain no structured `RecoveryRequired`; returns `WriteZero` on zero progress |
 | `flush` | Requests the output implementation's flushing behavior; check its result |
 
 A zero result from one read on a nonempty request means only that this call had no data or reached the end; it can be temporary and does not promise permanent EOF. A zero result for an empty request also cannot establish EOF. Aggregators stop when a read returns zero: `read_fully` returns the count already read, and `read_exactly` returns `UnexpectedEof` if the destination is still short. Process only `buffer[..n]` after reading; remaining slots are not valid input. Aggregates may have transferred a prefix before returning an error, and errors do not restore positions or roll back transfers.
@@ -568,13 +568,13 @@ Choose a method according to the data you want to cover:
 
 | Method | Behavior |
 | --- | --- |
-| `DigestInput::<_, D>::digest_all(&mut input)` | Creates fresh algorithm state and reads from the current position to EOF; the caller retains input ownership |
+| `DigestInput::<_, D>::digest_all(&mut input)` | Creates fresh algorithm state and reads from the current position through the first `Ok(0)`; the caller retains input ownership |
 | `new(inner, hasher)` | Preserves supplied initial state and accumulates during ordinary transfers |
 | `digest()` | Clones and finalizes a snapshot, allowing transfers to continue; requires `D: Clone` |
 | `finalize()` | Consumes the wrapper and returns `(inner, digest)` |
 | `into_parts()` | Returns `(inner, hasher)` for continued computation |
 
-`digest_all` uses a fixed 16 KiB read buffer rather than retaining the entire input, and does not require another wrapper based on `is_buffered()`. Start at the beginning to fingerprint the full original input. It ends this digest when a read returns zero; for an input that can be temporarily empty, the caller must ensure the needed range is available before calling. It retries only direct I/O `Interrupted/Exact(0)`, preserving the hasher state and any successfully read prefix. Partial or uncertain interruptions, and other read errors, return no partial digest and do not rewind consumed input; a fresh call starts a new digest from the input's current position.
+`digest_all` uses a fixed 16 KiB read buffer rather than retaining the entire input, and does not require another wrapper based on `is_buffered()`. It reads from the current position through the first `Ok(0)`; for an input that can be temporarily empty, the caller must ensure the needed range is readable before calling. Start at the beginning to fingerprint the full original input. It retries only a direct I/O `Interrupted/Exact(0)` error whose source chain can be fully checked within a bounded scan and contains no structured `RecoveryRequired`. If the scan cannot finish or contains a recovery refusal, the original error is returned. Eligible retries preserve the hasher state and successfully read prefix. Other errors return no partial digest and do not rewind consumed input; a fresh call starts a new digest from the input's current position.
 
 Checksum and digest wrappers track confirmed byte prefixes. For synchronous operations, a failed write reporting `Exact(2)` adds those two confirmed bytes before returning; `AtLeast(2)` adds the confirmed lower bound but leaves the suffix effect unknown. One compliant async poll error reports `Exact(0)` and adds no bytes; `Pending` also adds no bytes. If a poll override reports positive progress with an error, the library normalizes it to `InvalidData` with `AtLeast(0)`, because that poll’s effects are uncertain. A multi-poll operation can still report the prefix confirmed by earlier successful polls, with `AtLeast` marking the failing poll’s unknown suffix. `inner_mut()` bypasses tracking; `hasher_mut()` directly changes algorithm state. If tracking becomes uncertain, inspect `into_parts_with_recovery()` and reconcile the stream and hasher before continuing.
 
@@ -978,7 +978,7 @@ Explicitly call `flush_async` on async output, and use `close_async` according t
 
 ### Start with synchronous adapters
 
-Synchronous aggregators retry only a direct I/O `Interrupted` error that reports `Exact(0)`, including buffered refill/drain paths and `digest_all`. If an interruption reports a confirmed partial prefix or uncertain effects (`AtLeast`), it is returned to the caller; inspect its progress and reconcile before retrying. Each retried primitive call must have made no confirmed transfer. If a primitive transferred a valid prefix, return that success first and report any later error on a subsequent call. An aggregate that later returns an error does not undo earlier successful calls. Do not map a domain error with applied or uncertain side effects to retryable `Interrupted` merely to trigger a retry. This synchronous rule is distinct from async traits, where `Interrupted` must be handled internally and must not cross the async boundary.
+Synchronous aggregators retry only a direct I/O `Interrupted` error that reports `Exact(0)` and whose source chain can be fully checked within a bounded scan without a structured `RecoveryRequired`, including buffered refill/drain paths and `digest_all`. An incomplete scan or recovery refusal returns the original error. If an interruption reports a confirmed partial prefix or uncertain effects (`AtLeast`), it is returned to the caller; inspect its progress and reconcile before retrying. Each retried primitive call must have made no confirmed transfer. If a primitive transferred a valid prefix, return that success first and report any later error on a subsequent call. An aggregate that later returns an error does not undo earlier successful calls. Do not map a domain error with applied or uncertain side effects to retryable `Interrupted` merely to trigger a retry. This synchronous rule is distinct from async traits, where `Interrupted` must be handled internally and must not cross the async boundary.
 
 Chapter 2 contains complete `Records<T>` and `Collected<T>` implementations. Their `T: Clone` bounds reflect their copying strategy, not a universal core-trait requirement. Input implementors provide `type Item` and `read_unchecked`; output implementors provide `type Item`, `write_unchecked`, and `flush`.
 

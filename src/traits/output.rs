@@ -170,8 +170,12 @@ pub trait Output {
     /// Returns the structured transfer error reported by the implementation.
     /// The error carries this call's confirmed progress. Aggregate methods add
     /// their earlier successful prefix before returning a later failure.
-    /// Interrupted errors are retried only when they explicitly confirm zero
-    /// progress.
+    /// Aggregate output methods retry only direct I/O
+    /// [`Interrupted`](ErrorKind::Interrupted) errors with
+    /// [`TransferProgress::Exact(0)`] whose source chains can be fully checked
+    /// within the bounded scan without a structured
+    /// [`TransferError::RecoveryRequired`]. An incomplete source-chain scan or
+    /// recovery refusal returns the original error.
     ///
     /// # Safety
     ///
@@ -218,8 +222,9 @@ pub trait Output {
     /// Writes all items from an indexed input range.
     ///
     /// This method repeatedly calls [`Output::write_unchecked`] until all
-    /// `count` items are accepted. Interrupted writes are retried. A zero
-    /// progress report before the range is complete is converted to
+    /// `count` items are accepted. Eligible interrupted writes are retried
+    /// under the [`Output::write_unchecked`] retry contract. A zero progress
+    /// report before the range is complete is converted to
     /// [`ErrorKind::WriteZero`].
     ///
     /// # Parameters

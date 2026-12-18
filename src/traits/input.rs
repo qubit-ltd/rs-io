@@ -136,8 +136,11 @@ pub trait Input {
     /// Returns the structured transfer error reported by the implementation.
     /// The error carries this call's confirmed progress. Aggregate methods add
     /// their earlier successful prefix before returning a later failure.
-    /// Interrupted errors are retried only when they explicitly confirm zero
-    /// progress.
+    /// Aggregate methods retry only direct I/O [`Interrupted`](ErrorKind::Interrupted)
+    /// errors with [`TransferProgress::Exact(0)`] whose source chains can be
+    /// fully checked within the bounded scan without a structured
+    /// [`TransferError::RecoveryRequired`]. An incomplete source-chain scan or
+    /// recovery refusal returns the original error.
     ///
     /// # Safety
     ///
@@ -181,8 +184,12 @@ pub trait Input {
     /// Reads items into an indexed output range until it is full or EOF is
     /// reached.
     ///
-    /// This method retries interrupted reads and treats EOF as a successful
-    /// partial result.
+    /// This method retries only direct I/O [`Interrupted`](ErrorKind::Interrupted)
+    /// errors with [`TransferProgress::Exact(0)`] whose source chains can be
+    /// fully checked within the bounded scan without a structured
+    /// [`TransferError::RecoveryRequired`]. An incomplete source-chain scan or
+    /// recovery refusal returns the original error. It treats the first
+    /// `Ok(0)` as a successful partial result.
     ///
     /// # Parameters
     ///
@@ -196,10 +203,10 @@ pub trait Input {
     ///
     /// # Errors
     ///
-    /// Returns the first input error not proving zero-progress interruption.
-    /// Its progress includes any prefix read earlier in this call. Returns
-    /// [`ErrorKind::InvalidData`] if the implementation reports more items
-    /// than requested.
+    /// Returns the first input error that does not meet the retry condition
+    /// above. Its progress includes any prefix read earlier in this call.
+    /// Returns [`ErrorKind::InvalidData`] if the implementation reports more
+    /// items than requested.
     ///
     /// # Panics
     ///

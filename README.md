@@ -397,17 +397,24 @@ fn main() -> TransferResult<()> {
 # fn main() {}
 ```
 
-`digest_all` reads from the current position to EOF using a fixed-size buffer;
-it fingerprints the entire original input only when started at its beginning.
+`digest_all` reads from the current position using a fixed-size buffer and ends
+this digest call at the first `Ok(0)`. An input that can be temporarily empty
+must have the requested range made readable before the call. It fingerprints
+the entire original input only when started at its beginning. It retries only
+a direct I/O `Interrupted/Exact(0)` error whose source chain can be fully
+checked within a bounded scan and contains no structured `RecoveryRequired`;
+an incomplete scan or recovery refusal returns the original error. Other read
+errors return no partial digest, and consumed bytes are not rewound.
 Synchronous digest and checksum wrappers add confirmed `Exact` or `AtLeast`
 prefixes before returning an error; an unknown suffix must be reconciled before
 retry. A compliant single async poll error has `Exact(0)` progress; an invalid
 positive report is normalized to `InvalidData`/`AtLeast(0)`. A multi-poll
 operation includes prefixes from earlier successful polls, while `Pending` adds
 no progress.
-An `Interrupted` read is retried without losing the digest accumulated from
-earlier reads. Other read errors are returned without a partial digest, and the
-input remains at the position already reached.
+Eligible interrupted reads are retried without losing the digest accumulated
+from earlier reads. A temporary empty read ends the call. On any returned
+error, no partial digest is returned and the input remains at the position
+already reached.
 For incremental tracking, wrap a byte stream with `DigestInput::new` or
 `DigestOutput::new`. Algorithms must use the compatible `digest` 0.11 interface;
 Qubit IO does not choose the algorithm for the application.
@@ -517,7 +524,7 @@ abstraction such as [qubit-fs](https://github.com/qubit-ltd/rs-fs).
 | Feature | Enables |
 | --- | --- |
 | Default: none | Core synchronous and asynchronous traits, buffering, standard I/O integration, and wrappers other than digests |
-| `digest` | Synchronous/asynchronous content digest wrappers and read-to-EOF digest helpers |
+| `digest` | Synchronous/asynchronous content digest wrappers and digest helpers, including `DigestInput::digest_all` |
 | `tokio` | Bidirectional Tokio byte I/O adapters |
 | `futures-io` | Bidirectional futures-io byte I/O adapters |
 
