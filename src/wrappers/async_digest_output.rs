@@ -148,7 +148,7 @@ where
         // SAFETY: The pinned wrapper keeps `inner` at a stable address.
         unsafe { Pin::new_unchecked(&mut this.inner) }
             .poll_close(cx)
-            .map(|result| result.map_err(normalize_async_transfer_error))
+            .map(|result| result.map_err(normalize_async_poll_error))
     }
 }
 
