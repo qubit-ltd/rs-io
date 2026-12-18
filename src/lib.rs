@@ -30,6 +30,8 @@
 //! checksum wrappers are available for both operation modes. The optional
 //! `digest` feature adds fixed-output content digests and helpers that read
 //! byte inputs to EOF. Binary and text codecs remain in sibling crates.
+//! Buffered refill operations stop on the first nonempty read that returns
+//! zero; this reports no data for that call and does not prove permanent EOF.
 //!
 //! The concrete trait definitions and wrapper types live in dedicated modules
 //! and are re-exported from the crate root for ergonomic use.

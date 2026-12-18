@@ -482,8 +482,9 @@ where
     /// Ensures that at least `count` unread items are available.
     ///
     /// Unlike [`Self::fill_until`], this method treats a zero read before the
-    /// requested item count as [`ErrorKind::UnexpectedEof`]. Any partial items
-    /// buffered before a zero read are consumed so callers observe the same
+    /// requested item count as [`ErrorKind::UnexpectedEof`]. A zero read can
+    /// mean temporary unavailability as well as EOF. Any partial items buffered
+    /// before that zero read are consumed so callers observe the same
     /// logical position as a failed exact read. A request larger than capacity
     /// leaves the unread window unchanged. Errors returned directly by the
     /// wrapped input, including [`ErrorKind::UnexpectedEof`], preserve readable

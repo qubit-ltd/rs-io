@@ -606,8 +606,10 @@ where
     /// input directly. Draining converts an underlying `Ok(0)` into
     /// [`ErrorKind::WriteZero`] and an impossible count into
     /// [`ErrorKind::InvalidData`]. Direct writes return an underlying error
-    /// unchanged. A direct large write is not stored in the recovery buffer;
-    /// the caller retains its source slice and uses returned progress to select
+    /// unchanged, and a direct `Ok(0)` is valid zero progress for this single
+    /// write operation. A direct over-report becomes `InvalidData/AtLeast(0)`.
+    /// A direct large write is not stored in the recovery buffer; the caller
+    /// retains its source slice and uses returned progress to select
     /// any suffix. Valid fully determinate progress leaves the buffered
     /// unsent suffix determinate, including `WriteZero/Exact(0)`; partial
     /// `Exact` consumes only its confirmed prefix. An `AtLeast` report or
@@ -783,7 +785,9 @@ where
     /// make recovery indeterminate. Returns [`ErrorKind::InvalidData`] if
     /// adding the pending item count overflows `u64`, or `RecoveryRequired`
     /// with the latched cause's error kind if recovery is already
-    /// indeterminate on entry.
+    /// indeterminate on entry, represented as [`SeekError::Drain`]. Overflow
+    /// is [`SeekError::Primary`]; errors returned by the inner position
+    /// query retain their original [`SeekError`] shape.
     ///
     /// # Panics
     ///
@@ -845,7 +849,10 @@ where
     /// make recovery indeterminate. A `Current(0)` position query has the
     /// same rule and does not drain the buffer. Returns `RecoveryRequired`
     /// with the latched cause's error kind if recovery is already
-    /// indeterminate on entry.
+    /// indeterminate on entry, represented as [`SeekError::Drain`]. Drain
+    /// failures also use `SeekError::Drain`; after a successful drain,
+    /// delegated seek errors retain their inner shape, including
+    /// [`SeekError::Branch`] from a tee output.
     ///
     /// # Panics
     ///
@@ -915,12 +922,16 @@ where
     /// partial `Exact` prefix, leaves the remaining window in `Pending`; an
     /// `AtLeast` report makes recovery indeterminate. If the writer returns
     /// `Ok(0)` before all buffered items are drained, the wrapper generates
-    /// [`ErrorKind::WriteZero`] after recording known zero progress, so the
-    /// retained suffix remains `Pending`. Returns [`ErrorKind::InvalidData`]
+    /// [`ErrorKind::WriteZero`] with `Exact(drained)` after recording known
+    /// zero progress, so the retained suffix remains `Pending`. Returns
+    /// [`ErrorKind::InvalidData`] with `AtLeast(drained)`
     /// if the writer reports more items than the pending range contained; this
-    /// leaves recovery indeterminate. A normally returned error from the
-    /// wrapped flush stage follows that stage's own progress contract and does
-    /// not by itself make recovery indeterminate. The zero-progress rule
+    /// leaves recovery indeterminate. The over-reported count is not consumed;
+    /// earlier confirmed drain progress remains consumed and is reported as
+    /// `AtLeast` because the later effect is unknown. A normally returned
+    /// wrapped flush error follows its own progress
+    /// contract and does not by itself make recovery indeterminate. The
+    /// zero-progress rule
     /// above applies to one write transfer, not the flush stage.
     ///
     /// # Panics
