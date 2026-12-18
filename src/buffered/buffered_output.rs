@@ -833,14 +833,19 @@ where
     /// the wrapper-generated [`ErrorKind::WriteZero`] after an underlying
     /// `Ok(0)` (known zero progress), or [`ErrorKind::InvalidData`] if the
     /// writer reports an impossible count. A directly returned underlying
-    /// write error, including `WriteZero`, is passed through and leaves
-    /// recovery indeterminate unless it is `Interrupted`. After a successful
-    /// drain, a normally returned error from [`Seekable::seek_to`] is passed
-    /// through and does not make recovery indeterminate. A position query
-    /// error from `Current(0)` has the same rule, and that request does not
-    /// drain the buffer. Returns
-    /// `RecoveryRequired` with the latched cause's error kind if recovery is
-    /// already indeterminate on entry.
+    /// write error, including `WriteZero`, is passed through. A valid `Exact`
+    /// error preserves the confirmed prefix and determinate suffix only when
+    /// its complete structured cause tree is determinate; an `AtLeast` report
+    /// or uncertain structured cause makes recovery indeterminate. For `Io`
+    /// and `Flush` causes, the variant's own progress is the leaf; an
+    /// arbitrary I/O payload's source chain is not inspected. An impossible
+    /// count is rejected without consuming the reported count and makes
+    /// recovery indeterminate. After a successful drain, a normally returned
+    /// seek error is marked as the seek stage by [`SeekError`] and does not
+    /// make recovery indeterminate. A `Current(0)` position query has the
+    /// same rule and does not drain the buffer. Returns `RecoveryRequired`
+    /// with the latched cause's error kind if recovery is already
+    /// indeterminate on entry.
     ///
     /// # Panics
     ///
@@ -1392,8 +1397,10 @@ where
     /// count. Other errors are propagated from the wrapped output. A
     /// determinate drain failure preserves the exact unsent suffix; an
     /// indeterminate failure latches its cause for later `RecoveryRequired`
-    /// errors, which inherit that cause's error kind. A normally returned
-    /// wrapped flush error follows the flush-stage progress contract.
+    /// errors, which report `Exact(0)` and inherit that cause's error kind. A
+    /// normally returned wrapped flush error is reported as
+    /// [`TransferError::Flush`] with `Exact(n)`, where `n` is the number of
+    /// items drained by this layer before the wrapped flush call.
     #[inline(always)]
     fn flush(&mut self) -> Result<()> {
         BufferedOutput::flush(self)

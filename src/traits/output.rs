@@ -435,6 +435,9 @@ pub trait Output {
     ///
     /// # Errors
     ///
-    /// Returns the output error reported by the implementation.
+    /// Returns the output error reported by the implementation. Implementors
+    /// that wrap a flush failure should report progress according to the flush
+    /// stage's contract; a buffered output may include items drained before
+    /// delegating this call.
     fn flush(&mut self) -> TransferResult<()>;
 }
