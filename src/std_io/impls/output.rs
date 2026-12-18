@@ -15,7 +15,92 @@ use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
 use crate::traits::validate_write_count;
+use crate::util::io_slices;
+use crate::util::standard_descriptor_items;
+use crate::util::standard_descriptor_limit;
 use crate::util::UncheckedSlice;
+
+fn write_vectored<W: Write + ?Sized>(
+    writer: &mut W,
+    buffers: &[&[u8]],
+    descriptor_limit: usize,
+) -> TransferResult<usize> {
+    let capacity = standard_descriptor_items(buffers.iter().map(|buffer| buffer.len()), descriptor_limit)
+        .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+    if capacity == 0 {
+        return Ok(0);
+    }
+    let count = if let [buffer] = buffers {
+        let slices = [std::io::IoSlice::new(buffer)];
+        Write::write_vectored(writer, &slices)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
+    } else {
+        let slices = io_slices(buffers)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
+        Write::write_vectored(writer, &slices)
+            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
+    };
+    validate_write_count(count, capacity)
+        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_vectored;
+    use std::io;
+    use std::io::IoSlice;
+    use std::io::Write;
+
+    struct CountedWriter {
+        calls: usize,
+    }
+
+    impl Write for CountedWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            Ok(buffers.iter().map(|buffer| buffer.len()).sum())
+        }
+    }
+
+    #[test]
+    fn test_write_vectored_rejects_each_over_limit_descriptor_before_io() {
+        let storage = [[0_u8; 3]; 2];
+        for lengths in [vec![3], vec![1, 3]] {
+            let buffers: Vec<&[u8]> = if lengths == [3] {
+                vec![&storage[0][..3]]
+            } else {
+                vec![&storage[0][..1], &storage[1][..3]]
+            };
+            let mut writer = CountedWriter { calls: 0 };
+            let error = write_vectored(&mut writer, &buffers, 2).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.progress(), crate::TransferProgress::Exact(0));
+            assert_eq!(writer.calls, 0);
+        }
+    }
+
+    #[test]
+    fn test_write_vectored_calls_terminal_for_legal_descriptor_lengths() {
+        let storage = [[0_u8; 2]; 2];
+        for (buffers, expected) in [
+            (vec![&storage[0][..2]], 2),
+            (vec![&storage[0][..1], &storage[1][..2]], 3),
+        ] {
+            let mut writer = CountedWriter { calls: 0 };
+            assert_eq!(write_vectored(&mut writer, &buffers, 2).unwrap(), expected);
+            assert_eq!(writer.calls, 1);
+        }
+    }
+}
 
 /// Bridges byte-oriented standard writers to item-oriented output.
 impl<W> Output for W
@@ -105,24 +190,7 @@ where
     /// the writer reports more than the total buffer length, or the error
     /// returned by the standard writer.
     fn write_vectored(&mut self, buffers: &[&[u8]]) -> TransferResult<usize> {
-        let capacity = crate::util::standard_descriptor_items(buffers.iter().map(|buffer| buffer.len()))
-            .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
-        if capacity == 0 {
-            return Ok(0);
-        }
-        let count = if let [buffer] = buffers {
-            let slices = [std::io::IoSlice::new(buffer)];
-            Write::write_vectored(self, &slices)
-                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
-        } else {
-            let slices = crate::util::io_slices(buffers)
-                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?;
-            Write::write_vectored(self, &slices)
-                .map_err(|error| TransferError::from_io(error, TransferProgress::Exact(0)))?
-        };
-        validate_write_count(count, capacity)
-            .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))?;
-        Ok(count)
+        write_vectored(self, buffers, standard_descriptor_limit())
     }
 
     /// Flushes the standard writer.

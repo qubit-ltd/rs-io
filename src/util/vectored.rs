@@ -31,12 +31,13 @@ pub(crate) fn requested_items(lengths: impl Iterator<Item = usize>) -> io::Resul
     checked_items(lengths, usize::MAX)
 }
 
-/// Checks each standard descriptor length against the platform limit before
+/// Checks each standard descriptor length against the supplied limit before
 /// summing the request.
 ///
 /// # Parameters
 ///
 /// - `lengths`: Descriptor lengths in transfer order.
+/// - `descriptor_limit`: Maximum permitted length of each descriptor.
 ///
 /// # Returns
 ///
@@ -44,10 +45,13 @@ pub(crate) fn requested_items(lengths: impl Iterator<Item = usize>) -> io::Resul
 ///
 /// # Errors
 ///
-/// Returns `InvalidInput` if any descriptor exceeds the platform limit or the
+/// Returns `InvalidInput` if any descriptor exceeds `descriptor_limit` or the
 /// sum exceeds `usize::MAX`.
-pub(crate) fn standard_descriptor_items(lengths: impl Iterator<Item = usize>) -> io::Result<usize> {
-    checked_items(lengths, standard_descriptor_limit())
+pub(crate) fn standard_descriptor_items(
+    lengths: impl Iterator<Item = usize>,
+    descriptor_limit: usize,
+) -> io::Result<usize> {
+    checked_items(lengths, descriptor_limit)
 }
 
 /// Checks lengths with an explicit per-descriptor limit before summing.
@@ -81,13 +85,13 @@ pub(crate) fn checked_items(mut lengths: impl Iterator<Item = usize>, descriptor
 
 /// Returns the maximum length representable by a Windows I/O descriptor.
 #[cfg(windows)]
-fn standard_descriptor_limit() -> usize {
+pub(crate) fn standard_descriptor_limit() -> usize {
     u32::MAX as usize
 }
 
 /// Returns the maximum length representable by a native I/O descriptor.
 #[cfg(not(windows))]
-fn standard_descriptor_limit() -> usize {
+pub(crate) fn standard_descriptor_limit() -> usize {
     usize::MAX
 }
 
