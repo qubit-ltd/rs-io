@@ -28,10 +28,15 @@ impl Output for ErrorOverreportOutput {
     type Item = u8;
 
     unsafe fn write_unchecked(&mut self, _: &[u8], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
-        Err(qubit_io::TransferError::from_io(std::io::Error::other("overreported error"), qubit_io::TransferProgress::AtLeast(3)))
+        Err(qubit_io::TransferError::from_io(
+            std::io::Error::other("overreported error"),
+            qubit_io::TransferProgress::AtLeast(3),
+        ))
     }
 
-    fn flush(&mut self) -> qubit_io::TransferResult<()> { Ok(()) }
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
+        Ok(())
+    }
 }
 
 impl Output for PrefixFailureOutput {
@@ -47,7 +52,9 @@ impl Output for PrefixFailureOutput {
         ))
     }
 
-    fn flush(&mut self) -> qubit_io::TransferResult<()> { Ok(()) }
+    fn flush(&mut self) -> qubit_io::TransferResult<()> {
+        Ok(())
+    }
 }
 
 #[test]

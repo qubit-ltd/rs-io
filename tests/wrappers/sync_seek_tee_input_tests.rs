@@ -240,7 +240,12 @@ fn test_sync_seek_tee_input_primary_seek_failure_does_not_probe_branch() {
     assert_eq!(0, input.branch().write_calls);
 
     input.inner_mut().seek_error = None;
-    assert_eq!(7, input.seek_to(SeekFrom::Start(7)).expect("absolute recovery aligns both routes"));
+    assert_eq!(
+        7,
+        input
+            .seek_to(SeekFrom::Start(7))
+            .expect("absolute recovery aligns both routes")
+    );
     assert_eq!(7, input.inner().position);
     assert_eq!(7, input.branch().position);
 }

@@ -442,7 +442,12 @@ fn test_tee_output_primary_seek_failure_does_not_probe_branch() {
     assert_eq!(0, output.branch().write_calls);
 
     output.inner_mut().seek_error = None;
-    assert_eq!(9, output.seek_to(SeekFrom::Start(9)).expect("absolute recovery aligns both routes"));
+    assert_eq!(
+        9,
+        output
+            .seek_to(SeekFrom::Start(9))
+            .expect("absolute recovery aligns both routes")
+    );
     assert_eq!(9, output.inner().position);
     assert_eq!(9, output.branch().position);
 }
@@ -450,7 +455,9 @@ fn test_tee_output_primary_seek_failure_does_not_probe_branch() {
 #[test]
 fn test_tee_output_primary_seek_failure_preserves_nested_buffered_branch() {
     let mut pending_branch = BufferedOutput::with_capacity(ErrorBranch::os_error(), 8);
-    pending_branch.write_fully(b"pending").expect("buffer accepts pending bytes");
+    pending_branch
+        .write_fully(b"pending")
+        .expect("buffer accepts pending bytes");
     let nested = TeeOutput::new(ScriptedOutput::<u8>::accepting(), pending_branch);
     let mut primary = ScriptedOutput::<u8>::accepting();
     primary.seek_error = Some("primary seek failed");

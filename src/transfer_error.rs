@@ -648,8 +648,8 @@ impl TransferError {
     /// For a mirror failure, this is the primary stream's progress; use
     /// [`mirrored_progress`](Self::mirrored_progress) for the branch count.
     /// A recovery-required error from the first latched failure reports that
-    /// operation's validated progress. Later rejected operations report `Exact(0)`;
-    /// inspect [`recovery_cause`](Self::recovery_cause) for the original
+    /// operation's validated progress. Later rejected operations report
+    /// `Exact(0)`; inspect [`recovery_cause`](Self::recovery_cause) for the original
     /// failure's progress.
     ///
     /// # Returns
@@ -677,11 +677,11 @@ impl TransferError {
     /// handoff, it may report the delegated progress directly. This method
     /// follows nested overlapping flush diagnostics to the deepest delegated
     /// progress. Otherwise, it adds only independent drain and flush stages
-    /// measured in the same item unit. Manual pollers should call it after `poll_drain_buffer` and
-    /// `poll_flush`, passing the count confirmed by that call to
-    /// `poll_drain_buffer`. It combines only stages those manual calls actually
-    /// drove; unlike [`crate::FlushFuture`], it does not drive a wrapped
-    /// output's layered drain hook.
+    /// measured in the same item unit. Manual pollers should call it after
+    /// `poll_drain_buffer` and `poll_flush`, passing the count confirmed by
+    /// that call to `poll_drain_buffer`. It combines only stages those manual
+    /// calls actually drove; unlike [`crate::FlushFuture`], it does not drive a
+    /// wrapped output's layered drain hook.
     ///
     /// # Parameters
     ///

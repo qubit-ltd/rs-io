@@ -386,7 +386,9 @@ fn test_at_least_failed_progress_is_indeterminate_and_drop_does_not_replay() {
 #[test]
 fn test_counting_output_at_least_failure_keeps_only_unconfirmed_outer_suffix() {
     let state = Arc::new(Mutex::new(PanicState::default()));
-    let counting = CountingOutput::new(AtLeastFailureOnceSink { state: Arc::clone(&state) });
+    let counting = CountingOutput::new(AtLeastFailureOnceSink {
+        state: Arc::clone(&state),
+    });
     let mut output = BufferedOutput::with_capacity(counting, 8);
     output.write_fully(b"abc").expect("outer buffer accepts data");
 
@@ -396,7 +398,10 @@ fn test_counting_output_at_least_failure_keeps_only_unconfirmed_outer_suffix() {
     assert_eq!(2, counting.items_written());
     assert!(matches!(recovery, BufferedOutputRecovery::Indeterminate(buffer)
         if buffer.readable() == b"c"));
-    assert_eq!(b"ab", state.lock().expect("sink state should be available").bytes.as_slice());
+    assert_eq!(
+        b"ab",
+        state.lock().expect("sink state should be available").bytes.as_slice()
+    );
 }
 
 #[test]

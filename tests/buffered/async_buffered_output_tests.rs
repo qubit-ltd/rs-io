@@ -1729,7 +1729,10 @@ fn test_bare_nested_close_retains_outer_and_inner_drain_progress() {
         AsyncBufferedOutput::with_capacity(inner, 8),
         8,
     ));
-    assert!(matches!(unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) }, Poll::Ready(Ok(3))));
+    assert!(matches!(
+        unsafe { output.as_mut().poll_write_unchecked(&mut context(), b"abc", 0, 3) },
+        Poll::Ready(Ok(3))
+    ));
 
     let error = match output.as_mut().poll_close(&mut context()) {
         Poll::Ready(Err(error)) => error,

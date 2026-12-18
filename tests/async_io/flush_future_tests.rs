@@ -382,8 +382,14 @@ fn test_named_flush_inline_old_window_uncertainty_preserves_layer_diagnostics() 
     let inner = AsyncBufferedOutput::with_capacity(bottom, 4);
     let mut output = AsyncBufferedOutput::with_capacity(inner, 8);
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(matches!(Pin::new(output.inner_mut()).poll_write(&mut cx, b"xy"), Poll::Ready(Ok(2))));
-    assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+    assert!(matches!(
+        Pin::new(output.inner_mut()).poll_write(&mut cx, b"xy"),
+        Poll::Ready(Ok(2))
+    ));
+    assert!(matches!(
+        Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+        Poll::Ready(Ok(3))
+    ));
 
     let mut future = FlushFuture::new(Pin::new(&mut output));
     let error = match Future::poll(Pin::new(&mut future), &mut cx) {
@@ -404,8 +410,14 @@ fn test_named_flush_inline_old_window_uncertainty_preserves_layer_diagnostics() 
         }
         current = cause.source();
     }
-    assert!(drain_progress.contains(&TransferProgress::Exact(0)), "{drain_progress:?}");
-    assert!(drain_progress.contains(&TransferProgress::AtLeast(1)), "{drain_progress:?}");
+    assert!(
+        drain_progress.contains(&TransferProgress::Exact(0)),
+        "{drain_progress:?}"
+    );
+    assert!(
+        drain_progress.contains(&TransferProgress::AtLeast(1)),
+        "{drain_progress:?}"
+    );
 }
 
 #[test]
@@ -721,9 +733,15 @@ fn test_three_layer_manual_flush_composition_uses_deepest_overlapping_progress()
         let middle = AsyncBufferedOutput::with_capacity(bottom, 8);
         let mut output = AsyncBufferedOutput::with_capacity(middle, 8);
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(matches!(Pin::new(&mut output).poll_write(&mut cx, b"abc"), Poll::Ready(Ok(3))));
+        assert!(matches!(
+            Pin::new(&mut output).poll_write(&mut cx, b"abc"),
+            Poll::Ready(Ok(3))
+        ));
         let mut delivered = 0;
-        assert!(matches!(Pin::new(&mut output).poll_drain_buffer(&mut cx, &mut delivered), Poll::Ready(Ok(()))));
+        assert!(matches!(
+            Pin::new(&mut output).poll_drain_buffer(&mut cx, &mut delivered),
+            Poll::Ready(Ok(()))
+        ));
         assert_eq!(3, delivered);
         let error = match Pin::new(&mut output).poll_flush(&mut cx) {
             Poll::Ready(Err(error)) => error,

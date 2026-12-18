@@ -27,14 +27,22 @@ impl Input for ErrorOverreportInput {
     type Item = u8;
 
     unsafe fn read_unchecked(&mut self, _: &mut [u8], _: usize, _: usize) -> qubit_io::TransferResult<usize> {
-        Err(qubit_io::TransferError::from_io(std::io::Error::other("overreported error"), qubit_io::TransferProgress::AtLeast(3)))
+        Err(qubit_io::TransferError::from_io(
+            std::io::Error::other("overreported error"),
+            qubit_io::TransferProgress::AtLeast(3),
+        ))
     }
 }
 
 impl Input for PrefixFailureInput {
     type Item = u8;
 
-    unsafe fn read_unchecked(&mut self, output: &mut [u8], index: usize, count: usize) -> qubit_io::TransferResult<usize> {
+    unsafe fn read_unchecked(
+        &mut self,
+        output: &mut [u8],
+        index: usize,
+        count: usize,
+    ) -> qubit_io::TransferResult<usize> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let accepted = count.min(2);
         output[index..index + accepted].copy_from_slice(b"ab");
