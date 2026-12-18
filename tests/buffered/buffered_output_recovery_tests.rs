@@ -638,9 +638,15 @@ fn mirror_diagnostic(error: &TransferError) -> Option<&TransferError> {
     if error.branch_error().is_some() {
         return Some(error);
     }
-    let payload = error.raw_io_error()?.get_ref()?;
-    let diagnostic = payload.downcast_ref::<TransferError>()?;
-    diagnostic.branch_error().map(|_| diagnostic)
+    let mut source: &(dyn std::error::Error + 'static) = error;
+    loop {
+        source = source.source()?;
+        if let Some(diagnostic) = source.downcast_ref::<TransferError>()
+            && diagnostic.branch_error().is_some()
+        {
+            return Some(diagnostic);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
