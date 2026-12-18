@@ -6,6 +6,7 @@
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
@@ -401,4 +402,154 @@ fn test_box_async_output_rejects_safe_overreported_count() {
     assert!(
         matches!(result, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::InvalidData && error.progress() == TransferProgress::AtLeast(0))
     );
+}
+
+struct PollOutput {
+    result: Rc<RefCell<Option<Poll<TransferResult<usize>>>>>,
+    safe_calls: Rc<Cell<usize>>,
+    unchecked_calls: Rc<Cell<usize>>,
+}
+
+impl AsyncOutput for PollOutput {
+    type Item = u8;
+
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<TransferResult<usize>> {
+        self.safe_calls.set(self.safe_calls.get() + 1);
+        self.result.borrow_mut().take().expect("one scripted poll")
+    }
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &[u8],
+        _: usize,
+        _: usize,
+    ) -> Poll<TransferResult<usize>> {
+        self.unchecked_calls.set(self.unchecked_calls.get() + 1);
+        self.result.borrow_mut().take().expect("one scripted poll")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn marked_output_error(kind: std::io::ErrorKind, progress: TransferProgress) -> TransferError {
+    TransferError::from_io(std::io::Error::new(kind, "marked output failure"), progress)
+}
+
+#[test]
+fn test_box_async_output_normalizes_illegal_progress_and_preserves_legal_poll_results() {
+    for unchecked in [false, true] {
+        let broken_pipe = marked_output_error(std::io::ErrorKind::BrokenPipe, TransferProgress::AtLeast(0));
+        let overreported = marked_output_error(std::io::ErrorKind::Other, TransferProgress::Exact(1));
+        let primary = marked_output_error(std::io::ErrorKind::Other, TransferProgress::Exact(0));
+        let branch = marked_output_error(std::io::ErrorKind::BrokenPipe, TransferProgress::AtLeast(0));
+        let mirrored = TransferError::mirror(
+            Some(primary),
+            Some(branch),
+            TransferProgress::Exact(0),
+            TransferProgress::AtLeast(0),
+        )
+        .unwrap();
+        for error in [broken_pipe, overreported, mirrored] {
+            let result = Rc::new(RefCell::new(Some(Poll::Ready(Err(error)))));
+            let safe_calls = Rc::new(Cell::new(0));
+            let unchecked_calls = Rc::new(Cell::new(0));
+            let mut output = BoxAsyncOutput::new(Box::new(PollOutput {
+                result,
+                safe_calls: Rc::clone(&safe_calls),
+                unchecked_calls: Rc::clone(&unchecked_calls),
+            }));
+            let mut cx = context();
+            let polled = if unchecked {
+                // SAFETY: The one-item source range is valid.
+                unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) }
+            } else {
+                AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[1])
+            };
+            let Poll::Ready(Err(error)) = polled else {
+                panic!("scripted error must be returned")
+            };
+            assert_eq!(std::io::ErrorKind::InvalidData, error.kind());
+            assert_eq!(TransferProgress::AtLeast(0), error.progress());
+            let actual = error.raw_io_error().unwrap();
+            assert!(actual.to_string().contains("marked output failure"));
+            let mut source = std::error::Error::source(&error);
+            let mut retained_raw = None;
+            while let Some(cause) = source {
+                if let Some(transfer) = cause.downcast_ref::<TransferError>() {
+                    retained_raw = transfer.raw_io_error();
+                    if retained_raw.is_some() {
+                        break;
+                    }
+                }
+                source = cause.source();
+            }
+            let retained_raw = retained_raw.expect("retained cause tree includes the original I/O leaf");
+            assert!(std::ptr::eq(actual, retained_raw));
+            assert_eq!(usize::from(!unchecked), safe_calls.get());
+            assert_eq!(usize::from(unchecked), unchecked_calls.get());
+        }
+    }
+
+    for unchecked in [false, true] {
+        let error = marked_output_error(std::io::ErrorKind::BrokenPipe, TransferProgress::Exact(0));
+        let result = Rc::new(RefCell::new(Some(Poll::Ready(Err(error)))));
+        let safe_calls = Rc::new(Cell::new(0));
+        let unchecked_calls = Rc::new(Cell::new(0));
+        let mut output = BoxAsyncOutput::new(Box::new(PollOutput {
+            result,
+            safe_calls: Rc::clone(&safe_calls),
+            unchecked_calls: Rc::clone(&unchecked_calls),
+        }));
+        let mut cx = context();
+        let polled = if unchecked {
+            // SAFETY: The one-item source range is valid.
+            unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) }
+        } else {
+            AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[1])
+        };
+        assert!(
+            matches!(polled, Poll::Ready(Err(ref error)) if error.kind() == std::io::ErrorKind::BrokenPipe && error.progress() == TransferProgress::Exact(0))
+        );
+        assert_eq!(usize::from(!unchecked), safe_calls.get());
+        assert_eq!(usize::from(unchecked), unchecked_calls.get());
+    }
+
+    let safe_calls = Rc::new(Cell::new(0));
+    let unchecked_calls = Rc::new(Cell::new(0));
+    let result = Rc::new(RefCell::new(Some(Poll::Pending)));
+    let mut output = BoxAsyncOutput::new(Box::new(PollOutput {
+        result,
+        safe_calls: Rc::clone(&safe_calls),
+        unchecked_calls: Rc::clone(&unchecked_calls),
+    }));
+    let mut cx = context();
+    assert!(matches!(
+        AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[1]),
+        Poll::Pending
+    ));
+    assert_eq!(1, safe_calls.get());
+    assert_eq!(0, unchecked_calls.get());
+    assert!(matches!(
+        AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[]),
+        Poll::Ready(Ok(0))
+    ));
+    assert_eq!(1, safe_calls.get());
+
+    let safe_calls = Rc::new(Cell::new(0));
+    let unchecked_calls = Rc::new(Cell::new(0));
+    let result = Rc::new(RefCell::new(Some(Poll::Ready(Ok(1)))));
+    let mut output = BoxAsyncOutput::new(Box::new(PollOutput {
+        result,
+        safe_calls: Rc::clone(&safe_calls),
+        unchecked_calls: Rc::clone(&unchecked_calls),
+    }));
+    assert!(matches!(
+        AsyncOutput::poll_write(Pin::new(&mut output), &mut cx, &[1]),
+        Poll::Ready(Ok(1))
+    ));
+    assert_eq!(1, safe_calls.get());
+    assert_eq!(0, unchecked_calls.get());
 }

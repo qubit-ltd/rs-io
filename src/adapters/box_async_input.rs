@@ -14,7 +14,7 @@ use crate::AsyncInput;
 use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
-use crate::async_io::normalize_async_transfer_error;
+use crate::async_io::normalize_async_poll_error;
 use crate::traits::validate_read_count;
 
 /// Adapts an owned pinned boxed asynchronous input, including a trait object.
@@ -198,8 +198,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error reported by the wrapped input, normalized to
-    /// [`std::io::ErrorKind::InvalidData`] for forbidden async error kinds.
+    /// Returns an error reported by the wrapped input. Forbidden async error
+    /// kinds and nonzero or uncertain progress from this poll are normalized
+    /// to [`std::io::ErrorKind::InvalidData`].
     #[inline(always)]
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut [Self::Item]) -> Poll<TransferResult<usize>> {
         if output.is_empty() {
@@ -207,13 +208,11 @@ where
         }
         let requested = output.len();
         self.get_pin_mut().poll_read(cx, output).map(|result| {
-            result
-                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
-                .and_then(|read| {
-                    validate_read_count(read, requested)
-                        .map(|()| read)
-                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
-                })
+            result.map_err(normalize_async_poll_error).and_then(|read| {
+                validate_read_count(read, requested)
+                    .map(|()| read)
+                    .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+            })
         })
     }
 
@@ -250,13 +249,11 @@ where
         }
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.get_pin_mut().poll_read_unchecked(cx, output, index, count) }.map(|result| {
-            result
-                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
-                .and_then(|read| {
-                    validate_read_count(read, count)
-                        .map(|()| read)
-                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
-                })
+            result.map_err(normalize_async_poll_error).and_then(|read| {
+                validate_read_count(read, count)
+                    .map(|()| read)
+                    .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+            })
         })
     }
 }

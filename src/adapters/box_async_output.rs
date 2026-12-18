@@ -16,6 +16,7 @@ use crate::AsyncOutput;
 use crate::TransferError;
 use crate::TransferProgress;
 use crate::TransferResult;
+use crate::async_io::normalize_async_poll_error;
 use crate::async_io::normalize_async_transfer_error;
 use crate::traits::validate_write_count;
 
@@ -208,21 +209,20 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error reported by the wrapped output, normalized to
-    /// [`std::io::ErrorKind::InvalidData`] for forbidden async error kinds.
+    /// Returns an error reported by the wrapped output. Forbidden async error
+    /// kinds and nonzero or uncertain progress from this poll are normalized
+    /// to [`std::io::ErrorKind::InvalidData`].
     #[inline(always)]
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, input: &[Self::Item]) -> Poll<TransferResult<usize>> {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
         self.get_pin_mut().poll_write(cx, input).map(|result| {
-            result
-                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
-                .and_then(|written| {
-                    validate_write_count(written, input.len())
-                        .map(|()| written)
-                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
-                })
+            result.map_err(normalize_async_poll_error).and_then(|written| {
+                validate_write_count(written, input.len())
+                    .map(|()| written)
+                    .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+            })
         })
     }
 
@@ -259,13 +259,11 @@ where
         }
         // SAFETY: The caller's valid-range guarantee is forwarded unchanged.
         unsafe { self.get_pin_mut().poll_write_unchecked(cx, input, index, count) }.map(|result| {
-            result
-                .map_err(|error| normalize_async_transfer_error(error).with_accumulated_progress(0, 0))
-                .and_then(|written| {
-                    validate_write_count(written, count)
-                        .map(|()| written)
-                        .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
-                })
+            result.map_err(normalize_async_poll_error).and_then(|written| {
+                validate_write_count(written, count)
+                    .map(|()| written)
+                    .map_err(|error| TransferError::from_io(error, TransferProgress::AtLeast(0)))
+            })
         })
     }
 
