@@ -312,6 +312,7 @@ write error with valid, fully determinate progress, including
 `WriteZero/Exact(0)`, leaves the exact unsent window `Pending`; partial `Exact`
 consumes only its confirmed prefix. An `AtLeast` report or uncertain nested
 cause makes recovery indeterminate even when the outer layer reports `Exact`.
+Before consuming a prefix, validate both primary and mirrored counts against the full failed request; if either route over-reports, consume none and retain the whole window as indeterminate. Thus primary `Exact(1)` with mirror `Exact(4)` for `abc` does not consume `a`. With two capacity-4 layers holding inner `abc` and outer `de`, the terminal may write `ab` before an inner `AtLeast(1)`: the outer `Drain/Exact(0)` and nested uncertainty make both extracted windows indeterminate (`de` and `bc`). A determinate inner `WriteZero/Exact(1)` instead leaves `bc` and `de` pending.
 An impossible count is rejected without consuming that count; an unwind during
 write, flush, position query, or seek also makes recovery indeterminate. The
 original returned error is distinct from later `RecoveryRequired` errors,
