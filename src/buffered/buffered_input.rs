@@ -510,13 +510,17 @@ where
     /// before that zero read are consumed so callers observe the same
     /// logical position as a failed exact read. A zero request or a request
     /// already satisfied by the unread window performs no refill. A request
-    /// larger than capacity leaves the unread window unchanged. Errors returned
-    /// directly by the wrapped input, including
-    /// [`ErrorKind::UnexpectedEof`], preserve readable items and the original
-    /// reported kind and original I/O leaf, together with any successful
-    /// refill progress accumulated earlier in this call. That progress counts
-    /// only items added during this operation, not items already in the unread
-    /// window.
+    /// larger than capacity leaves the unread window unchanged. A direct input
+    /// error with a valid progress report, including
+    /// [`ErrorKind::UnexpectedEof`], preserves readable items, its reported
+    /// kind and original I/O leaf, and any successful refill progress
+    /// accumulated earlier in this call. That progress counts only items added
+    /// during this operation, not items already in the unread window. A report
+    /// beyond the actual spare request for that read is invalid: it becomes
+    /// [`ErrorKind::InvalidData`], confirms zero items for that read, retains
+    /// the readable window, and includes earlier valid refills in accumulated
+    /// progress. Because the source position is then unknown, later source
+    /// reads are rejected until an absolute seek succeeds.
     ///
     /// # Parameters
     ///
@@ -532,12 +536,15 @@ where
     /// before `count` items are available. This zero read may be temporary.
     /// The synthesized error consumes the insufficient unread window; its
     /// progress counts items successfully refilled during this call. A directly
-    /// returned wrapped-input error preserves its reported kind and original
-    /// I/O leaf, includes earlier successful refill progress, and leaves the
-    /// readable window available. Invalid progress is normalized against the
-    /// actual spare request, adding only a confirmed amount; an `AtLeast`
-    /// result latches the source position and later source reads are rejected
-    /// until an absolute seek succeeds.
+    /// returned wrapped-input error with a valid progress report preserves its
+    /// reported kind and original I/O leaf, includes earlier successful refill
+    /// progress, and leaves the readable window available. A report beyond the
+    /// actual spare request for that read is invalid and becomes
+    /// [`ErrorKind::InvalidData`]. That read confirms zero items; earlier valid
+    /// refills remain in accumulated progress, and the existing readable
+    /// window is retained. The resulting uncertain progress latches the source
+    /// position, so later source reads are rejected until an absolute seek
+    /// succeeds.
     /// Returns [`ErrorKind::InvalidInput`] when `count`
     /// exceeds the internal buffer capacity. Returns [`ErrorKind::InvalidData`]
     /// if the wrapped reader reports more items than the spare buffer range
