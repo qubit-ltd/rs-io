@@ -57,3 +57,18 @@ pub(super) fn assert_raw_payload_identity(
         .expect("shared raw error retains identity-bearing payload");
     assert!(Arc::ptr_eq(payload, shared_payload));
 }
+
+/// Checks whether an adapter error is reported at the direct or flush stage.
+#[cfg(any(feature = "futures-io", feature = "tokio"))]
+pub(super) fn assert_error_stage(error: &TransferError, flush: bool) {
+    match (flush, error) {
+        (false, TransferError::Io { progress, .. }) => {
+            assert_eq!(qubit_io::TransferProgress::Exact(0), *progress);
+        }
+        (true, TransferError::Flush { progress, .. }) => {
+            assert_eq!(qubit_io::TransferProgress::Exact(0), *progress);
+        }
+        (false, _) => panic!("read or write failure should be reported at the I/O stage: {error:?}"),
+        (true, _) => panic!("flush or close failure should be reported at the flush stage: {error:?}"),
+    }
+}

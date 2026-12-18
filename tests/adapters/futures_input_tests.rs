@@ -56,6 +56,7 @@ fn test_futures_input_rejects_forbidden_error_kinds() {
         assert_eq!(TransferProgress::Exact(0), error.progress());
         assert_eq!(Some(kind), error.raw_io_error().map(Error::kind));
         assert!(super::support_tests::error_chain_has_io_kind(&error, kind));
+        super::support_tests::assert_error_stage(&error, false);
         super::support_tests::assert_raw_payload_identity(error, kind, &payload);
     }
 }

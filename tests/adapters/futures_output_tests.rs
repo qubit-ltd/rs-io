@@ -67,6 +67,7 @@ fn test_futures_output_rejects_forbidden_error_kinds() {
             write_error.raw_io_error().map(Error::kind)
         );
         assert!(super::support_tests::error_chain_has_io_kind(&write_error, kind));
+        super::support_tests::assert_error_stage(&write_error, false);
         super::support_tests::assert_raw_payload_identity(write_error, kind, &payload);
 
         let flush_result = AsyncOutput::poll_flush(Pin::new(&mut output), &mut cx);
@@ -80,6 +81,7 @@ fn test_futures_output_rejects_forbidden_error_kinds() {
             flush_error.raw_io_error().map(Error::kind)
         );
         assert!(super::support_tests::error_chain_has_io_kind(&flush_error, kind));
+        super::support_tests::assert_error_stage(&flush_error, true);
         super::support_tests::assert_raw_payload_identity(flush_error, kind, &payload);
 
         let Poll::Ready(Err(close_error)) = AsyncClose::poll_close(Pin::new(&mut output), &mut cx) else {
@@ -87,8 +89,43 @@ fn test_futures_output_rejects_forbidden_error_kinds() {
         };
         assert_eq!(ErrorKind::InvalidData, close_error.kind());
         assert_eq!(TransferProgress::Exact(0), close_error.progress());
+        super::support_tests::assert_error_stage(&close_error, true);
         super::support_tests::assert_raw_payload_identity(close_error, kind, &payload);
     }
+}
+
+#[test]
+fn test_futures_output_broken_pipe_is_passed_through_for_write_flush_and_close() {
+    let payload = Arc::new(super::support_tests::IdentityPayload(7));
+    let mut output = FuturesOutput::new(ErrorWriter(ErrorKind::BrokenPipe, Arc::clone(&payload)));
+    let mut cx = context();
+
+    // SAFETY: The requested range covers the one-element source.
+    let Poll::Ready(Err(write_error)) =
+        (unsafe { AsyncOutput::poll_write_unchecked(Pin::new(&mut output), &mut cx, &[1], 0, 1) })
+    else {
+        panic!("BrokenPipe write error should be returned");
+    };
+    assert_eq!(ErrorKind::BrokenPipe, write_error.kind());
+    assert_eq!(TransferProgress::Exact(0), write_error.progress());
+    assert_eq!(Some(ErrorKind::BrokenPipe), write_error.raw_io_error().map(Error::kind));
+    super::support_tests::assert_error_stage(&write_error, false);
+
+    let Poll::Ready(Err(flush_error)) = AsyncOutput::poll_flush(Pin::new(&mut output), &mut cx) else {
+        panic!("BrokenPipe flush error should be returned");
+    };
+    assert_eq!(ErrorKind::BrokenPipe, flush_error.kind());
+    assert_eq!(TransferProgress::Exact(0), flush_error.progress());
+    assert_eq!(Some(ErrorKind::BrokenPipe), flush_error.raw_io_error().map(Error::kind));
+    super::support_tests::assert_error_stage(&flush_error, true);
+
+    let Poll::Ready(Err(close_error)) = AsyncClose::poll_close(Pin::new(&mut output), &mut cx) else {
+        panic!("BrokenPipe close error should be returned");
+    };
+    assert_eq!(ErrorKind::BrokenPipe, close_error.kind());
+    assert_eq!(TransferProgress::Exact(0), close_error.progress());
+    assert_eq!(Some(ErrorKind::BrokenPipe), close_error.raw_io_error().map(Error::kind));
+    super::support_tests::assert_error_stage(&close_error, true);
 }
 
 struct OverreportWriter;
