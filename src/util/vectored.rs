@@ -27,12 +27,49 @@ use super::try_reserve_vec;
 /// # Errors
 ///
 /// Returns `InvalidInput` if the sum exceeds `usize::MAX`.
-pub(crate) fn requested_items(mut lengths: impl Iterator<Item = usize>) -> io::Result<usize> {
+pub(crate) fn requested_items(lengths: impl Iterator<Item = usize>) -> io::Result<usize> {
+    checked_items(lengths, usize::MAX)
+}
+
+/// Checks each standard descriptor length before summing the request.
+pub(crate) fn standard_descriptor_items(lengths: impl Iterator<Item = usize>) -> io::Result<usize> {
+    checked_items(lengths, standard_descriptor_limit())
+}
+
+/// Checks lengths with an explicit per-descriptor limit before summing.
+///
+/// # Parameters
+///
+/// - `lengths`: Descriptor lengths in transfer order.
+/// - `descriptor_limit`: Maximum permitted length of each descriptor.
+///
+/// # Returns
+///
+/// The total length when all descriptors and their sum fit.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` if a descriptor exceeds the limit or the sum exceeds
+/// `usize::MAX`.
+pub(crate) fn checked_items(mut lengths: impl Iterator<Item = usize>, descriptor_limit: usize) -> io::Result<usize> {
     lengths.try_fold(0_usize, |total, len| {
+        if len > descriptor_limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "vectored descriptor exceeds platform limit"));
+        }
         total
             .checked_add(len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "vectored item count exceeds usize"))
     })
+}
+
+#[cfg(windows)]
+fn standard_descriptor_limit() -> usize {
+    u32::MAX as usize
+}
+
+#[cfg(not(windows))]
+fn standard_descriptor_limit() -> usize {
+    usize::MAX
 }
 
 /// Converts borrowed byte slices to standard write descriptors.
