@@ -333,6 +333,22 @@ fn test_fill_until_accumulates_new_items_before_uncertain_error() {
     assert_eq!(2, input.inner().calls);
 }
 
+#[test]
+fn test_ensure_available_latches_position_after_uncertain_refill() {
+    let mut input = BufferedInput::with_capacity(UncertainRefillInput { calls: 0 }, 4);
+    let error = input.ensure_available(4).expect_err("second refill should fail");
+
+    assert_eq!(TransferProgress::AtLeast(2), error.progress());
+    assert_eq!(b"ab", input.unread());
+    assert_eq!(2, input.inner().calls);
+    let result = input.fill_more();
+    assert_eq!(2, input.inner().calls);
+    assert_eq!(
+        ErrorKind::InvalidData,
+        result.expect_err("uncertain source must stay blocked").kind()
+    );
+}
+
 struct DirectUncertainInput {
     calls: usize,
 }
