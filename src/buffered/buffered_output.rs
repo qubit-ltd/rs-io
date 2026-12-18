@@ -505,8 +505,8 @@ where
     /// # Errors
     ///
     /// Returns errors produced while draining buffered items. The drain retries
-    /// only a direct I/O `Interrupted/Exact(0)` when its complete cause chain is
-    /// checked within the bounded scan and contains no structured
+    /// only a direct I/O `Interrupted/Exact(0)` when its complete cause chain
+    /// is checked within the bounded scan and contains no structured
     /// `RecoveryRequired`. Every other drain error is returned with cumulative
     /// progress for that drain call and its structured diagnostic retained. In
     /// particular, `Interrupted/Exact(1)` is returned without retrying; a
