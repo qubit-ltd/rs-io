@@ -163,6 +163,122 @@ fn test_async_recovery_preserves_direct_write_system_code() {
     assert_eq!(1, calls.get());
 }
 
+struct TerminalFlushFailure {
+    flush_calls: Arc<Cell<usize>>,
+}
+
+impl AsyncOutput for TerminalFlushFailure {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        unreachable!("the flush-only test output must not be written")
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        self.flush_calls.set(self.flush_calls.get() + 1);
+        Poll::Ready(Err(TransferError::from_io(
+            io::Error::from_raw_os_error(13),
+            TransferProgress::Exact(0),
+        )))
+    }
+}
+
+struct RecoveryDecorator {
+    cause: Arc<TransferError>,
+    write_calls: Arc<Cell<usize>>,
+}
+
+impl AsyncOutput for RecoveryDecorator {
+    type Item = u8;
+
+    unsafe fn poll_write_unchecked(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _input: &[u8],
+        _index: usize,
+        _count: usize,
+    ) -> Poll<TransferResult<usize>> {
+        self.write_calls.set(self.write_calls.get() + 1);
+        Poll::Ready(Err(TransferError::recovery_required(Arc::clone(&self.cause))))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<TransferResult<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn test_shared_flush_diagnostic_preserves_original_io_leaf_on_write_recovery() {
+    let flush_calls = Arc::new(Cell::new(0));
+    let terminal = TerminalFlushFailure {
+        flush_calls: Arc::clone(&flush_calls),
+    };
+    let mut inner = AsyncBufferedOutput::with_capacity(terminal, 4);
+    let saved_flush = match Pin::new(&mut inner).poll_flush(&mut context()) {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("empty inner flush should report the terminal failure: {other:?}"),
+    };
+    assert!(matches!(saved_flush, TransferError::Flush { .. }));
+    assert_eq!(TransferProgress::Exact(0), saved_flush.progress());
+    let saved_flush = Arc::new(saved_flush);
+    let terminal_leaf = saved_flush.raw_io_error().expect("terminal flush I/O leaf");
+    assert_eq!(Some(13), terminal_leaf.raw_os_error());
+
+    let write_calls = Arc::new(Cell::new(0));
+    let decorator = RecoveryDecorator {
+        cause: Arc::clone(&saved_flush),
+        write_calls: Arc::clone(&write_calls),
+    };
+    let mut outer = std::pin::pin!(AsyncBufferedOutput::with_capacity(decorator, 4));
+    let first = match outer.as_mut().poll_write(&mut context(), b"large") {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("direct write should report the recovery failure: {other:?}"),
+    };
+    assert!(matches!(first, TransferError::RecoveryRequired { .. }));
+    assert_eq!(TransferProgress::Exact(0), first.progress());
+    let first_cause = first.recovery_cause().expect("first error recovery cause");
+    assert!(matches!(first_cause, TransferError::Flush { .. }));
+    assert_eq!(TransferProgress::Exact(0), first_cause.progress());
+    let first_leaf = first.raw_io_error().expect("first error terminal I/O leaf");
+    assert_eq!(Some(13), first_leaf.raw_os_error());
+    assert!(std::ptr::eq(terminal_leaf, first_leaf));
+    assert!(std::ptr::eq(
+        saved_flush.raw_io_error().unwrap(),
+        first_leaf
+    ));
+    assert!(outer.as_ref().get_ref().pending().is_empty());
+
+    let later = match outer.as_mut().poll_write(&mut context(), b"again") {
+        Poll::Ready(Err(error)) => error,
+        other => panic!("latched recovery should reject another write: {other:?}"),
+    };
+    assert!(matches!(later, TransferError::RecoveryRequired { .. }));
+    assert_eq!(TransferProgress::Exact(0), later.progress());
+    let later_cause = later.recovery_cause().expect("later error recovery cause");
+    assert!(matches!(later_cause, TransferError::RecoveryRequired { .. }));
+    let selected_flush = later_cause
+        .recovery_cause()
+        .expect("latched cause should retain the selected flush node");
+    assert!(matches!(selected_flush, TransferError::Flush { .. }));
+    assert_eq!(TransferProgress::Exact(0), selected_flush.progress());
+    let later_leaf = later.raw_io_error().expect("later error terminal I/O leaf");
+    assert_eq!(Some(13), later_leaf.raw_os_error());
+    assert!(std::ptr::eq(terminal_leaf, later_leaf));
+    assert!(std::ptr::eq(
+        saved_flush.raw_io_error().unwrap(),
+        later_leaf
+    ));
+    assert!(outer.as_ref().get_ref().pending().is_empty());
+    assert_eq!(1, write_calls.get());
+    assert_eq!(1, flush_calls.get());
+}
+
 #[test]
 fn test_async_buffered_output_uses_requested_capacity() {
     let output = AsyncBufferedOutput::with_capacity(TestOutput, 3);
