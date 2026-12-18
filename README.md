@@ -311,13 +311,17 @@ consumes only its confirmed prefix. An `AtLeast` report or uncertain nested
 cause makes recovery indeterminate even when the outer layer reports `Exact`.
 An impossible count is rejected without consuming that count; an unwind during
 write, flush, position query, or seek also makes recovery indeterminate. The
-original returned error is distinct from later `RecoveryRequired` errors, whose
-structured cause preserves its class. An unwind with no returned error uses a
-synthetic `Other/AtLeast(0)` cause. If draining
-returns `Ok(0)`, the wrapper-generated `WriteZero` records known progress and
-keeps the suffix `Pending`. The zero-progress rule applies to one transfer;
-the flush stage follows its own progress contract. A normally returned inner
-flush error is wrapped in `Flush` with `Exact(n)` for the number of items this
+original returned error is distinct from later `RecoveryRequired` errors,
+which inherit the latched cause's error kind and preserve it structurally. An
+unwind with no returned error uses a synthetic `Other/AtLeast(0)` cause. If
+draining returns `Ok(0)`, the wrapper-generated `WriteZero` records known
+progress and keeps the suffix `Pending`. The zero-progress rule applies to one
+transfer; the flush stage follows its own progress contract. Determinacy
+recurses through structured `Drain` causes and both `Mirror` branches, while
+`RecoveryRequired` is indeterminate. `Io` and `Flush` use their own variant
+progress and do not inspect arbitrary I/O payload source chains, so outer
+`Io/Exact(0)` can remain determinate even when its payload describes
+`AtLeast` progress. A normally returned inner flush error is wrapped in `Flush` with `Exact(n)` for the number of items this
 layer drained; returned flush, position, or seek errors do not themselves
 latch uncertain write recovery. Ordinary
 seeking drains first; `Current(0)` does not. Reconcile external effects before

@@ -192,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Qubit 的传输失败会返回 `TransferError`。重试前先读取 `progress()`：`Exact(n)` 表示本次操作已确认前 `n` 个元素，`AtLeast(n)` 则表示至少确认了这个前缀，后续效果仍不确定。数量按流元素计数；字节流按字节，字符流按字符，对象流按对象。`read_fully` 和 `write_fully` 还会把本次调用此前成功轮次的前缀累计到错误中。
 
-缓冲写入返回的错误属于原始操作失败；之后被拒绝的操作返回 `RecoveryRequired`，其结构化原因保留原错误类别。合法且完全确定的 `WriteZero/Exact(0)` 会保留整个窗口；部分 `Exact(n)` 只移除已确认的前缀。仅当所有嵌套原因和镜像分支都确定时，恢复状态才是 `Pending`：即使外层为 `Exact(2)`、内层分支为 `AtLeast(0)`，也会先消费两个已确认元素，但剩余窗口会成为 `Indeterminate`，须核对两路后才可重放。不可能的超报数量会被拒绝，不按无效数值消费，并使恢复状态不确定。`BufferedOutput::into_parts` 同时交还底层流和 `BufferedOutputRecovery`：`Pending` 表示窗口恰是未发送后缀；`Indeterminate` 即使缓冲区为空也必须核对。内层写入、flush、位置查询或 seek unwind 也会使恢复状态不确定；由于没有返回原始错误，后续 `RecoveryRequired` 使用合成的 `Other/AtLeast(0)` 原因。正常返回的 flush、位置查询或 seek 错误本身不会锁存不确定写入状态。定位失败使用 `SeekError`，标明失败阶段并保留已知位置。
+缓冲写入返回的错误属于原始操作失败；之后被拒绝的操作返回 `RecoveryRequired`，其结构化原因保留原错误类别。合法且完全确定的 `WriteZero/Exact(0)` 会保留整个窗口；部分 `Exact(n)` 只移除已确认的前缀。确定性检查沿结构化 `Drain` 原因和 `Mirror` 两路递归，`RecoveryRequired` 本身不确定；`Io` 与 `Flush` 按各自 variant 的 progress 判断，不检查任意 I/O payload 的 source 链。因此，外层 `Io/Exact(0)` 即使包含描述 `AtLeast` 的 I/O payload，恢复窗口仍可为 `Pending`。仅当所有嵌套原因和镜像分支都确定时，恢复状态才是 `Pending`：即使外层为 `Exact(2)`、内层分支为 `AtLeast(0)`，也会先消费两个已确认元素，但剩余窗口会成为 `Indeterminate`，须核对两路后才可重放。不可能的超报数量会被拒绝，不按无效数值消费，并使恢复状态不确定。`BufferedOutput::into_parts` 同时交还底层流和 `BufferedOutputRecovery`：`Pending` 表示窗口恰是未发送后缀；`Indeterminate` 即使缓冲区为空也必须核对。内层写入、flush、位置查询或 seek unwind 也会使恢复状态不确定；只有 unwind 未返回原始错误时，`RecoveryRequired` 才使用合成的 `Other/AtLeast(0)` 原因；其它情况继承锁存原因的 kind。正常返回的 flush、位置查询或 seek 错误本身不会锁存不确定写入状态。定位失败使用 `SeekError`，标明失败阶段并保留已知位置。
 
 从 `std::io`、Tokio 或 futures-io 接入时，如果源接口不报告已完成数量，适配器会把错误标成零进度。反向转换到标准 `Read`/`Write` 时，必须显式声明实现能精确报告进度：已确认的正数先作为成功数量返回，关联错误留到下一次非空操作或完成操作再交付。将自定义流暴露为标准 reader/writer 前，请先阅读适配器章节。
 
@@ -384,7 +384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 
-输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。底层写入正常返回错误后，先移除有效进度确认的前缀，再检查完整结构化错误是否确定。当前返回的是原始写入错误；后续操作若被拒绝，则返回 `RecoveryRequired`，其结构化原因保留原错误类别。所有嵌套效果均确定时，`Pending` 才恰好包含可精确重试的未发送后缀。直接返回 `WriteZero/Exact(0)` 会保留整个窗口。外层部分 `Exact(2)` 即使嵌套镜像分支报告 `AtLeast(0)`，也会移除前两个元素；随后该不确定分支会使恢复状态变为 `Indeterminate`，核对两路效果前不得重放剩余窗口。不可能的计数会被拒绝，不会按无效报告数量消费。写入、flush、位置查询或 seek 调用 unwind 也会使恢复状态不确定；由于没有原始返回错误，之后的拒绝会携带合成的 `Other/AtLeast(0)` 原因。正常返回的 flush、位置查询或 seek 错误本身不会锁存不确定写入状态。若 seek 前先排空待写数据，排空也会递归检查写入进度与结构化原因。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
+输出的 `write_fully` 成功可能仅表示进入缓冲。正常结束时先 `flush` 并检查结果；`into_parts()` 不刷新，而是返回底层输出和 `BufferedOutputRecovery` 状态。底层写入正常返回错误后，先移除有效进度确认的前缀，再检查完整结构化错误是否确定。当前返回的是原始写入错误；后续操作若被拒绝，则返回 `RecoveryRequired`，其结构化原因保留原错误类别。所有嵌套效果均确定时，`Pending` 才恰好包含可精确重试的未发送后缀。直接返回 `WriteZero/Exact(0)` 会保留整个窗口。外层部分 `Exact(2)` 即使嵌套镜像分支报告 `AtLeast(0)`，也会移除前两个元素；随后该不确定分支会使恢复状态变为 `Indeterminate`，核对两路效果前不得重放剩余窗口。不可能的计数会被拒绝，不会按无效报告数量消费。写入、flush、位置查询或 seek 调用 unwind 也会使恢复状态不确定；只有 unwind 未返回原始错误时，之后的 `RecoveryRequired` 才携带合成的 `Other/AtLeast(0)` 原因；其它情况继承锁存原因的 kind。正常返回的 flush、位置查询或 seek 错误本身不会锁存不确定写入状态。若 seek 前先排空待写数据，排空也会递归检查写入进度与结构化原因。以下程序在未刷新时拆开输出，展示正常 `Pending` 情况下如何接管数据：
 
 ```rust
 use std::io::{self, Cursor};
@@ -418,7 +418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-这些输出状态和中毒行为描述的是同步 `BufferedOutput`。先从待写窗口移除有效主路进度确认的前缀，再检查完整结构化原因；不要重发整批数据。缓冲输出嵌套时，外层排空可能收到内层包装器产生的 `Drain` 错误；应同时检查累计进度和嵌套原因，区分外层已接纳数量与内层失败位置。同步计数器、摘要和校验和跟踪器也会在返回错误前累计 `Exact` 或 `AtLeast` 所确认的前缀。`AtLeast` 表示该操作后续效果仍不明；包装器若无法安全继续，会锁存故障并要求先取回所有权。若类型提供 `into_parts` 或 `into_parts_with_recovery`，应检查返回状态，并在重放前核对底层流。委托给底层的大块单次 `write` 会原样透传底层的 `Ok(0)`。排空缓冲或 `write_fully` 仍需进度时，底层 `Ok(0)` 才会使包装器在记录已知零进度后生成 `WriteZero`。排空已有缓冲时，未写后缀会保留在 `Pending`；`write_fully` 的大块请求若绕过缓冲，则仍由调用者持有，不会存入恢复缓冲。底层直接返回写入错误时，若主路进度合法且未超出请求，先消费其 `Exact` 或 `AtLeast` 确认前缀，再递归检查所有原因和镜像路径是否确定。`WriteZero/Exact(0)` 保留整个窗口。外层部分 `Exact(2)` 即使嵌套分支报告 `AtLeast(0)` 也会移除两个元素，但该分支会使恢复状态锁存为 `Indeterminate`；核对效果后再重放剩余后缀。错误中任何 `AtLeast` 都表示后续效果未知，必须核对。排空时底层返回 `Ok(0)`，包装器生成的 `WriteZero` 会记录已知零进度并保留 `Pending` 后缀。零进度规则适用于单次传输；flush 阶段遵循自身的进度合同，正常返回的 flush 错误本身不会使恢复状态变为不确定。正常返回的位置查询或 seek 错误本身也不会使恢复状态变为不确定。报告超出请求数量的计数，或写入、flush、位置查询、seek 调用 unwind，都会使恢复状态无法确定。
+这些输出状态和中毒行为描述的是同步 `BufferedOutput`。先从待写窗口移除有效主路进度确认的前缀，再检查完整结构化原因；不要重发整批数据。缓冲输出嵌套时，外层排空可能收到内层包装器产生的 `Drain` 错误；应同时检查累计进度和嵌套原因，区分外层已接纳数量与内层失败位置。同步计数器、摘要和校验和跟踪器也会在返回错误前累计 `Exact` 或 `AtLeast` 所确认的前缀。`AtLeast` 表示该操作后续效果仍不明；包装器若无法安全继续，会锁存故障并要求先取回所有权。若类型提供 `into_parts` 或 `into_parts_with_recovery`，应检查返回状态，并在重放前核对底层流。委托给底层的大块单次 `write` 会原样透传底层的 `Ok(0)`。排空缓冲或 `write_fully` 仍需进度时，底层 `Ok(0)` 才会使包装器在记录已知零进度后生成 `WriteZero`。排空已有缓冲时，未写后缀会保留在 `Pending`；`write_fully` 的大块请求若绕过缓冲，则仍由调用者持有，不会存入恢复缓冲。底层直接返回写入错误时，若主路进度合法且未超出请求，先消费其 `Exact` 或 `AtLeast` 确认前缀，再递归检查所有原因和镜像路径是否确定。`WriteZero/Exact(0)` 保留整个窗口。外层部分 `Exact(2)` 即使嵌套分支报告 `AtLeast(0)` 也会移除两个元素，但该分支会使恢复状态锁存为 `Indeterminate`；核对效果后再重放剩余后缀。错误中任何 `AtLeast` 都表示后续效果未知，必须核对。排空时底层返回 `Ok(0)`，包装器生成的 `WriteZero` 会记录已知零进度并保留 `Pending` 后缀。零进度规则适用于单次传输；flush 阶段遵循自身的进度合同，正常返回的 flush 错误本身不会使恢复状态变为不确定。`Io` 或 `Flush` 的确定性依据是其 variant 自身的 progress，不检查任意 I/O payload 的 source 链；因此外层 `Io/Exact(0)` 即使含有描述 `AtLeast` 的 I/O payload，窗口仍可为 `Pending`。正常返回的位置查询或 seek 错误本身也不会使恢复状态变为不确定。报告超出请求数量的计数，或写入、flush、位置查询、seek 调用 unwind，都会使恢复状态无法确定。
 
 底层 flush、位置查询或 seek 正常返回的错误会原样透传，单独看不会使恢复状态无法确定。普通定位会先排空待写数据；`Current(0)` 查询位置但不排空。排空待写数据时也会递归检查完整错误：有效的 `Exact` 进度（包括直接返回 `WriteZero/Exact(0)`）只有在所有结构化原因都确定时，才会保留精确的剩余后缀；否则恢复状态不确定。错误中任何 `AtLeast` 或不可能的计数都需要核对。底层返回 `Ok(0)` 后由包装器生成的 `WriteZero` 会记录已知进度并保留待写后缀。恢复状态为 `Indeterminate` 时，使用 `into_parts()`，并在决定是否安全重放前核对外部副作用。即使返回的缓冲为空，也必须核对，因为无法从缓冲推断已完成的副作用。正常完成时应显式调用 `flush` 并检查结果。
 
@@ -434,7 +434,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `LimitInput` 和 `LimitOutput` 的限额是 `u64` 元素数。`remaining()` 查看剩余额度，成功传输后扣减。输入额度耗尽返回 0，即使底层还有元素；输出额度耗尽也返回 0，因此超额的 `write_fully` 最终返回 `WriteZero`，已写前缀保留。
 
-`CountingInput`、`CountingOutput` 对已确认的传输量进行饱和计数，不会因 `u64` 溢出回绕。内部操作以错误结束时，若进度为 `Exact(n)` 或 `AtLeast(n)`，计数器会先计入已确认前缀，再返回错误；`AtLeast` 同时表示后续效果未知，不能直接重放。遇到超报数量等无法确定效果的错误时，有状态包装器会锁存故障，后续操作需先通过对应的所有权恢复方法处理。对象流使用 `items_read()`、`items_written()`；字节流另有 `bytes_read()`、`bytes_written()`。计数值无法揭示底层未报告的副作用。
+`CountingInput`、`CountingOutput` 对已确认的传输量进行饱和计数，不会因 `u64` 溢出回绕。内部操作以错误结束时，若进度为 `Exact(n)` 或 `AtLeast(n)`，计数器会先计入已确认前缀，再返回错误；`AtLeast` 同时表示后续效果未知，不能直接重放。遇到超报数量等无法确定效果的错误时，有状态包装器会锁存故障，后续操作需通过对应的所有权恢复方法处理。对象流使用 `items_read()`、`items_written()`；字节流另有 `bytes_read()`、`bytes_written()`。计数值无法揭示底层未报告的副作用。
 
 下面的独立程序比较两个观测位置，并检查额度耗尽后的结果：
 

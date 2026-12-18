@@ -692,6 +692,40 @@ fn test_known_zero_error_keeps_suffix_pending_and_retry_does_not_duplicate() {
     assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.is_empty()));
 }
 
+struct ExactOuterErrorWithAtLeastPayloadSink;
+
+impl Output for ExactOuterErrorWithAtLeastPayloadSink {
+    type Item = u8;
+
+    unsafe fn write_unchecked(&mut self, _input: &[u8], _index: usize, _count: usize) -> TransferResult<usize> {
+        let payload = TransferError::from_io(
+            Error::other("payload reports uncertain progress"),
+            TransferProgress::AtLeast(1),
+        );
+        Err(TransferError::from_io(
+            Error::new(ErrorKind::BrokenPipe, payload),
+            TransferProgress::Exact(0),
+        ))
+    }
+
+    fn flush(&mut self) -> TransferResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_exact_outer_io_progress_does_not_inspect_payload_source_progress() {
+    let mut output = BufferedOutput::with_capacity(ExactOuterErrorWithAtLeastPayloadSink, 8);
+    output.write_fully(b"abc").expect("input should buffer");
+
+    let error = output.flush().expect_err("scripted write should fail");
+
+    assert_eq!(ErrorKind::BrokenPipe, error.kind());
+    assert_eq!(TransferProgress::Exact(0), error.progress());
+    let (_, recovery) = output.into_parts();
+    assert!(matches!(recovery, BufferedOutputRecovery::Pending(buffer) if buffer.readable() == b"abc"));
+}
+
 #[derive(Clone, Default)]
 struct ObservableErrorSink(Arc<Mutex<(usize, Vec<u8>)>>);
 
