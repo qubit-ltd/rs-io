@@ -109,6 +109,9 @@ fn is_fully_determinate(error: &TransferError) -> bool {
 /// payload's source chain. Thus an outer `Io/Exact(0)` can contain an I/O
 /// payload describing `AtLeast` progress and still leave the window
 /// `Pending`.
+/// A new write request that first drains older buffered items reports a drain
+/// failure as `Drain/Exact(0)` for the new request; its nested cause retains
+/// progress made while draining the older window.
 ///
 /// Dropping a `BufferedOutput` with determinate recovery makes a best-effort
 /// attempt to write pending buffered items, but drop-time errors are ignored.
@@ -619,7 +622,10 @@ where
     /// latched cause's error kind, and preserve the cause structurally. An
     /// unwind without a returned error is represented by a synthetic
     /// `Other/AtLeast(0)` cause. Returns `RecoveryRequired` with the latched
-    /// cause's error kind if recovery is already indeterminate on entry.
+    /// cause's error kind if recovery is already indeterminate on entry. If
+    /// this new request first drains older buffered items and that drain fails,
+    /// the outer error is `Drain/Exact(0)` for this request; the nested drain
+    /// cause retains progress made while draining the old window.
     ///
     /// # Panics
     ///
@@ -660,7 +666,10 @@ where
     /// request bypassing the buffer, `Ok(0)` also becomes `WriteZero` when more
     /// progress is required, while the caller retains the request. Returns
     /// `RecoveryRequired` with the latched cause's error kind if an inner I/O
-    /// operation has indeterminate recovery.
+    /// operation has indeterminate recovery. If this request first drains
+    /// older buffered items and that drain fails, the outer error is
+    /// `Drain/Exact(0)` for this request; the nested cause retains progress
+    /// made while draining the old window.
     ///
     /// # Panics
     ///
@@ -715,7 +724,10 @@ where
     /// `RecoveryRequired`, which inherits the latched cause's error kind and
     /// preserves that cause structurally. An unwind without a returned error
     /// produces a synthetic
-    /// `Other/AtLeast(0)` cause.
+    /// `Other/AtLeast(0)` cause. If this new request first drains older
+    /// buffered items and that drain fails, the outer error is `Drain/Exact(0)`
+    /// for this request; the nested drain cause retains progress made while
+    /// draining the old window.
     ///
     /// # Panics
     ///
@@ -1288,7 +1300,10 @@ where
     /// the determinate window. A directly returned error preserves the window
     /// only when its progress and complete structured `Drain`/`Mirror` cause
     /// tree are determinate; I/O payload source chains are opaque to this
-    /// check. An indeterminate failure latches its cause; later operations
+    /// check. If the request first drains older buffered items and that drain
+    /// fails, the outer error is `Drain/Exact(0)` for this request while its
+    /// nested cause retains progress from draining the old window. An
+    /// indeterminate failure latches its cause; later operations
     /// return `RecoveryRequired` with the cause's error kind.
     ///
     /// # Panics
@@ -1324,7 +1339,10 @@ where
     /// valid fully determinate error preserves the exact unsent suffix,
     /// including `WriteZero/Exact(0)`; uncertain structured causes latch
     /// recovery, and later operations return `RecoveryRequired` with the
-    /// latched cause's error kind.
+    /// latched cause's error kind. If this request first drains older buffered
+    /// items and that drain fails, the outer error is `Drain/Exact(0)` for this
+    /// request; the nested cause retains progress made while draining the old
+    /// window.
     ///
     /// # Panics
     ///
@@ -1354,6 +1372,9 @@ where
     /// [`ErrorKind::InvalidData`] if it reports an invalid count. Other errors
     /// are propagated from the wrapped output. A large request bypassing the
     /// buffer remains with the caller rather than the recovery buffer.
+    /// If this request first drains older buffered items and that drain fails,
+    /// the outer error is `Drain/Exact(0)` for this request; the nested cause
+    /// retains progress made while draining the old window.
     ///
     /// # Panics
     ///
@@ -1384,7 +1405,10 @@ where
     ///
     /// Returns [`ErrorKind::WriteZero`] if the wrapped output cannot make
     /// progress or [`ErrorKind::InvalidData`] if it reports an invalid count.
-    /// Other errors are propagated from the wrapped output.
+    /// Other errors are propagated from the wrapped output. If this request
+    /// first drains older buffered items and that drain fails, the outer error
+    /// is `Drain/Exact(0)` for this request; the nested cause retains progress
+    /// made while draining the old window.
     ///
     /// # Panics
     ///
@@ -1440,7 +1464,10 @@ where
     ///
     /// Returns an error reported while draining pending items or seeking the
     /// wrapped output, or `RecoveryRequired` with the latched cause's error
-    /// kind if an inner I/O operation has indeterminate recovery.
+    /// kind if an inner I/O operation has indeterminate recovery. Drain
+    /// failures are represented by `SeekError::Drain` and retain their cause;
+    /// the primary and branch position fields are `None` before delegation.
+    /// Errors returned after delegation preserve the wrapped seek error shape.
     #[inline(always)]
     fn seek_to(&mut self, position: SeekFrom) -> std::result::Result<u64, SeekError> {
         BufferedOutput::seek_to(self, position)
