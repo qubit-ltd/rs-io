@@ -27,3 +27,8 @@ jobs:
     uses: qubit-ltd/rs-infra-ci/.github/workflows/github-ci.yml@main
     with:
       path_dependency_snapshot: '[]'
+      verify-os: '["ubuntu-latest", "windows-latest"]'
+      verify-extra-script: |
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          cargo test --locked --all-features --test std_io_tests --test vectored_wrapper_tests --test vectored_allocation_tests
+        fi
