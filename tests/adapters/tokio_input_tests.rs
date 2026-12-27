@@ -29,8 +29,10 @@ impl AsyncRead for ErrorReader {
     }
 }
 
+#[cfg(unix)]
 struct HostSystemErrorReader(Option<Error>);
 
+#[cfg(unix)]
 impl AsyncRead for HostSystemErrorReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
